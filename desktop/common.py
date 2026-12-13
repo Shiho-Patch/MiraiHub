@@ -12,6 +12,11 @@ VERSION = METADATA["version"]
 REPOSITORY = METADATA["repository"]
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 
+#: 桌面版进程环境变量名。启动器（desktop_entry / 客户端）按这两个名字传值，
+#: 属于部署契约；后台业务代码引用常量即可，不要在路由里重写字符串字面量。
+DESKTOP_ENV = "WORKBUDDY_DESKTOP"
+DESKTOP_DATA_ENV = "WORKBUDDY_DESKTOP_DATA"
+
 
 def data_dir() -> Path:
     """客户端数据目录（账号库、日志、运行时都在这里）。

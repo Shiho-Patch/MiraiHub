@@ -26,8 +26,9 @@ def runtime_paths():
     from pathlib import Path
     from sqlalchemy.engine import make_url
     from admin.config import settings
+    from desktop.common import DESKTOP_DATA_ENV, DESKTOP_ENV
 
-    base = Path(os.environ.get("WORKBUDDY_DESKTOP_DATA") or Path.cwd()).resolve()
+    base = Path(os.environ.get(DESKTOP_DATA_ENV) or Path.cwd()).resolve()
     url = make_url(settings.DATABASE_URL)
     return {
         "executable": str(Path(sys.executable).resolve()),
@@ -36,7 +37,7 @@ def runtime_paths():
         "database": str(Path(url.database).resolve()) if url.drivername.startswith("sqlite") and url.database else url.render_as_string(hide_password=True),
         "qimei_config": os.environ.get("QIMEI_PYTHON_GENERATOR_CONFIG", ""),
         "qimei_state": os.environ.get("QIMEI_SNAPSHOT_PATH") or os.environ.get("QIMEI_STATE_DIR", ""),
-        "can_change_database": os.environ.get("WORKBUDDY_DESKTOP") == "1",
+        "can_change_database": os.environ.get(DESKTOP_ENV) == "1",
     }
 
 
@@ -49,9 +50,9 @@ def change_database_path(payload: DatabasePathIn):
     import os
     import json
     from pathlib import Path
-    from desktop.common import atomic_json
+    from desktop.common import DESKTOP_DATA_ENV, DESKTOP_ENV, atomic_json
 
-    if os.environ.get("WORKBUDDY_DESKTOP") != "1":
+    if os.environ.get(DESKTOP_ENV) != "1":
         raise HTTPException(400, "仅桌面版支持切换本机数据库")
     target = Path(payload.path.strip()).expanduser()
     if not target.is_absolute() or target.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
@@ -64,7 +65,7 @@ def change_database_path(payload: DatabasePathIn):
     if target.exists():
         raise HTTPException(409, "目标文件已存在，请使用一个新的文件名；原数据库保留")
     target.parent.mkdir(parents=True, exist_ok=True)
-    base = Path(os.environ["WORKBUDDY_DESKTOP_DATA"])
+    base = Path(os.environ[DESKTOP_DATA_ENV])
     file = base / "config.json"
     config = json.loads(file.read_text(encoding="utf-8"))
     config["database_path"] = str(target)
@@ -79,8 +80,9 @@ def reload_env(db: Session = Depends(get_db)):
     from pathlib import Path
     from dotenv import dotenv_values
     from admin import runtime_settings as runtime
+    from desktop.common import DESKTOP_DATA_ENV
 
-    base = Path(os.environ.get("WORKBUDDY_DESKTOP_DATA") or Path(__file__).resolve().parents[2])
+    base = Path(os.environ.get(DESKTOP_DATA_ENV) or Path(__file__).resolve().parents[2])
     values = dotenv_values(base / ".env")
     pending = {}
     for attr in runtime.ENV_FIELDS:

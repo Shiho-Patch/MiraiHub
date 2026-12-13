@@ -179,6 +179,7 @@ docs/**
 tests/*
 # 包初始化文件必须入库：两个用例写着 `from tests import assert_test_database`
 !tests/__init__.py
+!tests/gateway_contract_baseline.txt
 !tests/test_android_signing.py
 !tests/test_qimei_rotation.py
 !tests/test_anthropic_tool_result_image.py
@@ -442,3 +443,8 @@ meoo/
 !tests/test_experience_optimization.py
 !tests/test_ui_hot_update.py
 !scripts/build_ui_update.py
+
+# 本机排障与验证产物（含测试库、截图、临时脚本，绝不入库）
+.mysql-*
+verification/
+verificationmarvis-*/

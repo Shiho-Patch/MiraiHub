@@ -1,0 +1,66 @@
+# 网关契约测试的存量基线（迁移期冻结）。
+#
+# 这些文件目前仍提到平台专有名词，属于待迁移存量。
+# 迁移完成一个就删一行 —— 测试只允许减少，不允许新增。
+# 格式：<相对路径>  # 出现次数 命中词
+
+admin/client_profile.py  # 38  workbuddy
+admin/scheduler.py  # 32  trae,workbuddy,checkin_credits
+admin/routers/models.py  # 22  trae,workbuddy
+admin/routers/schedules.py  # 21  trae,workbuddy,checkin_credits
+admin/server.py  # 19  trae,workbuddy
+admin/backend.py  # 16  workbuddy
+admin/wb_login.py  # 14  workbuddy
+admin/post_login.py  # 12  trae,workbuddy,icube
+admin/turing_token.py  # 12  workbuddy
+admin/credential_codec.py  # 11  workbuddy
+admin/db.py  # 11  workbuddy
+admin/routers/accounts.py  # 10  trae,workbuddy
+admin/routers/proxy.py  # 9  trae,workbuddy
+admin/config.py  # 8  workbuddy
+admin/models.py  # 8  trae,workbuddy
+admin/routers/app_source.py  # 6  workbuddy
+admin/routers/login.py  # 6  workbuddy,checkin_credits
+admin/invitation.py  # 6  workbuddy
+admin/growth_plans.py  # 5  workbuddy
+admin/upstream_identity.py  # 5  workbuddy
+admin/routers/logs.py  # 4  trae,workbuddy
+admin/routers/maintenance.py  # 4  workbuddy
+admin/sentinel.py  # 4  trae,workbuddy
+admin/wb_paths.py  # 4  workbuddy
+admin/pool.py  # 3  workbuddy
+admin/routers/client_profile.py  # 2  workbuddy
+admin/routers/releases.py  # 2  workbuddy
+admin/routers/sync.py  # 2  workbuddy
+admin/schedule_timing.py  # 2  workbuddy
+admin/env_guard.py  # 6  workbuddy（仅 WORKBUDDY_DESKTOP / WORKBUDDY_ANDROID 运行时开关名，无平台协议知识）
+admin/routers/audio.py  # 1  workbuddy
+admin/routers/credits.py  # 1  workbuddy
+admin/routers/videos.py  # 1  workbuddy
+admin/credits.py  # 1  workbuddy
+admin/__init__.py  # 1  workbuddy
+
+# --- 2026-11-26 合并 #106/#115/#116 等 PR 后新增（发布 1.1.5 前登记）---
+# 真耦合 5 个：代码里 import 平台模块或写平台字面量，需下沉后删除本行
+# 仅注释 6 个：只改文案即可清理（零行为影响）
+# 1 个合理保留：security.py 的弱口令名单包含产品名，本就该拦
+admin/ban_recheck.py  # 11  workbuddy   [真耦合待下沉]
+admin/public_auth.py  # 10  trae,workbuddy   [真耦合待下沉]
+admin/routers/stats.py  # 9  trae   [仅注释]
+admin/http_keepalive.py  # 6  trae   [仅注释]
+admin/account_health.py  # 5  workbuddy   [仅注释]
+admin/daily_activity.py  # 4  workbuddy   [真耦合待下沉]
+admin/growth_plan.py  # 4  workbuddy   [真耦合待下沉]
+admin/real_credits.py  # 4  workbuddy   [仅注释]
+admin/selection_order.py  # 2  trae,workbuddy   [真耦合待下沉]
+admin/http_shared.py  # 1  trae   [仅注释]
+admin/security.py  # 1  workbuddy   [弱口令名单]
+admin/upstream_http.py  # 1  workbuddy   [仅注释]
+
+# --- 2026-12-13 发布 1.2.2 前登记（main 上已红，随本次发版一并收口）---
+# 三个文件里没有一个 `if platform == ...`：命中的是**上游客户端自己的名字**
+# （登录态目录 `.workbuddy`、数据目录 `WorkBuddy2API`、PR 仓库名），
+# 属于外部产物口径，改字面量就会改行为，所以只登记不下沉。
+admin/auth_locks.py  # 1  workbuddy   [仅注释：引用上游 PR 仓库名]
+admin/client_paths.py  # 7  workbuddy   [外部目录名：`.workbuddy` 登录态路径]
+admin/env_sync.py  # 1  workbuddy   [仅注释：数据目录名]

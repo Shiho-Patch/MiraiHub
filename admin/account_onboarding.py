@@ -29,12 +29,13 @@ def install(session_factory):
     @event.listens_for(session_factory, "before_flush")
     def collect(db, _context, _instances):
         from admin.models import Account
+        from admin.platform.registry import DEFAULT_PLATFORM
         accounts = [obj for obj in db.new if isinstance(obj, Account)]
         if not accounts:
             return
         state = db.info.setdefault("account_onboarding", {"accounts": [], "platforms": set()})
         state["accounts"].extend(accounts)
-        for platform in {obj.platform or "workbuddy" for obj in accounts}:
+        for platform in {obj.platform or DEFAULT_PLATFORM for obj in accounts}:
             exists = db.execute(select(Account.id).where(Account.platform == platform).limit(1)).first()
             if exists is None:
                 state["platforms"].add(platform)
