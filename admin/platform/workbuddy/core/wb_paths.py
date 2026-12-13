@@ -156,7 +156,10 @@ def current(db=None) -> dict:
 # ---------------------------------------------------------------------------
 #: 可执行文件兜底模板（**只含环境变量，不写盘符**）。
 #: 实际定位走 `app_exe_candidates()`：固定目录名 × 动态盘符 / 父文件夹。
+#: 5.13 起主程序叫 `WorkBuddy-app.exe`，排在旧名字前面（#191）。
 APP_EXE_CANDIDATES = (
+    r"%LOCALAPPDATA%\WorkBuddy\WorkBuddy-app.exe",
+    r"%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy-app.exe",
     r"%LOCALAPPDATA%\WorkBuddy\WorkBuddy.exe",
     r"%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe",
 )
@@ -175,12 +178,17 @@ UA_PRODUCT = "WorkBuddy"
 
 
 def app_exe_candidates() -> list[str]:
-    """主程序路径（固定名 × 动态盘符 / 父文件夹，命中即停）。"""
+    """主程序路径（固定名 × 动态盘符 / 父文件夹，命中即停）。
+
+    `WorkBuddy-app.exe` 必须在候选里：5.13 的版本化布局
+    （`<install>\\versions\\<ver>\\`）只有这个名字，只认旧名会报「找不到客户端」；
+    它也是真正带 Electron 存储绑定的那个程序（#191）。
+    """
     from admin.platform import install_paths as ip
 
     return ip.resolve("workbuddy", kind="app_exe",
                       names=("WorkBuddy", "workbuddy"),
-                      exe_names=("WorkBuddy.exe", "CodeBuddy.exe"),
+                      exe_names=("WorkBuddy-app.exe", "WorkBuddy.exe", "CodeBuddy.exe"),
                       require=("resources/app.asar",),
                       fallback=APP_EXE_CANDIDATES)
 

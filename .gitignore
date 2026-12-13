@@ -182,6 +182,7 @@ tests/*
 !tests/test_android_signing.py
 !tests/test_qimei_rotation.py
 !tests/test_anthropic_tool_result_image.py
+!tests/test_marvis_anthropic_tools.py
 !tests/test_marvis_content_fingerprint.py
 !tests/test_marvis_device_binding.py
 !tests/test_marvis_egress_pool.py
@@ -219,6 +220,8 @@ tests/*
 !tests/test_upstream_auth_guard.py
 # 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
 !tests/test_xingchi_import.py
+# issue #196：jar 续期 / 自动重登链路缺口与可观测性
+!tests/test_issue196_jar_relogin_visibility.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
@@ -417,6 +420,8 @@ temp/
 # 个人版哨兵企业 ID（2026-12-03）：enterpriseId="personal" 不是企业，别按企业口径走
 !tests/test_enterprise_sentinel.py
 !tests/test_xingchi_rewards_slice.py
+# WorkBuddy 5.13 路径兼容（2026-12-12，#191）：登录态目录 / 主程序定位 / 进程名
+!tests/test_workbuddy_client_layout.py
 
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json

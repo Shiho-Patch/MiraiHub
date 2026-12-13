@@ -863,14 +863,17 @@ def _probe_node_version_once() -> str:
 
     `ELECTRON_RUN_AS_NODE=1 WorkBuddy.exe -e …` 只是把官方 exe 当 node 跑一行
     打印，只读、无副作用，约 1 秒。结果进程内记忆（含失败），绝不重试。
+
+    定位走 `wb_install.find_app_exe()`：5.13 起根目录的 `WorkBuddy.exe` 是
+    原生启动器，`ELECTRON_RUN_AS_NODE` 对它无效；真正的 Electron 主程序在
+    `versions/<ver>/WorkBuddy-app.exe`（#191）。
     """
     if sys.platform != "win32" or os.getenv("WORKBUDDY_SKIP_NODE_PROBE"):
         return ""
     try:
-        from wb_install import WB
-        exe = WB.install_dir()
-        exe = exe / "WorkBuddy.exe" if exe else None
-        if not exe or not exe.is_file():
+        from wb_install import WB, find_app_exe
+        exe = find_app_exe(WB.install_dir())
+        if exe is None:
             return ""
         import subprocess
         env = dict(os.environ, ELECTRON_RUN_AS_NODE="1")

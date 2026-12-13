@@ -140,6 +140,7 @@ DEFAULT_NAMES = {
     "run_growth_tasks": ("每日自动做成长任务", "自动做成长任务"),
     "run_growth_plan": ("WorkBuddy 成长计划巡检", "WorkBuddy 成长计划巡检"),
     "keepalive_tokens": ("每日 token 保活刷新", "token 保活刷新"),
+    "jar_relogin": ("登录 cookie 自动重登", "登录 cookie 自动重登"),
 }
 
 

@@ -3155,58 +3155,67 @@ async def chat_completions(request: Request):
 
 
 def _anthropic_to_openai(body: dict) -> dict:
-    messages: list[dict] = []
-    system = body.get("system")
-    if isinstance(system, str) and system.strip():
-        messages.append({"role": "system", "content": system})
-    elif isinstance(system, list):
-        text = "".join(str(part.get("text") or "") for part in system
-                       if isinstance(part, dict))
-        if text.strip():
-            messages.append({"role": "system", "content": text})
+    """Anthropic Messages 请求 → OpenAI chat 请求（**复用 protocol_bridge**）。
 
-    for item in (body.get("messages") or []):
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "user")
-        content = item.get("content")
-        if isinstance(content, list):
-            # `/v1/messages` 的图片块：以前这里只收 type==text，
-            # 图片在**转换层**就被扔了，下游再想救也看不到。
-            normalized = _normalize_parts(content)
-            if normalized is not None:
-                content = normalized
-            else:
-                parts = []
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        parts.append(str(block.get("text") or ""))
-                content = "".join(parts)
-        messages.append({"role": role, "content": content or ""})
+    ## 为什么不再自己手写一份（2026-12-12，issue #194）
 
-    out = {
-        "model": body.get("model") or endpoints.DEFAULT_MODEL,
-        "messages": messages,
-        "stream": bool(body.get("stream")),
-    }
-    if body.get("max_tokens"):
-        out["max_tokens"] = body["max_tokens"]
-    if body.get("temperature") is not None:
-        out["temperature"] = body["temperature"]
-    if isinstance(body.get("tools"), list):
-        tools = []
-        for tool in body["tools"]:
-            if not isinstance(tool, dict):
-                continue
-            name = tool.get("name")
-            if not name:
-                continue
-            tools.append({"type": "function",
-                          "function": {"name": name,
-                                       "description": tool.get("description") or "",
-                                       "parameters": tool.get("input_schema") or {}}})
-        if tools:
-            out["tools"] = tools
+    上一版这里自己写了一套转换，只保留 `type == "text"` 的块，于是：
+
+        assistant + [{"type": "tool_use", ...}]     -> {"role": "assistant", "content": ""}
+        user      + [{"type": "tool_result", ...}]  -> {"role": "user",      "content": ""}
+
+    工具名、参数、调用 id、结果正文**全部凭空消失**，而请求本身照样回
+    200、照样记 token、照样扣费。客户端看到的就是：模型像从没收到过工具
+    结果，于是反复调同一个工具（现场 154 次 ToolSearch 空转），或者直接
+    回一句「无可见输出」（24 次），而网关日志里没有任何异常 —— HTTP 200
+    根本证明不了这轮工具交互成功。
+
+    现在与豆包 / Loomy / Qoder 等平台共用 `bridge.anthropic_to_openai`：
+    `tool_use` → `tool_calls`、`tool_result` → `role=tool`（同一 id 配对）、
+    `input_schema` → `parameters`、`stop_sequences` → `stop`，`tool_choice`
+    按语义映射；形状再由 `repair_tool_pairing` 修一遍。
+
+    ## 工具 id 为什么会撞（同一次排查发现）
+
+    上游每轮都从 `call_0` 数起，多轮历史里必然重复。`repair_tool_pairing`
+    里的 `_renumber_tool_ids` 会按出现顺序改写成 `<原 id>_dup<n>`
+    （确定性命名，不破坏上游前缀缓存），并把对应的 `role=tool` 结果一起
+    改到新 id 上 —— 保证「调用 id 与结果 id 始终一致」。
+
+    ## 仍要保留的 Marvis 专有差异
+
+    · `metadata`：上游严格实例不认这个键，留着就是一条 `3000101`。共享实现
+      会原样透传，所以在这里摘掉（`_DEGRADE_FIELDS` 里也有它，但那是撞了
+      400 之后的补救，不该让它先白撞一次、还占一条失败记录）。
+    · 客户端没给 `max_tokens` 时**不补默认值**：共享实现默认补 4096，会把
+      输出长度凭空钉死在 4096，比客户端要的短。
+    · `tool_choice == "auto"` 省略（等价上游缺省）；`none` / `required` /
+      指定工具的语义必须原样保留 —— 摘掉它们等于替客户端改了意图。
+    · 消息级 `reasoning_content` 摘掉：上游只认顶层 `reasoning_effort` 档位。
+    """
+    from admin.platform import protocol_bridge as bridge
+
+    out = dict(bridge.anthropic_to_openai(body) or {})
+    out["model"] = body.get("model") or endpoints.DEFAULT_MODEL
+    if not body.get("max_tokens"):
+        # Anthropic 的 `max_tokens` 是必填，这里基本走不到；真走到了就说明
+        # 客户端没提长度要求，别替他钉一个 4096 上去。
+        out.pop("max_tokens", None)
+    out.pop("metadata", None)
+    if out.get("tool_choice") == "auto":
+        out.pop("tool_choice", None)
+    messages = out.get("messages")
+    if isinstance(messages, list):
+        out["messages"] = [
+            ({k: v for k, v in item.items() if k != "reasoning_content"}
+             if isinstance(item, dict) and "reasoning_content" in item else item)
+            for item in messages
+        ]
+        stats: dict = {}
+        out["messages"] = bridge.repair_tool_pairing(out["messages"], stats)
+        if stats:
+            # 只记计数，不记正文：工具结果里可能有文件内容 / 路径 / 密钥。
+            logger.debug("Marvis 工具配对修复 | %s", stats)
     return out
 
 

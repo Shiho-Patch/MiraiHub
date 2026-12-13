@@ -66,16 +66,15 @@ def _installed_key(executable: str, mtime: int, size: int) -> tuple[str, bytes]:
 def _workbuddy_executable(install) -> Path | None:
     """Find the client executable that carries the at-rest key.
 
-    New installs ship WorkBuddy.exe; older ones only have WorkBuddyAI.exe.
-    Both expose the same key through the storage binding.
+    定位规则只有一份：`wb_install.find_app_exe()`（#191）。5.13 起真正的
+    Electron 主程序是 `versions/<ver>/WorkBuddy-app.exe`，根目录的
+    `WorkBuddy.exe` 只是原生启动器 —— 拿启动器去跑 `-e` 读不到
+    `electron_browser_workbuddy_storage` 绑定，密钥那一步会超时。
+    旧版（只有 `WorkBuddy.exe` / `WorkBuddyAI.exe`）仍然覆盖。
     """
-    if not install:
-        return None
-    for name in ('WorkBuddy.exe', 'WorkBuddyAI.exe'):
-        candidate = Path(install) / name
-        if candidate.is_file():
-            return candidate
-    return None
+    from wb_install import find_app_exe
+
+    return find_app_exe(install)
 
 
 def _local_key() -> tuple[str, bytes]:
@@ -99,8 +98,8 @@ def _local_key() -> tuple[str, bytes]:
     executable = _workbuddy_executable(WB.install_dir())
     if executable is None:
         raise CredentialDecodeError(
-            '这是新版客户端加密凭证，未在配置的安装目录中找到 WorkBuddy.exe 或 '
-            'WorkBuddyAI.exe；请重新指定客户端安装目录，或使用手机号授权登录')
+            '这是新版客户端加密凭证，未在配置的安装目录中找到 WorkBuddy-app.exe 或 '
+            'WorkBuddy.exe / WorkBuddyAI.exe；请重新指定客户端安装目录，或使用手机号授权登录')
     stat = executable.stat()
     return _installed_key(str(executable), stat.st_mtime_ns, stat.st_size)
 

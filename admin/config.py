@@ -109,11 +109,14 @@ class Settings:
     # 后端（CodeBuddy / WorkBuddy）
     BACKEND = os.getenv("ADMIN_BACKEND", "https://copilot.tencent.com")
 
-    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）
-    CLIENT_AUTH_DIR = os.getenv(
-        "ADMIN_CLIENT_AUTH_DIR",
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth",
-    )
+    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）。
+    #
+    # **留空 = 自动探测**，别在这里写死默认路径：5.13 起当前登录态搬到了
+    # `%USERPROFILE%\.workbuddy\auth`，旧版的
+    # `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth` 只作为回退（#191）。
+    # 探测逻辑只有一份，见 `admin/client_paths.py`；消费方一律调
+    # `admin.client_paths.auth_dir()`，不要再各自兜底。
+    CLIENT_AUTH_DIR = os.getenv("ADMIN_CLIENT_AUTH_DIR", "").strip()
 
     # 管理后台登录
     #
@@ -437,6 +440,20 @@ class Settings:
     BAN_RECHECK_MIN_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MIN_INTERVAL", "1800"))
     #: 复核退避封顶（秒）。持续 11140 的号最长 6 小时探一次，不再更密。
     BAN_RECHECK_MAX_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MAX_INTERVAL", "21600"))
+
+    #: 是否把「jar 重登」排进默认定时任务（issue #196）。
+    #:
+    #: 这个 runner 一直都在 `TASK_RUNNERS` 里，但从来没有人给它播种一条
+    #: `schedules` 行 —— 于是全新安装和升级上来的库里
+    #: `SELECT count(*) FROM schedules WHERE task='jar_relogin'` 恒为 0，
+    #: 功能写好等于没接线。默认开启；关掉后只保留后台手动触发能力。
+    JAR_RELOGIN_ENABLED = os.getenv("ADMIN_JAR_RELOGIN_ENABLED", "1") != "0"
+    #: jar 重登任务的默认周期（分钟）。与 `_JAR_RELOGIN_MIN_INTERVAL`（6h）对齐：
+    #: 跑得比单号退避更密只是空转，并不会让号恢复得更快。
+    JAR_RELOGIN_INTERVAL_MINUTES = int(os.getenv("ADMIN_JAR_RELOGIN_INTERVAL_MINUTES", "360"))
+    #: 保活逐号历史保留多少轮。只用来看「连续几轮到底发生了什么」，
+    #: 不承担审计职责，所以按轮数而不是按天数控制体积（issue #196 D）。
+    KEEPALIVE_HISTORY_ROUNDS = int(os.getenv("ADMIN_KEEPALIVE_HISTORY_ROUNDS", "20"))
 
     #: 11140（临时风控）的账号冷却时长（分钟）。
     #:

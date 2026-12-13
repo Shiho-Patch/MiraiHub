@@ -211,6 +211,93 @@ def _looks_like_install(d: Path) -> bool:
         return False
 
 
+#: 5.13+ 真正的 Electron 主程序名。
+#:
+#: 版本化布局里它在 `<install>/versions/<ver>/`，根目录只留启动器。
+APP_EXE_NAME = "WorkBuddy-app.exe"
+
+#: 旧版主程序名（5.12 及以前；`WorkBuddyAI.exe` / `CodeBuddy.exe` 是更早的品牌名）。
+LEGACY_EXE_NAMES = ("WorkBuddy.exe", "WorkBuddyAI.exe", "CodeBuddy.exe")
+
+
+def _version_key(name: str) -> tuple:
+    """`5.13.1` → `(5, 13, 1)`；解析不出数字的给 `(0,)`（排最后）。
+
+    只用于排序，不做版本合法性校验 —— 目录名是被客户端写出来的，
+    形状不对时「排后面」比「抛异常」安全。
+    """
+    return tuple(int(x) for x in re.findall(r"\d+", str(name))) or (0,)
+
+
+def version_dirs(install_dir) -> list[Path]:
+    """`<install>/versions/<ver>` 目录，**新版本优先**，排除升级存根。
+
+    5.13 的布局：
+
+        <install>\\versions\\5.13.1\\WorkBuddy-app.exe
+        <install>\\versions\\.5.13.1.stub\\WorkBuddy.exe   ← 升级存根，跳过
+
+    存根要按**名字**排除（点前缀 / 含 `stub`）：它不是可用的主程序，把它
+    当安装目录会拿到一个假版本号，再去跑 `-e` 要么超时要么报错。
+    """
+    if not install_dir:
+        return []
+    try:
+        root = Path(install_dir) / "versions"
+        entries = list(root.iterdir())
+    except (OSError, TypeError):
+        return []
+    out = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or "stub" in name.lower():
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        out.append(entry)
+    out.sort(key=lambda p: (_version_key(p.name), p.name), reverse=True)
+    return out
+
+
+def find_app_exe(install_dir) -> Path | None:
+    """定位**真正能跑的主程序**（5.13+ 是 `WorkBuddy-app.exe`）。
+
+    候选顺序（#191）：
+
+      1. `<install>\\versions\\<ver>\\WorkBuddy-app.exe`，版本号降序、排除升级存根
+      2. `<install>\\WorkBuddy-app.exe`（配置直接指向版本目录时的形态）
+      3. `<install>\\WorkBuddy.exe` / `WorkBuddyAI.exe`（旧版安装）
+      4. `<install>\\versions\\<ver>\\WorkBuddy.exe` / `WorkBuddyAI.exe`（兜底）
+
+    为什么根目录的 `WorkBuddy.exe` 必须排在版本目录之后：5.13 的它是**原生
+    启动器**，用 `ELECTRON_RUN_AS_NODE=1 … -e` 拿不到
+    `electron_browser_workbuddy_storage` 绑定，凭证密钥那一步会直接超时。
+    旧版只有扁平布局，第 3 条覆盖；两条都不命中返回 `None`（调用方自己报错）。
+    """
+    if not install_dir:
+        return None
+    try:
+        base = Path(install_dir)
+    except TypeError:
+        return None
+    versions = version_dirs(base)
+    candidates = [folder / APP_EXE_NAME for folder in versions]
+    candidates.append(base / APP_EXE_NAME)
+    candidates.extend(base / name for name in LEGACY_EXE_NAMES)
+    candidates.extend(folder / name for name in LEGACY_EXE_NAMES
+                      for folder in versions)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def expand_path(raw) -> Path:
     """展开用户给的路径字符串：引号、`~`、`$VAR`、`%VAR%`。
 
@@ -645,7 +732,11 @@ class _WorkBuddyInstall:
 
     @staticmethod
     def _exe_version(install_dir: Path | None) -> str:
-        """从 WorkBuddy.exe 的版本资源读版本（仅 Windows，纯标准库读法）。
+        """从客户端主程序的版本资源读版本（仅 Windows，纯标准库读法）。
+
+        定位走 `find_app_exe()`（#191）：5.13 起根目录的 `WorkBuddy.exe` 只是
+        启动器，版本资源要读 `versions/<ver>/WorkBuddy-app.exe`，否则会拿到
+        启动器的版本号（或空串，退化成兜底值）。
 
         不引入 pywin32 依赖：直接解析 PE 资源太复杂，这里用最稳的
         `powershell` 调用会拖慢启动，所以优先用 `ctypes` 的
@@ -653,10 +744,8 @@ class _WorkBuddyInstall:
         """
         if install_dir is None or os.name != "nt":
             return ""
-        exe = install_dir / "WorkBuddy.exe"
-        if not exe.is_file():
-            exe = install_dir / "CodeBuddy.exe"
-        if not exe.is_file():
+        exe = find_app_exe(install_dir)
+        if exe is None:
             return ""
         try:
             import ctypes
@@ -817,6 +906,7 @@ class _WorkBuddyInstall:
             size = asar.stat().st_size
         except OSError:
             size = 0
+        marker = find_app_exe(base)
         return {
             "ok": True,
             "input": str(p),
@@ -824,8 +914,8 @@ class _WorkBuddyInstall:
             "asar": str(asar),
             "asar_size": size,
             "unpacked": str(unpacked) if unpacked.is_dir() else None,
-            "marker": str(base / "WorkBuddy.exe")
-                      if (base / "WorkBuddy.exe").is_file() else None,
+            # 5.13 的主程序在 versions/<ver>/ 里，别再只认根目录的 WorkBuddy.exe（#191）
+            "marker": str(marker) if marker else None,
         }
 
     def describe_paths(self) -> dict:

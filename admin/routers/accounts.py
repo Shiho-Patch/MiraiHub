@@ -843,10 +843,14 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
 
 
 def _client_auth_dir() -> str:
-    d = settings.CLIENT_AUTH_DIR or os.path.expandvars(
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth"
-    )
-    return os.path.expandvars(d)
+    """客户端登录态目录（口径见 `admin/client_paths.auth_dir`）。
+
+    别再在这里写默认路径：5.13 起当前登录态在 `%USERPROFILE%\\.workbuddy\\auth`，
+    旧目录只作回退，且要认 `%VAR%` 形式的显式配置（#191）。
+    """
+    from admin.client_paths import auth_dir
+
+    return str(auth_dir())
 
 
 def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,

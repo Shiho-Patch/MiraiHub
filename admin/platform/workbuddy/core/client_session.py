@@ -52,17 +52,28 @@ _logger = logging.getLogger(__name__)
 #: 客户端读的那个「当前登录态」文件名（**不是** `-ai` / 带时间戳的历史副本）
 ACTIVE_INFO_NAME = "workbuddy-desktop.info"
 
-#: 客户端可执行文件名（用来判断「是否在运行」）
-CLIENT_EXE = "WorkBuddy.exe"
+#: 5.13+ 常驻的客户端进程名（`<install>\versions\<ver>\WorkBuddy-app.exe`）。
+CLIENT_EXE = "WorkBuddy-app.exe"
+
+#: 判断「是否在运行」/ 优雅关闭时要认的全部进程名。
+#:
+#: 只认 `WorkBuddy.exe`（旧值）会漏掉 5.13：根目录那个只是**启动器**，拉完
+#: 主程序就退出了，常驻的是 `WorkBuddy-app.exe`。于是后台一律报「未运行」，
+#: 注入后的「需要重启」提示永远不出现，`_stop_client()` 也杀不到真进程（#191）。
+#: 旧名字保留在后面：还留着 5.12 的机器行为不变。
+CLIENT_EXE_NAMES = (CLIENT_EXE, "WorkBuddy.exe", "WorkBuddyAI.exe")
 
 
 def auth_dir() -> Path:
-    """客户端登录态目录（与 `settings.CLIENT_AUTH_DIR` 同一口径）。"""
-    from admin.config import settings
+    """客户端登录态目录。
 
-    raw = settings.CLIENT_AUTH_DIR or os.path.expandvars(
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth")
-    return Path(os.path.expandvars(raw))
+    口径统一在 `admin/client_paths.auth_dir()`（5.13 起当前登录态在
+    `%USERPROFILE%\\.workbuddy\\auth`，旧目录只作回退 —— #191）。
+    这里保留函数名是因为 `pkg` 内多处按它取目录，别再往里写死路径。
+    """
+    from admin.client_paths import auth_dir as _auth_dir
+
+    return _auth_dir()
 
 
 def active_info() -> Path:
@@ -80,43 +91,73 @@ def observation_files(info: Path) -> list[Path]:
         return []
 
 
-def client_running() -> list[dict]:
-    """正在运行的客户端进程（空列表 = 没在跑）。**绝不抛异常**。
+def _running_processes() -> list[dict]:
+    """正在运行的客户端进程（`{"pid", "name"}`，空列表 = 没在跑）。**绝不抛异常**。
 
     用 `tasklist` 而不是 psutil：这台机器上服务是免安装 Python 跑的，
     多一个三方依赖就多一处装不上的可能。
+
+    **不带 `/FI` 过滤**：`IMAGENAME eq` 一次只能比一个名字，而 5.13 的常驻
+    进程叫 `WorkBuddy-app.exe`（旧版是 `WorkBuddy.exe`）。取全量再按名字集合
+    精确匹配，一次进程调用覆盖新旧两种布局（#191）。
     """
     if os.name != "nt":
         return []
+    wanted = {name.lower() for name in CLIENT_EXE_NAMES}
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + CLIENT_EXE,
-                              "/FO", "CSV", "/NH"],
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, timeout=8,
                              creationflags=subprocess.CREATE_NO_WINDOW)
         rows = []
         for line in (out.stdout or "").splitlines():
             cells = [c.strip('" ') for c in line.split('","')]
-            if len(cells) >= 2 and CLIENT_EXE.lower() in cells[0].lower():
-                rows.append({"pid": int(cells[1]) if cells[1].isdigit() else 0})
+            if len(cells) < 2 or cells[0].lower() not in wanted:
+                continue
+            rows.append({"pid": int(cells[1]) if cells[1].isdigit() else 0,
+                         "name": cells[0]})
         return rows
     except Exception:  # noqa: BLE001 - 探测失败当作「没在跑」
         _logger.debug("探测客户端进程失败", exc_info=True)
         return []
 
 
+def client_running() -> list[dict]:
+    """正在运行的客户端进程（只剩 pid 字段对外，保持老调用方兼容）。"""
+    return [{"pid": row["pid"]} for row in _running_processes()]
+
+
+def _running_names() -> list[str]:
+    """当前在跑的客户端进程名（去重，**只含真的在跑的名字**）。"""
+    names = []
+    for row in _running_processes():
+        name = row.get("name") or ""
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def _stop_client(timeout: float = 20.0) -> bool:
-    """优雅关闭客户端（先发关闭请求，超时才强杀）。返回是否已全部退出。"""
-    if not client_running():
+    """优雅关闭客户端（先发关闭请求，超时才强杀）。返回是否已全部退出。
+
+    按**实际在跑的进程名**逐个关（5.13 是 `WorkBuddy-app.exe`，旧版是
+    `WorkBuddy.exe`）；只按旧名字 `taskkill` 在 5.13 上是空转（#191）。
+    名字先取一次再关：关的过程中进程列表会变，边关边查会把已经退出的名字
+    重新捡回来。
+    """
+    running = _running_names()
+    if not running:
         return True
     for force in (False, True):
-        try:
-            args = ["taskkill", "/IM", CLIENT_EXE]
-            if force:
-                args.insert(1, "/F")
-            subprocess.run(args, capture_output=True, timeout=15,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        except Exception:  # noqa: BLE001
-            _logger.warning("关闭客户端失败 force=%s", force, exc_info=True)
+        for name in running:
+            try:
+                args = ["taskkill", "/IM", name]
+                if force:
+                    args.insert(1, "/F")
+                subprocess.run(args, capture_output=True, timeout=15,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception:  # noqa: BLE001
+                _logger.warning("关闭客户端失败 name=%s force=%s", name, force,
+                                exc_info=True)
         deadline = time.time() + timeout / 2
         while time.time() < deadline:
             if not client_running():
@@ -126,12 +167,16 @@ def _stop_client(timeout: float = 20.0) -> bool:
 
 
 def _start_client() -> bool:
-    """重新拉起客户端（脱离父进程，服务退出也不影响它）。"""
-    try:
-        from wb_install import WB
+    """重新拉起客户端（脱离父进程，服务退出也不影响它）。
 
-        install = WB.install_dir()
-        exe = Path(install) / CLIENT_EXE if install else None
+    定位走 `wb_install.find_app_exe()`：5.13 的主程序在
+    `<install>\\versions\\<ver>\\WorkBuddy-app.exe`，拼 `install/WorkBuddy.exe`
+    只会拿到原生启动器（或干脆不存在）（#191）。
+    """
+    try:
+        from wb_install import WB, find_app_exe
+
+        exe = find_app_exe(WB.install_dir())
         if exe is None or not exe.is_file():
             return False
         subprocess.Popen(
