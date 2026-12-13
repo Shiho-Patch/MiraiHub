@@ -171,7 +171,7 @@ def test_default_threshold_tail_and_block_are_coherent(monkeypatch):
     for key in ("TURNS", "TAIL_CALLS", "TAIL_TURNS", "TAIL_GROUPS", "BLOCK_CALLS", "TAIL_USERS", "MODE_FILE"):
         monkeypatch.delenv("XINGCHI_COMPACT_" + key, raising=False)
     assert c.env_turns() == 90
-    assert c.env_tail_users() == 8
+    assert c.env_tail_users() == 4
     assert c.env_tail_calls() + c.env_block_calls() <= c.env_turns()
 
 

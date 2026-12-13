@@ -16,7 +16,7 @@ import pytest
 
 # Set these before collection imports admin.config (which loads deployment .env).
 # setdefault is unsafe: an earlier module may already have loaded the real URL.
-_TEST_STATE = Path(tempfile.mkdtemp(prefix="wb2api-pytest-"))
+_TEST_STATE = Path(tempfile.mkdtemp(prefix="miraihub-pytest-"))
 _TEST_DATABASE = "sqlite:///" + (_TEST_STATE / "test.sqlite3").as_posix()
 os.environ["ADMIN_DATABASE_URL"] = _TEST_DATABASE
 os.environ["ADMIN_REDIS_URL"] = "redis://127.0.0.1:1/15"

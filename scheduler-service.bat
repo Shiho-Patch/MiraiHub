@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title workbuddy2api - Scheduler Service
+title MiraiHub - Scheduler Service
 cd /d "%~dp0"
 
 set "ACTION=%~1"
@@ -13,7 +13,7 @@ if /i "%ACTION%"=="status" goto :status
 if /i "%ACTION%"=="once"   goto :once
 
 echo ========================================
-echo   workbuddy2api Scheduler Service - Start
+echo   MiraiHub Scheduler Service - Start
 echo ========================================
 echo.
 echo 把定时任务（每日签到 / 成长任务 / 保活）放到独立进程里跑，
@@ -33,7 +33,7 @@ exit /b %RC%
 
 :stop
 echo ========================================
-echo   workbuddy2api Scheduler Service - Stop
+echo   MiraiHub Scheduler Service - Stop
 echo ========================================
 echo.
 %PS% -Stop

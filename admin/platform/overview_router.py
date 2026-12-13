@@ -102,8 +102,28 @@ def _scoped(query, scope_ids):
     return query.filter(scope_ids), False
 
 
+def _overview_rollup_rows(db, since):
+    from admin import rollup
+    memo = db.info.get('overview_rollup_rows')
+    if memo is not None and since in memo:
+        return memo[since]
+    rows = rollup.window_rows(db, since, datetime.utcnow())
+    if memo is not None:
+        memo[since] = rows
+    return rows
+
+
 def _window(db: Session, since: datetime, scope_ids=None) -> dict:
     """一段时间的用量聚合（一次 SQL 出全部数字）。"""
+    if scope_ids is None:
+        rows = _overview_rollup_rows(db, since).values()
+        fields = ("requests", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "credits")
+        result = dict.fromkeys((*fields, "ok_requests"), 0)
+        for row in rows:
+            for field in fields:
+                result[field] += row.get(field, 0)
+            result["ok_requests"] += row.get("successes", 0)
+        return result
     ok = func.coalesce(UsageLog.error_kind, "").in_(_OK_KINDS)
     query = db.query(
         func.count(UsageLog.id),
@@ -152,6 +172,29 @@ def _cache_hit(db: Session, since: datetime, scope_ids=None) -> dict:
     if first_cached and first_cached > since:
         start = first_cached
         note = "自 %s 起（此前的上游响应不含缓存字段）" % first_cached.strftime("%Y-%m-%d")
+    if scope_ids is None:
+        rows = _overview_rollup_rows(db, start)
+        totals = {"prompt_tokens": 0, "cached_tokens": 0, "successes": 0}
+        platforms = {}
+        for (pid, _model), values in rows.items():
+            bucket = platforms.setdefault(pid, dict.fromkeys(totals, 0))
+            for field in totals:
+                amount = int(values.get(field, 0))
+                totals[field] += amount
+                bucket[field] += amount
+        by_platform = []
+        for pid, values in platforms.items():
+            prompt, cached = values["prompt_tokens"], values["cached_tokens"]
+            if prompt > 0:
+                by_platform.append({"platform": pid, "label": _platform_label_of(pid),
+                    "prompt_tokens": prompt, "cached_tokens": cached,
+                    "miss_tokens": max(0, prompt - cached), "rate": cached / prompt,
+                    "samples": values["successes"]})
+        by_platform.sort(key=lambda item: -item["prompt_tokens"])
+        prompt, cached = totals["prompt_tokens"], totals["cached_tokens"]
+        return {"cached_tokens": cached, "prompt_tokens": prompt,
+                "miss_tokens": max(0, prompt - cached), "rate": cached / prompt if prompt else None,
+                "samples": totals["successes"], "note": note, "by_platform": by_platform[:6]}
     row = db.query(
         func.coalesce(func.sum(UsageLog.prompt_tokens), 0),
         func.coalesce(func.sum(UsageLog.cached_tokens), 0),
@@ -467,6 +510,19 @@ def overview(days: int = Query(default=1, ge=1, le=30),
              request: Request = None,
              _: bool = Depends(require_admin),
              db: Session = Depends(get_db)):
+    from admin.stats_cache import cached
+    platform, realm = platform_scope.from_request(request)
+    key = _shared_key(_cache_key(days, platform, realm, sections) + "|" + _day_start().isoformat())
+    def compute():
+        db.info['overview_rollup_rows'] = {}
+        try:
+            return _compute_overview(days, sections, request, _, db)
+        finally:
+            db.info.pop('overview_rollup_rows', None)
+    return cached(key, compute, _ttl_for(days))
+
+
+def _compute_overview(days, sections, request, _, db):
     """首页总览：一次返回所有需要的聚合。
 
     平台作用域：控制台带 `X-Platform` 时只统计该平台（与其它面板一致）；

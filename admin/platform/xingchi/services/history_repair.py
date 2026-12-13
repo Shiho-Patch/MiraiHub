@@ -22,14 +22,12 @@ Codex 客户端会把个别子代理（sub-agent）的**纯文本**消息塞进 
 所以这里按第 2/3 条做：**只改坏的那一块，正文一个字不动**。删项会让模型凭空
 丢掉一段对话，改键名会让它「以为读到了其实没读」——两种都是坏结果。
 
-## 只修真坏的，真密文原样保留
+## 范围与形状检查
 
-Fernet token 的版本字节是 0x80，base64 后固定以 `gAAAAA` 开头。所以判据很硬：
-
-  * 以 `gAAAAA` 开头且能 base64 解出 0x80 → **真密文**，原样发给上游（它能解）；
-  * 其余 → 当纯文本处理，改结构不改内容。
-
-这样不会把合法的加密推理链（`reasoning.encrypted_content`）误伤成文本。
+仅检查消息 item 及其直接 content parts，不遍历工具参数、输入或结果。
+Fernet 外形检查只用于保留可能的密文；没有密钥不能证明认证有效。
+以加密前缀开头或形似编码数据的未知载荷也保留，避免把不透明数据当正文。
+reasoning 和未知 item 类型保持不变。
 
 ## 开关
 
@@ -42,6 +40,7 @@ import binascii
 import json
 import logging
 import os
+import re
 
 logger = logging.getLogger("admin.platform.xingchi.history_repair")
 
@@ -68,11 +67,7 @@ def enabled() -> bool:
 
 
 def looks_like_fernet(value: str) -> bool:
-    """是不是真的 Fernet 密文（能交给上游去解）。
-
-    判据只有两条，都很硬：长度够（Fernet 最短 73 字节 → base64 后 100 字符左右）
-    且 base64 解出来的第一个字节是版本号 0x80。纯文本几乎不可能同时满足。
-    """
+    """Only a shape heuristic; authenticity and decryption are unknown."""
     text = (value or "").strip()
     if len(text) < _FERNET_MIN_CHARS or len(text) % 4:
         return False
@@ -81,6 +76,12 @@ def looks_like_fernet(value: str) -> bool:
     except (binascii.Error, ValueError, UnicodeEncodeError):
         return False
     return bool(raw) and raw[0] == _FERNET_VERSION
+
+
+def _opaque_payload(payload: str) -> bool:
+    text = payload.strip()
+    return (looks_like_fernet(text) or text.startswith("gAAAAA")
+            or len(text) >= 24 and re.fullmatch(r"[A-Za-z0-9_+/=-]+", text) is not None)
 
 
 def _payload_of(mapping: dict) -> tuple[str, str]:
@@ -99,7 +100,7 @@ def _repair_part(part):
     if str(part.get("type") or "") != "encrypted_content":
         return part, False
     key, payload = _payload_of(part)
-    if not key or looks_like_fernet(payload):
+    if not key or _opaque_payload(payload):
         return part, False
     return {"type": "input_text", "text": payload}, True
 
@@ -113,17 +114,21 @@ def _repair_item(item):
     # 形态 A：整个 item 就是 encrypted_content（Codex 子代理消息的另一种写法）
     if typ == "encrypted_content":
         key, payload = _payload_of(item)
-        if not key or looks_like_fernet(payload):
+        if not key or _opaque_payload(payload):
             return item, False, ""
         role = str(item.get("role") or _DEFAULT_ROLE)
         if role not in {"user", "assistant", "developer", "system"}:
             role = _DEFAULT_ROLE
-        return {"type": "message", "role": role,
-                "content": [{"type": "input_text", "text": payload}]}, True, "item"
+        out = {key: value for key, value in item.items() if key not in _PAYLOAD_KEYS}
+        out.update(type="message", role=role,
+                   content=[{"type": "input_text", "text": payload}])
+        return out, True, "item"
 
     # 形态 B：agent_message / message 里有一个 encrypted_content part
     content = item.get("content")
-    if isinstance(content, list):
+    is_message = typ in _MESSAGE_TYPES or (not typ and item.get("role") in {
+        "user", "assistant", "developer", "system"})
+    if is_message and isinstance(content, list):
         repaired = []
         changed = 0
         for part in content:
@@ -133,10 +138,6 @@ def _repair_item(item):
         if changed:
             out = dict(item)
             out["content"] = repaired
-            if typ and typ not in _MESSAGE_TYPES and typ != "message":
-                # 未知类型但 content 被修了：退化成普通 message 更安全
-                out["type"] = "message"
-                out.setdefault("role", _DEFAULT_ROLE)
             return out, True, "part"
     return item, False, ""
 
@@ -146,7 +147,8 @@ def repair(body: dict) -> tuple[dict, dict]:
 
     返回 (新 body, 统计)。**幂等**：对已修好的 body 再跑一次不会变。
     """
-    stats = {"items": 0, "parts": 0, "dropped": 0, "disabled": False}
+    stats = {"items": 0, "parts": 0, "dropped": 0,
+             "sanitized": 0, "disabled": False}
     if not enabled():
         stats["disabled"] = True
         return body, stats
@@ -157,6 +159,17 @@ def repair(body: dict) -> tuple[dict, dict]:
     out_items = []
     touched = False
     for item in items:
+        if isinstance(item, dict):
+            typ = str(item.get("type") or "")
+            is_message = typ in _MESSAGE_TYPES or (not typ and item.get("role") in {
+                "user", "assistant", "developer", "system"})
+            content = item.get("content")
+            if typ == "encrypted_content":
+                stats["sanitized"] += 1
+            elif is_message and isinstance(content, list):
+                stats["sanitized"] += sum(
+                    isinstance(part, dict) and part.get("type") == "encrypted_content"
+                    for part in content)
         new_item, changed, kind = _repair_item(item)
         if changed:
             touched = True

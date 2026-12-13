@@ -3,7 +3,7 @@ import json
 import logging
 import queue
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from admin.db import SessionLocal
 from admin.models import Account, SystemSetting
@@ -22,6 +22,58 @@ _resource_pending = set()
 _model_init_lock = threading.Lock()
 
 
+def _initialize_models(account_id, platform):
+    from admin.models import ModelConfig
+    from admin.routers.models import _do_sync_models, _invalidate_routing_cache
+    with _model_init_lock, SessionLocal() as db:
+        state = states(db, [account_id], prefix=_RESOURCE_PREFIX).get(account_id, {})
+        if state.get('sync_models') or db.query(ModelConfig.id).filter(ModelConfig.platform == platform).first() is None:
+            _do_sync_models(db, platform=platform)
+            _invalidate_routing_cache()
+
+
+def _initialize_platform_account(account_id, platform):
+    from admin.platform import registry
+    errors = []
+    # 平台自己说「现在刷不了，稍后再说」（站点限流 / 控制面熔断）时的结果。
+    # 单独拿出来：这不是失败，不该打 ERROR + 堆栈，也不该把账号标成 failed。
+    deferred = None
+    try:
+        with SessionLocal() as db:
+            account = db.get(Account, account_id)
+            if account is None:
+                return
+            spec = registry.spec_of_account(account)
+            gateway = registry.load_platform_gateway(spec, spec.realm) if spec else None
+            if gateway is None:
+                raise RuntimeError('平台未提供账号刷新能力')
+            result = gateway.account_ops().refresh(db, account_id)
+            if isinstance(result, dict) and result.get('ok') is False:
+                if result.get('retryable') and not result.get('need_login'):
+                    deferred = result
+                else:
+                    raise RuntimeError(result.get('message') or result.get('error') or '额度刷新失败')
+            db.commit()
+    except Exception:
+        errors.append('余额刷新失败，可在账号页重试')
+        _log.exception('新增账号余额刷新失败 account_id=%s platform=%s', account_id, platform)
+    try:
+        _initialize_models(account_id, platform)
+    except Exception:
+        errors.append('初始模型同步失败，可在模型页重试')
+        _log.exception('初始模型同步失败 account_id=%s platform=%s', account_id, platform)
+    if deferred is not None and not errors:
+        # 状态留在 `queued`：下一次启动的 `resume()` 与平台自己的余额维护都会
+        # 接着刷，不需要运维手动点。日志只留一行 WARNING，不进 traceback。
+        message = str(deferred.get('error') or '刷新暂缓，稍后自动重试')
+        _save_resource(account_id, 'queued', [message],
+                       retry_after=deferred.get('retry_after'))
+        _log.warning('新增账号余额刷新暂缓 account_id=%s platform=%s：%s',
+                     account_id, platform, message)
+        return
+    _save_resource(account_id, 'failed' if errors else 'completed', errors)
+
+
 def _resource_region_issue(auth_json):
     try:
         auth = json.loads(auth_json).get('auth') or {}
@@ -38,9 +90,12 @@ def _resource_worker():
         account_id = _resources.get()
         try:
             _save_resource(account_id, 'running')
+            with SessionLocal() as db:
+                platform = db.query(Account.platform).filter(Account.id == account_id).scalar()
+            if platform and platform != 'workbuddy':
+                _initialize_platform_account(account_id, platform)
+                continue
             from admin import backend
-            from admin.models import ModelConfig
-            from admin.routers.models import _do_sync_models
             errors = []
             with SessionLocal() as db:
                 acc = db.query(Account).filter(Account.id == account_id).first()
@@ -96,9 +151,7 @@ def _resource_worker():
             try:
                 # First-account initialization is independent of the slow reward
                 # queue. Preserve existing model toggles on subsequent imports.
-                with _model_init_lock, SessionLocal() as db:
-                    if db.query(ModelConfig).first() is None:
-                        _do_sync_models(db, account_id=account_id)
+                _initialize_models(account_id, 'workbuddy')
             except Exception:
                 errors.append('初始模型同步失败，可在模型页重试')
                 _log.exception('初始模型同步失败 account_id=%s', account_id)
@@ -115,15 +168,37 @@ def _resource_worker():
             _resources.task_done()
 
 
-def _save_resource(account_id, status, errors=None):
+def _save_resource(account_id, status, errors=None, sync_models=None, retry_after=None):
     with SessionLocal() as db:
         key = _RESOURCE_PREFIX + str(account_id)
         row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
         if row is None:
             row = SystemSetting(key=key)
             db.add(row)
-        row.value = json.dumps({'status': status, 'errors': errors or [],
-                                'updated_at': datetime.utcnow().isoformat()}, ensure_ascii=False)
+        previous = {}
+        try:
+            previous = json.loads(row.value or '{}')
+        except (TypeError, ValueError):
+            pass
+        if not isinstance(previous, dict):
+            previous = {}
+        force_models = bool(sync_models if sync_models is not None else previous.get('sync_models'))
+        if status == 'completed':
+            force_models = False
+        state = {'status': status, 'errors': errors or [],
+                 'sync_models': force_models,
+                 'updated_at': datetime.utcnow().isoformat()}
+        # 「稍后重试」的落点：调用方（控制台 / 运维）能看到该等多久，
+        # 重启恢复也不会因为丢了这个字段而当场再撞一次限流。
+        try:
+            seconds = int(retry_after or 0)
+        except (TypeError, ValueError):
+            seconds = 0
+        if seconds > 0:
+            state['retry_after'] = min(seconds, 3600)
+            state['retry_at'] = (datetime.utcnow()
+                                 + timedelta(seconds=min(seconds, 3600))).isoformat()
+        row.value = json.dumps(state, ensure_ascii=False)
         db.commit()
 
 
@@ -148,25 +223,17 @@ def _is_workbuddy_account(account_id) -> bool:
         return True
 
 
-def enqueue_resources(account_id):
-    """Balance/model initialization must not wait for growth tasks to finish.
-
-    **只处理 WorkBuddy 账号**：这条流程用的是 converter 的
-    `CredentialManager`（读 `auth` / `account` 字段），而 Trae 的凭证是
-    `iCubeAuthInfo` 那套（`token` / `refreshToken`），结构完全不同。
-    把 Trae 账号送进来必然抛 `CredentialError("凭证缺少 auth")`，
-    写进 `last_err_msg` 后界面上就显示成「这个号有问题」——
-    但号本身是好的，是流程用错了。
-
-    Trae 账号的额度刷新走 `admin.trae.services.pool.refresh_quota`。
-    """
-    if not _is_workbuddy_account(account_id):
-        return
+def enqueue_resources(account_id, *, sync_platforms=()):
+    """Queue platform-aware balance and first-platform model initialization."""
     try:
+        with SessionLocal() as db:
+            platform = db.query(Account.platform).filter(Account.id == account_id).scalar()
+            if platform is None:
+                return
         with _lock:
             if account_id in _resource_pending:
                 return
-            _save_resource(account_id, 'queued')
+            _save_resource(account_id, 'queued', sync_models=True if platform in sync_platforms else None)
             _resource_pending.add(account_id)
             while len(_resource_workers) < 2:
                 worker = threading.Thread(target=_resource_worker, daemon=True, name='wb-account-resources')

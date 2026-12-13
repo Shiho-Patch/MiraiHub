@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-workbuddy2api — 把 CodeBuddy / WorkBuddy 的订阅暴露成标准 OpenAI 兼容 API。
+MiraiHub — 把 CodeBuddy / WorkBuddy 的订阅暴露成标准 OpenAI 兼容 API。
 
 原理（直连后端，原生 function calling）：
   - 读取本机已登录的 CodeBuddy 桌面端凭据（auth 文件里的 token / uid / enterpriseId）。

@@ -305,7 +305,7 @@ def _tcp_ok(host: str, port: int, timeout: float = 2.0) -> bool:
 
 
 def _parse_hostport(url: str, default_port: int):
-    """从 `mysql+pymysql://u:p@h:3306/db` 这类 URL 里取 host/port。"""
+    """从数据库 URL 里取 host/port：`mysql+pymysql://` 之后是「用户:口令@主机:端口/库」。"""
     try:
         tail = url.split("://", 1)[-1]
         tail = tail.split("@", 1)[-1] if "@" in tail else tail
@@ -413,7 +413,7 @@ def report(items: list[Item]) -> str:
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(
-        description="workbuddy2api 运行环境自检（只读，不修改任何东西）")
+        description="MiraiHub 运行环境自检（只读，不修改任何东西）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     ap.add_argument("--fast", action="store_true",
                     help="跳过慢检查（如实际获取设备 token）")

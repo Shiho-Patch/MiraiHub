@@ -127,7 +127,7 @@ def test_native_responses_wire_and_account_lifecycle(monkeypatch, stream, reject
         response = await g._forward(None, "/v1/responses", body, mode="responses")
         if compact_mode in ("off", "shadow") and reject_first:
             assert response.status_code == 400
-            assert json.loads(response.body)["error"]["code"] == "upstream_error"
+            assert json.loads(response.body)["error"]["code"] == "session_turn_limit_exceeded"
             return
         assert response.status_code == 200
         assert response.headers["X-Xingchi-Compaction"] == "%d/%d" % (

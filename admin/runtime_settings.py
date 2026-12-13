@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -49,8 +50,27 @@ G_ANTH = "Anthropic /v1/messages"
 G_KEEP = "保活与封号复核"
 G_LOG = "记录与上游标识"
 G_LIFE = "定时任务与关停"
+G_MARVIS = "Marvis QIMEI 与本地纯签"
+ENV_FIELDS = {
+    "QIMEI_PYTHON_GENERATOR_CONFIG": "",
+    "QIMEI_PYTHON_GENERATOR_ENABLED": "1",
+    "QIMEI_GEN_INPROCESS": "1",
+    "QIMEI_GEN_URL": "",
+    "QIMEI_GEN_TIMEOUT": "30",
+    "MARVIS_QIMEI_APP_KEY": "0WIN06Y06DKV1IUQ",
+    "MARVIS_USKEY_BACKEND": "local",
+}
 
 CATALOG: list[Field] = [
+    Field("MARVIS_QIMEI_APP_KEY", "QIMEI 应用标识 app_key", G_MARVIS, "str",
+          "默认使用已验证的 Marvis 应用标识，保存后下一次生成立即使用"),
+    Field("QIMEI_PYTHON_GENERATOR_CONFIG", "生成器 JSON 配置文件", G_MARVIS, "str",
+          "可填写本机绝对路径；桌面版自动提供可编辑的默认文件，保存后立即读取"),
+    Field("QIMEI_PYTHON_GENERATOR_ENABLED", "启用 Python 生成器", G_MARVIS, "bool"),
+    Field("QIMEI_GEN_INPROCESS", "进程内 Python 生成", G_MARVIS, "bool"),
+    Field("QIMEI_GEN_URL", "外部 QIMEI 服务（可选）", G_MARVIS, "str", "留空使用本地 Python"),
+    Field("QIMEI_GEN_TIMEOUT", "QIMEI 生成超时（秒）", G_MARVIS, "float", "", 5, 125),
+    Field("MARVIS_USKEY_BACKEND", "签名后端", G_MARVIS, "str", "local = 本地纯签；remote / dll / mint 为显式兼容选项"),
     # ---- 网关与超时 ----
     Field("GATEWAY_REQUEST_TIMEOUT", "网关总时限（秒）", G_GATE, "float", "单个请求的端到端硬上限", 1, None, 1),
     Field("GATEWAY_WAIT_TIMEOUT", "排队等待上限（秒）", G_GATE, "float", "进池前的最长排队等待", 0, None, 1),
@@ -150,6 +170,18 @@ CATALOG: list[Field] = [
 
 BY_ATTR = {f.attr: f for f in CATALOG}
 
+for _attr, _fallback in ENV_FIELDS.items():
+    _raw = os.environ.get(_attr) or _fallback
+    _kind = BY_ATTR[_attr].kind
+    setattr(settings, _attr, _raw in ("1", "true", "True") if _kind == "bool"
+            else float(_raw) if _kind == "float" else _raw)
+
+
+def _set_value(attr, value):
+    setattr(settings, attr, value)
+    if attr in ENV_FIELDS:
+        os.environ[attr] = ("1" if value else "0") if isinstance(value, bool) else str(value or "")
+
 # 模块导入即快照 .env 默认值（此时还没套任何覆盖）。
 _ENV_DEFAULTS: dict[str, object] = {f.attr: getattr(settings, f.attr, None) for f in CATALOG}
 
@@ -168,6 +200,10 @@ def _coerce(field: Field, raw: str):
     elif field.kind == "float":
         value = float(text) if text else 0.0
     else:
+        if field.attr == "MARVIS_USKEY_BACKEND" and text not in ("local", "mint", "remote", "dll"):
+            raise ValueError("请选择 local / mint / remote / dll")
+        if field.attr == "MARVIS_QIMEI_APP_KEY" and (not text.isascii() or not 1 <= len(text) <= 32):
+            raise ValueError("app_key 应为 1 到 32 位 ASCII 字符")
         return text
     if field.minimum is not None and value < field.minimum:
         raise ValueError(f"不能小于 {field.minimum:g}")
@@ -222,7 +258,7 @@ def apply_overrides(db: Session) -> int:
         if field is None:
             continue
         try:
-            setattr(settings, attr, _coerce(field, row.value))
+            _set_value(attr, _coerce(field, row.value))
             applied += 1
         except (ValueError, TypeError) as exc:
             _logger.warning("运行配置 %s=%r 非法已忽略：%s", attr, row.value, exc)
@@ -253,7 +289,7 @@ def save(db: Session, updates: dict) -> dict:
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             if db.query(SystemSetting).filter(SystemSetting.key == key).first():
                 db.query(SystemSetting).filter(SystemSetting.key == key).delete()
-            setattr(settings, attr, _ENV_DEFAULTS[attr])
+            _set_value(attr, _ENV_DEFAULTS[attr])
             if attr == "LOG_REQUEST_PAYLOAD":
                 from admin.request_payload import configure
                 configure(None)
@@ -276,7 +312,7 @@ def save(db: Session, updates: dict) -> dict:
             db.add(SystemSetting(key=key, value=str(value)))
         else:
             row.value = str(value)
-        setattr(settings, attr, value)
+        _set_value(attr, value)
         changed.append(attr)
     db.commit()
     apply_overrides(db)

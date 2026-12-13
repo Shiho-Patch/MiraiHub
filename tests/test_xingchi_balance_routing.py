@@ -233,12 +233,13 @@ def test_balance_failure_terminal_invalidates_without_replay_or_numeric_zero(h, 
         assert xa.known_balance_of(h.account(1)) == 99
         assert xa.sticky_get(h.affinity(sid)) is None
         assert h.pick(h.affinity(sid)).id == 2
-        assert queued == [(1, {})]
+        assert not queued and xa.balance_failure_strikes(1) == 1
     h.run(check())
 
 
 def test_balance_failure_queue_error_keeps_terminal_and_slot_cleanup(h):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     def rejected(_aid):
         raise RuntimeError('synthetic queue rejection')
     h.mp.setattr(gw, '_queue_balance_refresh', rejected)
@@ -271,7 +272,9 @@ def test_balance_unavailable_generation_cannot_be_cleared_by_old_observation(h):
         assert xa.account_generation_of(1) == second
         h.commit(acc, info, 'synthetic-generation')
         assert xa.sticky_get('synthetic-generation') is None
-        assert h.pick().id == 1
+        assert h.pick().id == 2  # the still-held slot makes the idle peer rank first
+        held.release()
+        assert h.pick().id == 1  # once idle, the recovered higher-balance account ranks first
     finally:
         held.release()
 

@@ -36,6 +36,8 @@ def history(total, shape="pairs"):
     items = [user()] + [item for i in range(total - 1) for item in pair(i)]
     if shape == "control":
         items += [{"type": "compaction_trigger"}]
+    elif shape == "control_v2":
+        items += [{"type": "compaction_trigger_v2"}]
     return items
 
 
@@ -84,7 +86,8 @@ def transport(monkeypatch):
     terminal = g._sse({"type": "response.completed", "response": {
         "status": "completed", "output": []}})
     def opened(_path, body, _key):
-        assert c.count_model_turns(body["input"], mode="turns") <= 100
+        if not c.is_compaction_request(body["input"]):
+            assert c.count_model_turns(body["input"], mode="turns") <= 100
         assert c.validate(body["input"]) == []
         state.sent.append(copy.deepcopy(body))
         source = io.BytesIO(terminal)
@@ -104,14 +107,15 @@ def transport(monkeypatch):
 
 @pytest.mark.parametrize("mode", [None, "off", "shadow", "fold", "flatten_all"])
 @pytest.mark.parametrize("total", [99, 100, 101, 125])
-@pytest.mark.parametrize("shape", ["users", "pairs", "control"])
+@pytest.mark.parametrize("shape", ["users", "pairs", "control", "control_v2"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_all_modes_guard_actual_asgi_send(transport, monkeypatch, mode, total, shape, stream):
     if mode is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
     original = history(total, shape)
     effective_mode = mode or "fold"
-    expected = 422 if total > 100 and (effective_mode not in {"fold", "flatten_all"} or shape == "control") else 200
+    expected = (200 if shape == "control" else
+                422 if total > 100 and effective_mode not in {"fold", "flatten_all"} else 200)
     response = transport.http.post("/v1/responses", json={"input": original, "stream": stream,
         "model": "synthetic", "prompt_cache_key": "synthetic-pck"})
     assert response.status_code == expected, response.text

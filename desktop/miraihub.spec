@@ -15,6 +15,7 @@ MACOS = sys.platform == 'darwin'
 name = (f'miraihub-{version}-macos-{ARCH}' if MACOS
         else f'miraihub-{version}-windows-x64')
 datas = [(str(root / 'admin/static'), 'admin/static'),
+         (str(root / 'admin/platform/marvis/core/qimei_default.json'), 'admin/platform/marvis/core'),
          # 后台前端只有一个实现（Vue 3 构建产物）。旧的 admin/console 已在
          # 1.1.6 删除，spec 若继续收它，PyInstaller 会报
          # 「Unable to find 'admin/console'」并中断整个构建。

@@ -13,7 +13,11 @@ if __name__ == "__main__":
         if sys.stderr is None:
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from desktop.app import backend, run
-    if len(sys.argv) == 3 and sys.argv[1] == "--backend":
+    if len(sys.argv) == 3 and sys.argv[1] == "--qimei-check":
+        # Explicit packaging diagnostic: one real issuance, no account/DB writes.
+        from desktop.qimei_check import run_check
+        sys.exit(run_check(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--backend":
         # 后端跑在独立进程里，父进程（桌面壳）要靠**退出码**区分两种情况：
         #   0  —— 正常停止（用户点停止/退出，或收到 SIGTERM）
         #   75 —— 已受理的计划重启（Web 重启 / 更新），应该开下一代

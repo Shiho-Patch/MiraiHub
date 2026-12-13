@@ -70,6 +70,10 @@ def scope_accounts(query, account_id=None, key_id=None, key=None):
     传整个 ApiKey 对象最省，以后新增约束也不用再改签名。
     """
     own_id = int(getattr(key, "id", 0) or key_id or 0)
+    bound_platform = str(getattr(key, "platform", "") or "").strip().lower()
+    if bound_platform:
+        from admin.platform.dispatch import _storage_of
+        query = query.filter(Account.platform == _storage_of(bound_platform))
     # 本 Key 自己独占的账号，任何分支都不能把自己排除掉
     mine = set(_multi_ids(key)) if key is not None else set()
     if account_id:

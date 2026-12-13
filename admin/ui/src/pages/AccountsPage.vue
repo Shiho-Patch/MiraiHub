@@ -24,7 +24,7 @@ import { NDropdown, NInput, NInputNumber, NModal, NSelect, NSwitch, type Dropdow
 import { ChevronDown, Download, MoreHorizontal, Plus } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import { Btn, ErrorBlock, JobProgress, type JobItem, type SorterPayload } from '@/components'
-import { useConfirm, useJob, useTableQuery, useToast } from '@/composables'
+import { useConfirm, useJob, usePolling, useTableQuery, useToast } from '@/composables'
 import { registerCommand } from '@/layout/commandRegistry'
 import { usePlatformStore } from '@/stores/platform'
 import { fmtCredit, fmtInt } from '@/utils/format'
@@ -1054,6 +1054,12 @@ onBeforeUnmount(() => {
  * 数据回来直接替换；手动刷新 / 切平台仍走普通 load()，表格照常显示加载态。
  */
 const silentRefresh = ref(false)
+const resourcePolling = usePolling(async () => {
+  if (loading.value || !items.value?.some(item => ['queued', 'running'].includes(String(item.resource_initialization?.status)))) return
+  silentRefresh.value = true
+  try { await load() } finally { silentRefresh.value = false }
+}, 3000, { immediate: false })
+onMounted(() => resourcePolling.start())
 useRevisit(async () => {
   silentRefresh.value = true
   try {

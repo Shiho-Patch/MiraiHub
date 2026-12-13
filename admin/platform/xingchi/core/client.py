@@ -81,11 +81,14 @@ def stream_idle_seconds() -> float:
 class UpstreamError(Exception):
     """上游明确返回的错误（带状态码与响应体）。"""
 
-    def __init__(self, status: int, body: str, *, url: str = ""):
+    def __init__(self, status: int, body: str, *, url: str = "", retry_after=None):
         super().__init__(f"upstream {status}: {body[:200]}")
         self.status = status
         self.body = body
         self.url = url
+        self.retry_after = (str(retry_after)[:128]
+                            if isinstance(retry_after, (str, int, float))
+                            and not isinstance(retry_after, bool) else None)
 
     def json(self) -> dict:
         try:
@@ -134,7 +137,8 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
 def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0,
@@ -154,7 +158,8 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0,
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
 def _get_json(path: str, key: str, *, timeout: float = 30.0,
@@ -175,7 +180,8 @@ def _get_json(path: str, key: str, *, timeout: float = 30.0,
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
 def catalog_models(payload: dict) -> list[dict]:
@@ -251,12 +257,15 @@ def catalog_models(payload: dict) -> list[dict]:
 
 def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dict]:
     """模型清单。优先读 Codex 目录（带上下文/思考档位），失败再退回普通接口。"""
+    request_options = {"timeout": timeout}
+    if proxy:
+        request_options["proxy"] = proxy
     payload: dict = {}
     if CODEX_CLIENT_VERSION:
         try:
             payload = _get_json(
                 "/v1/models?client_version=" + quote(CODEX_CLIENT_VERSION),
-                key, timeout=timeout, proxy=proxy,
+                key, **request_options,
             )
         except UpstreamError as exc:
             if exc.status not in (400, 404, 405, 422):
@@ -265,5 +274,5 @@ def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dic
     if isinstance(payload.get("models"), list):
         return catalog_models(payload)
     plain = payload if isinstance(payload.get("data"), list) else _get_json(
-        "/v1/models", key, timeout=timeout, proxy=proxy)
+        "/v1/models", key, **request_options)
     return plain.get("data") or []

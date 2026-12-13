@@ -316,6 +316,11 @@ def configure_env_file(base: Path) -> list:
     在数据目录里就能看见"这版新增了什么开关"。
     """
     env_file = base / ".env"
+    if env_file.is_file():
+        from dotenv import dotenv_values
+        for key, value in dotenv_values(env_file).items():
+            if value is not None and key.startswith(("QIMEI_", "MARVIS_")):
+                os.environ[key] = value
     template = _env_template_path()
     try:
         from admin import env_sync
@@ -346,9 +351,20 @@ def configure_environment(base: Path) -> dict:
     if "converter_api_key" not in config:
         config["converter_api_key"] = "wb-" + secrets.token_urlsafe(32)
         atomic_json(file, config)
+    database = Path(config.get("database_path") or base / "workbuddy.db").expanduser().resolve()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    original = Path(config.get("database_migrate_from") or base / "workbuddy.db")
+    if config.get("database_migrate_from") and database.exists():
+        raise RuntimeError("目标数据库已存在，已停止切换以保留两个文件，请检查数据目录 config.json")
+    if database != original.resolve() and not database.exists() and original.is_file():
+        import sqlite3
+        with sqlite3.connect(original) as source, sqlite3.connect(database) as destination:
+            source.backup(destination)
+        config.pop("database_migrate_from", None)
+        atomic_json(file, config)
     os.environ.update({"WORKBUDDY_DESKTOP": "1", "WORKBUDDY_CLIENT_RUNTIME": "1",
                        "WORKBUDDY_DESKTOP_DATA": str(base),
-                       "ADMIN_DATABASE_URL": "sqlite:///" + (base / "workbuddy.db").as_posix(),
+                       "ADMIN_DATABASE_URL": "sqlite:///" + database.as_posix(),
                        "ADMIN_GATEWAY_LIMIT_BACKEND": "memory", "ADMIN_HOST": "0.0.0.0",
                        "ADMIN_USERNAME": config["username"], "ADMIN_PASSWORD": config["password"],
                        "ADMIN_JWT_SECRET": config["jwt_secret"], "PYTHONUTF8": "1",
@@ -357,6 +373,8 @@ def configure_environment(base: Path) -> dict:
     # 先把壳算好的值钉住，再读用户的 .env：override=False 保证数据库/端口/口令
     # 不会被一份老 `.env` 覆盖（那是"升级后连不上自己库"的经典死法）。
     configure_env_file(base)
+    from desktop.marvis_config import configure_marvis
+    configure_marvis(base)
     configure_node(base)
     os.chdir(base)
     return config

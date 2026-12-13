@@ -1019,6 +1019,19 @@ def reward_events(account_id: int | None = None, limit: int = 50,
 
 @router.post("/refresh-all")
 def refresh_all(_=Depends(require_admin)):
+    # 站点在限流退避 / 控制面熔断时，整批号会一次上游都打不到，逐号刷只会
+    # 刷出 N 条「刷新暂未完成」。入口处直接跳过，和 `xingchi_rewards` 同一口径。
+    try:
+        from admin.platform.xingchi.services import site_gate
+
+        paused = site_gate.paused()
+    except Exception:  # noqa: BLE001 - 闸门本身不能挡住刷新
+        paused = None
+    if paused is not None:
+        return {"ok": True, "skipped": paused.get("reason"),
+                "retry_after": paused.get("retry_after"),
+                "summary": "站点限流/不可达，本轮刷新跳过"}
+
     def one(db, aid, item):
         try:
             r = pg.XingchiGateway().account_ops().refresh(db, aid)
@@ -1030,6 +1043,13 @@ def refresh_all(_=Depends(require_admin)):
                 pass
             raise
         if not r.get("ok"):
+            if r.get("retryable"):
+                # 站点限流 / 熔断：号没坏，只是现在打不通。记 skipped，
+                # 别把它算成失败，也别提示「请重新登录」。
+                item.update({"state": "skipped",
+                             "degraded": r.get("error", ""),
+                             "retry_after": r.get("retry_after")})
+                return
             item["need_login"] = r.get("need_login") is True
             raise RuntimeError("登录凭据缺失或已失效，请重新登录" if item["need_login"]
                                else "刷新暂未完成，请稍后重试")

@@ -246,12 +246,13 @@ def test_retry_budget_must_progress_without_mutating_the_request(hard_limit):
     check_lossless(source, output, before)
 
 
-@pytest.mark.parametrize('budget,blocked', [(99, False), (100, False), (101, True)])
-def test_native_compact_control_obeys_the_hard_budget(budget, blocked):
+@pytest.mark.parametrize('budget', [99, 100, 101])
+def test_native_compact_control_bypasses_ordinary_turn_budget(budget):
     source = [message('user', i) for i in range(budget)] + [{'type': 'compaction_trigger'}]
     output, stats = c.fold_items(source, max_calls=90)
     assert output is source
-    assert bool(stats.get('blocked_reason')) is blocked
+    assert stats.get('control_exempt') is True
+    assert not stats.get('blocked_reason')
 
 
 @pytest.mark.parametrize('call_id', ['legacy-id', None])

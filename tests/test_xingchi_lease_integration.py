@@ -21,6 +21,8 @@ from tests.helpers.native_sandbox import isolated_admin
 @pytest.fixture(autouse=True)
 def native_lease_modules(monkeypatch, tmp_path):
     with isolated_admin(monkeypatch, tmp_path) as modules:
+        from admin.platform.xingchi.services import site_gate
+        site_gate.reset()
         for name, relative in (
             ('admin.platform.xingchi', 'admin/platform/xingchi'),
             ('admin.platform.xingchi.services', 'admin/platform/xingchi/services'),
@@ -45,7 +47,10 @@ def native_lease_modules(monkeypatch, tmp_path):
             modules.native(name)
         for name, value in bindings.items():
             monkeypatch.setitem(globals(), name, value)
-        yield
+        try:
+            yield
+        finally:
+            site_gate.reset()
 
 
 
@@ -54,6 +59,17 @@ def event(status='completed', **overrides):
                     usage=dict(input_tokens=7, output_tokens=3, total_tokens=10))
     response.update(overrides)
     return dict(type='response.' + status, response=response)
+
+
+def seed_balance_failure_strike(account_id=1):
+    """Model one prior real failure followed by a positive eligibility read."""
+    identity = xa.account_identity_of(account_id)
+    token = xa.begin_balance_unavailable(account_id, expected_identity=identity)
+    assert token is not None
+    assert xa.note_balance_unavailable(account_id, pending_token=token,
+                                       expected_identity=identity)
+    xa.clear_balance_unavailable(account_id)
+    return identity
 
 
 def wire(*events):
@@ -171,6 +187,7 @@ class Harness:
             xa._ACCOUNT_DROP_GENERATIONS.clear()
             xa._BALANCE_UNAVAILABLE.clear()
             xa._BALANCE_PENDING.clear()
+            xa._BALANCE_FAILURE_STRIKES.clear()
             xa._STICKY_INVALIDATION_GENERATION = 0
         self.clear_cache()
 
@@ -348,8 +365,9 @@ def test_soft_start_controls_real_ranked_admission(h, setting, env, override, ex
             assert lease is not None
             selected.append(acc.id)
             leases.append(lease)
-        assert selected == [1] * expected + [2]
-        assert xa.inflight_snapshot()['counts'] == {'1': expected, '2': 1}
+        assert selected[:2] == [1, 2]
+        assert xa.inflight_snapshot()['counts'] == {
+            '1': (expected + 2) // 2, '2': (expected + 1) // 2}
         assert h.opens == []
     finally:
         for lease in leases:
@@ -400,6 +418,22 @@ def test_full_pool_blocks_forward_and_models(h):
     h.run(check())
     assert h.opens == h.model_calls == []
     lease.release()
+
+
+def test_late_reaped_lease_release_does_not_consume_replacement(h):
+    stale = gw._AccountLease(1, None)
+    with xa._INFLIGHT_LOCK:
+        token, stamp = xa._INFLIGHT_LEASE[1][0]
+        xa._INFLIGHT_LEASE[1][0] = (token, stamp - 20.0)
+    dropped = xa.reap_stale_inflight(max_age_s=10.0)
+    assert len(dropped) == 1 and dropped[0][0] == 1
+    assert xa.inflight_of(1) == 0
+
+    current = gw._AccountLease(1, None)
+    stale.release()
+    assert xa.inflight_of(1) == 1
+    current.release()
+    assert xa.inflight_of(1) == 0
 
 
 def test_selection_failure_ownership(h):
@@ -852,10 +886,13 @@ def test_bounded_preopen_retry_and_send_guards(h):
             raise gw.client.UpstreamError(429, 'synthetic capacity error')
         h.transport = switch
         out = await h.forward()
-        assert out.status_code == 503 and json.loads(out.body)['error']['code'] == 'no_account'
-        assert len(h.opens) == gw.MAX_ATTEMPTS == 3
-        assert len({row['key'] for row in h.opens}) == 3
+        assert out.status_code == 429 and json.loads(out.body)['error']['code'] == 'rate_limit_exceeded'
+        assert 15 <= int(out.headers['Retry-After']) <= 16
+        assert len(h.opens) == 1
         assert xa.inflight_snapshot()['counts'] == {}
+        # Clear the synthetic site-wide gate before unrelated transport checks.
+        from admin.platform.xingchi.services import site_gate
+        site_gate.reset()
         h.reset_pool([{}])
         h.opens.clear()
         h.transport = None
@@ -910,7 +947,7 @@ def test_explicit_identity_priority_and_outbound_preservation(h, headers, expect
                 return source
         with h.mp.context() as patch:
             patch.setattr(gw.client, 'open_stream', h.native_open_stream)
-            patch.setattr(gw.client, '_opener', lambda: Opener())
+            patch.setattr(gw.client, '_opener', lambda *args, **kwargs: Opener())
             out = await gw._forward(request(headers), '/v1/responses', value,
                                     mode='responses', api_key=h.key)
         assert out.status_code == 200
@@ -1012,7 +1049,7 @@ def test_request_trace_actual_callers_and_writer_capture(h):
         def retry(path, body, key, **kwargs):
             attempt[0] += 1
             if attempt[0] == 1:
-                raise gw.client.UpstreamError(429, 'synthetic retry')
+                raise gw.client.UpstreamError(401, 'synthetic account failure')
             return Source(wire(event()))
         h.transport = retry
         out = await h.forward(sid='trace-retry')

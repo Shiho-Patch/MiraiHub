@@ -142,6 +142,17 @@ def get_db():
         db.close()
 
 
+#: 启动期裸 pymysql 的建连 / 读写硬超时（秒）。
+#:
+#: 为什么必须显式给：MySQL 进程没在监听时（被 OOM 杀掉、服务没起来、Windows 上
+#: 端口没有 RST 只有 SYN 超时），`socket.create_connection()` 会走系统级 SYN 重试，
+#: 单次能卡 20 秒以上。async 栈之外的这段代码跑在 startup 里，一卡就是**全站没有
+#: 心跳**（现场：`loop_watch` 打印 `socket.create_connection` 栈，13.3 秒无心跳）。
+#: 有了 3 秒上限，「连不上」就变成一个快速失败的普通错误，退避重试才有意义。
+_DB_CONNECT_TIMEOUT = float(os.getenv("ADMIN_DB_CONNECT_TIMEOUT", "3") or 3)
+_DB_IO_TIMEOUT = float(os.getenv("ADMIN_DB_IO_TIMEOUT", "8") or 8)
+
+
 def ensure_database():
     """若 DATABASE_URL 指向的库不存在则创建（仅 MySQL）。"""
     url = settings.DATABASE_URL
@@ -156,7 +167,9 @@ def ensure_database():
     port = int(host_port.split(":")[1]) if ":" in host_port else 3306
     import pymysql
 
-    conn = pymysql.connect(host=host, port=port, user=user, password=pwd, charset="utf8mb4")
+    conn = pymysql.connect(host=host, port=port, user=user, password=pwd, charset="utf8mb4",
+                           connect_timeout=_DB_CONNECT_TIMEOUT,
+                           read_timeout=_DB_IO_TIMEOUT, write_timeout=_DB_IO_TIMEOUT)
     try:
         with conn.cursor() as cur:
             cur.execute(f"CREATE DATABASE IF NOT EXISTS `{_quote_db_name(db_name)}` CHARACTER SET utf8mb4")
@@ -176,10 +189,28 @@ def ensure_database():
 _STARTUP_RETRIES = 30
 _STARTUP_RETRY_INTERVAL = 2.0
 
+#: 启动期「等数据库」的总预算（秒）——超过就**立即**降级启动，交后台探测恢复。
+#:
+#: 为什么要有总预算：`_startup()` 里这两步是串行阻塞的，原来各 30×2s = 60 秒，
+#: 加起来最长 120 秒。而这期间 uvicorn 还没有开始 serve（lifespan startup 没返回
+#: 之前它不接单），nginx 侧就是 502 / 前端一直转圈，loop_watch 还会不断打印
+#: 「事件循环卡死」。降级启动本身就是个已经实现好的正常路径（523 行起
+#: `start_degraded_readiness_probe` 会在后台探测、恢复后补跑初始化并发布就绪），
+#: 所以启动期只需要「确认一下能不能连」，确认不出来就交给它，不在启动里硬等。
+_STARTUP_CONNECT_BUDGET = float(os.getenv("ADMIN_DB_STARTUP_WAIT", "5") or 5)
+_STARTUP_INIT_BUDGET = float(os.getenv("ADMIN_DB_INIT_WAIT", "10") or 10)
 
-def _retry_db_startup(label: str, fn) -> bool:
-    """带退避地执行启动期数据库操作；全部失败时返回 False（调用方降级启动）。"""
+
+def _retry_db_startup(label: str, fn, *, budget_s: float | None = None) -> bool:
+    """带退避地执行启动期数据库操作；全部失败时返回 False（调用方降级启动）。
+
+    `budget_s` 是**墙钟总预算**：用完就不再重试，直接返回 False。默认取
+    `_STARTUP_CONNECT_BUDGET`，调用方按操作类型给不同的值（建表要久一点）。
+    """
+    budget = _STARTUP_CONNECT_BUDGET if budget_s is None else max(0.0, float(budget_s))
+    deadline = time.monotonic() + budget
     last: Exception | None = None
+    attempt = 0
     for attempt in range(1, _STARTUP_RETRIES + 1):
         try:
             fn()
@@ -193,11 +224,19 @@ def _retry_db_startup(label: str, fn) -> bool:
                     "数据库%s失败（第 %d/%d 次）：%s；%ss 后重试",
                     label, attempt, _STARTUP_RETRIES, e, _STARTUP_RETRY_INTERVAL,
                 )
-            time.sleep(_STARTUP_RETRY_INTERVAL)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "数据库%s：启动等待预算 %.1fs 已用完（共试 %d 次），立即降级启动，"
+                    "由后台探测在数据库恢复后补跑并发布就绪",
+                    label, budget, attempt,
+                )
+                return False
+            time.sleep(min(_STARTUP_RETRY_INTERVAL, remaining))
     logger.error(
         "数据库%s在 %d 次重试后仍失败，服务将以降级模式启动"
         "（进程保持存活，请求返回 503；数据库恢复后无需重启即可自愈）。最后错误：%s",
-        label, _STARTUP_RETRIES, last,
+        label, attempt, last,
     )
     return False
 
@@ -452,12 +491,13 @@ def init_db() -> bool:
 
         # 迁移：创建 system_settings / schedules 表（create_all 已处理，这里仅兜底）
 
-    return _retry_db_startup("建表/迁移", _do)
+    return _retry_db_startup("建表/迁移", _do, budget_s=_STARTUP_INIT_BUDGET)
 
 
-def wait_database_ready() -> bool:
-    """确保数据库存在（带重试）。返回 False 表示暂不可用，调用方降级启动。"""
-    return _retry_db_startup("连接/建库", ensure_database)
+def wait_database_ready(budget_s: float | None = None) -> bool:
+    """确保数据库存在（带重试 + 总预算）。返回 False 表示暂不可用，调用方降级启动。"""
+    return _retry_db_startup("连接/建库", ensure_database,
+                             budget_s=_STARTUP_CONNECT_BUDGET if budget_s is None else budget_s)
 
 
 def _backfill_usage_platform() -> None:

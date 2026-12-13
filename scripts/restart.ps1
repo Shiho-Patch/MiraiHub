@@ -4,112 +4,154 @@ param(
     [int]$ReadyTimeout = 180
 )
 
-# Reliable restart: stop -> wait until the old owner is really gone -> start ->
-# wait until ready. The old "stop, sleep 3s, start" sequence raced the drain:
-# the second start hit "operation in progress", stop signals piled up, and every
-# request in between got 503.
-#
-# ASCII only on purpose: Windows PowerShell decodes BOM-less UTF-8 as ANSI, and a
-# CJK path in this file would be mangled into a non-existent directory.
-
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $daemon = Join-Path $PSScriptRoot 'daemon.ps1'
-$log = Join-Path $root 'logs\restart-run.log'
+$logDir = Join-Path $root 'logs'
+$log = Join-Path $logDir 'restart-run.log'
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
 
 function Write-Log([string]$text) {
     $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $text
-    # Tee-Object has no -Encoding on Windows PowerShell 5.1; write explicitly.
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
     Add-Content -LiteralPath $log -Value $line -Encoding UTF8
     Write-Host $line
 }
 
 function Invoke-Daemon {
     param([string[]]$DaemonArgs)
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $daemon @DaemonArgs -Port $Port *> $null
-    return $LASTEXITCODE
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $daemon @DaemonArgs -Port $Port *> $null
+    return [int]$LASTEXITCODE
 }
 
-Write-Log "restart: port=$Port drain_timeout=$DrainTimeout ready_timeout=$ReadyTimeout"
+function Resolve-Python {
+    $candidates = @(
+        (Join-Path $root '.venv\Scripts\python.exe'),
+        (Join-Path $root 'venv\Scripts\python.exe'),
+        $env:PYTHON
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    $command = Get-Command python -ErrorAction SilentlyContinue
+    if ($command -and $command.Source) { return $command.Source }
+    $command = Get-Command py -ErrorAction SilentlyContinue
+    if ($command -and $command.Source) { return $command.Source }
+    return $null
+}
 
-# Record the worker that is serving right now, so "did it really restart" is
-# answerable by evidence instead of trust:
-#   before: worker pid + start time
-#   after : worker pid + start time (must differ and be newer)
 function Get-WorkerInfo {
-    $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+    $connection = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
         Select-Object -First 1
-    if (-not $conn) { return $null }
-    $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
-    if (-not $proc) { return $null }
-    return [pscustomobject]@{ Pid = $proc.Id; Started = $proc.StartTime }
+    if (-not $connection) { return $null }
+    $process = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue
+    if (-not $process) { return $null }
+    return [pscustomobject]@{ Pid = $process.Id; Started = $process.StartTime }
 }
 
-$before = Get-WorkerInfo
-if ($before) {
-    Write-Log ("before: worker pid={0} started={1:yyyy-MM-dd HH:mm:ss}" -f $before.Pid, $before.Started)
-} else {
-    Write-Log "before: nothing listening on $Port"
+function Wait-UntilReady {
+    param([int]$TimeoutSec, $BeforeWorker = $null, $RestartProcess = $null)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $statusCode = Invoke-Daemon -DaemonArgs @('-Status')
+        $afterWorker = Get-WorkerInfo
+        $workerChanged = $false
+        if ($afterWorker -and -not $BeforeWorker) {
+            $workerChanged = $true
+        } elseif ($afterWorker -and $BeforeWorker) {
+            $workerChanged = ($afterWorker.Pid -ne $BeforeWorker.Pid) -or
+                ($afterWorker.Started -gt $BeforeWorker.Started)
+        }
+
+        if ($statusCode -eq 0) {
+            if (-not $RestartProcess) { return $true }
+            $RestartProcess.Refresh()
+            if (($RestartProcess.HasExited -and $RestartProcess.ExitCode -eq 0) -or $workerChanged) {
+                return $true
+            }
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
 }
 
-$stopCode = Invoke-Daemon -DaemonArgs @('-Stop', '-WaitTimeout', "$DrainTimeout")
-Write-Log "stop returned $stopCode (0=stopped 4=draining 5=nothing running 6=status unknown)"
+Write-Log "restart requested: port=$Port drain_timeout=$DrainTimeout ready_timeout=$ReadyTimeout"
+$python = Resolve-Python
+if (-not $python) {
+    Write-Log 'Python interpreter not found; cannot restart or start the service.'
+    exit 1
+}
 
-# Wait for the old owner to disappear. Status exit code: 0 ready, 4
-# draining/starting, 5 no owner, 6 unknown.
-#
-# Important: the supervisor may bring the service back on its own before we get
-# to start anything (that is what happened at 15:23 on 2026-12-09: stop returned
-# 0, a new owner was ready 26s later). Treat "already ready" as success instead
-# of waiting forever for "no owner" and then reporting a false failure.
-$deadline = (Get-Date).AddSeconds($DrainTimeout)
-$gone = $false
-$alreadyReady = $false
-while ((Get-Date) -lt $deadline) {
-    $statusCode = Invoke-Daemon -DaemonArgs @('-Status')
-    if ($statusCode -eq 5) { $gone = $true; break }
-    if ($statusCode -eq 0) { $gone = $true; $alreadyReady = $true; break }
+# Let an in-flight start or drain finish before deciding whether to restart or start.
+$statusCode = Invoke-Daemon -DaemonArgs @('-Status')
+$settleDeadline = (Get-Date).AddSeconds($DrainTimeout)
+while ($statusCode -eq 4 -and (Get-Date) -lt $settleDeadline) {
+    Write-Log 'service is starting or draining; waiting for a stable state'
     Start-Sleep -Seconds 3
+    $statusCode = Invoke-Daemon -DaemonArgs @('-Status')
 }
-if (-not $gone) {
-    Write-Log "still draining after ${DrainTimeout}s - NOT starting a second instance"
+
+if ($statusCode -eq 0) {
+    # main.py --restart asks the live supervisor to drain the current worker and
+    # start its replacement. It returns only after the new generation is ready.
+    $before = Get-WorkerInfo
+    $stdout = Join-Path $logDir 'restart-main.out.log'
+    $stderr = Join-Path $logDir 'restart-main.err.log'
+    Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    try {
+        $restartProcess = Start-Process -FilePath $python `
+            -ArgumentList @('main.py', '--restart', '--port', "$Port", '--wait-timeout', "$DrainTimeout") `
+            -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    } catch {
+        Write-Log "could not launch main.py --restart: $($_.Exception.Message)"
+        exit 1
+    }
+    $waitSeconds = [Math]::Max(1, $DrainTimeout + $ReadyTimeout)
+    if (Wait-UntilReady -TimeoutSec $waitSeconds -BeforeWorker $before -RestartProcess $restartProcess) {
+        $restartProcess.Refresh()
+        if ($restartProcess.HasExited) {
+            $null = $restartProcess.WaitForExit()
+            $restartExitCode = $restartProcess.ExitCode
+        } else {
+            $restartExitCode = $null
+        }
+        if ($null -ne $restartExitCode -and $restartExitCode -ne 0) {
+            Write-Log "restart command returned $restartExitCode, but a new ready worker is listening"
+        } else {
+            Write-Log "restart done: service is ready on port $Port"
+        }
+        exit 0
+    }
+    $restartProcess.Refresh()
+    $code = if ($restartProcess.HasExited) { $restartProcess.ExitCode } else { 'still running' }
+    Write-Log "restart did not reach a verified ready state (command=$code); check logs\restart-main.*.log and logs\admin.log"
     exit 4
 }
-if ($alreadyReady) {
-    Write-Log "supervisor already brought a new owner up - skipping start"
-    exit 0
-}
-Write-Log "old owner is gone, starting"
 
-$startCode = Invoke-Daemon -DaemonArgs @('-Detach', '-StartTimeoutSec', "$ReadyTimeout")
-Write-Log "start returned $startCode"
-
-$readyDeadline = (Get-Date).AddSeconds($ReadyTimeout)
-$ready = $false
-while ((Get-Date) -lt $readyDeadline) {
-    if ((Invoke-Daemon -DaemonArgs @('-Status')) -eq 0) { $ready = $true; break }
-    Start-Sleep -Seconds 3
+if ($statusCode -eq 5) {
+    # No owner exists: detach the watchdog, which starts the service itself and
+    # keeps it supervised. Never ask the user to launch the server manually.
+    $detachCode = Invoke-Daemon -DaemonArgs @('-Detach', '-StartTimeoutSec', "$ReadyTimeout")
+    if ($detachCode -ne 0) {
+        Write-Log "could not launch the detached service watchdog (exit $detachCode)"
+        exit $detachCode
+    }
+    if (Wait-UntilReady -TimeoutSec $ReadyTimeout) {
+        Write-Log "service started and is ready on port $Port"
+        exit 0
+    }
+    Write-Log "service did not become ready within ${ReadyTimeout}s; check logs\daemon.log, logs\admin.log, and logs\service.err.log"
+    exit 4
 }
 
-if ($ready) {
-    $after = Get-WorkerInfo
-    if ($after) {
-        Write-Log ("after: worker pid={0} started={1:yyyy-MM-dd HH:mm:ss}" -f $after.Pid, $after.Started)
-    }
-    $changed = $false
-    if ($after -and $before) {
-        $changed = ($after.Pid -ne $before.Pid) -or ($after.Started -gt $before.Started)
-    } elseif ($after -and -not $before) {
-        $changed = $true
-    }
-    if (-not $changed) {
-        # A "ready" answer from the same process means the stop never took effect.
-        Write-Log "WARNING: same worker as before - the old process did NOT restart"
-        exit 4
-    }
-    Write-Log "restart done: ready on port $Port (worker replaced)"
-    exit 0
+if ($statusCode -eq 4) {
+    Write-Log "service remained in a transitional state after ${DrainTimeout}s; no duplicate process was started"
+    exit 4
 }
-Write-Log "restart finished but service is not ready yet - check logs\admin.log"
-exit 4
+Write-Log "service status is unavailable (exit $statusCode); preserving the current process state"
+exit 6

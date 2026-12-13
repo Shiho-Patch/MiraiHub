@@ -6,11 +6,14 @@
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 
 import pytest
 
 from admin.platform.xingchi import observe
+from admin.platform.xingchi import gateway
 
 
 def _records(directory) -> list[dict]:
@@ -19,6 +22,90 @@ def _records(directory) -> list[dict]:
     lines = [line for path in paths
              for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     return [json.loads(line) for line in lines]
+
+
+def test_preparation_survives_both_filters_and_disk_readback(observe_dir):
+    trace = observe.start('synthetic-review', mode='responses', stream=False)
+    trace.request({'model': 'synthetic-model'})
+    trace.preparation({'before': 102, 'after': 76, 'items_before': 512,
+                       'items_after': 86, 'model_runs_before': 110,
+                       'model_runs_after': 83, 'tail_forced': 32,
+                       'budget_target_forced': 70, 'sanitized_encrypted': 2,
+                       'converted_encrypted': 2, 'dropped_encrypted': 0,
+                       'run_pressure': True, 'tool_calls_after': 'secret',
+                       'blocked_reason': 'sensitive-diagnostic-value',
+                       'input': 'private payload', 'encrypted_content': 'secret'})
+    trace.finish('eof', http_status=200)
+    assert observe.flush(5)
+    rows = _records(observe_dir)
+    assert len(rows) == 2 and rows[0]['kind'] == 'request' and rows[1]['kind'] == 'response'
+    assert 'tail_forced' not in rows[0]
+    row = rows[1]
+    assert row['tail_forced'] == 32 and row['model_runs_after'] == 83
+    assert row['items_before'] == 512 and row['items_after'] == 86
+    assert row['converted_encrypted'] == 2 and row['run_pressure'] is True
+    assert row['fold_blocked'] is True and row['fold_blocked_reason'] == 'other'
+    assert 'tool_calls_after' not in row and 'input' not in row
+    assert 'secret' not in json.dumps(rows) and 'private payload' not in json.dumps(rows)
+    assert 'sensitive-diagnostic-value' not in json.dumps(rows)
+
+
+def test_real_upstream_preparation_merges_repair_and_fold_receipts(observe_dir, monkeypatch):
+    trace = observe.start('synthetic-egress', mode='responses', stream=False)
+    opaque = base64.urlsafe_b64encode(b'\x80' + b'\x11' * 72).decode('ascii')
+    body = {'input': [{'type': 'message', 'role': 'user', 'content': [
+        {'type': 'encrypted_content', 'encrypted_content': 'synthetic plaintext'},
+        {'type': 'encrypted_content', 'encrypted_content': opaque},
+    ]}]}
+    trace.request({'model': 'synthetic-model'})
+    monkeypatch.setattr(gateway, '_resolve_stateful', lambda value: value)
+    monkeypatch.setattr(gateway, '_strip_history_reasoning', lambda value: (value, 0))
+    monkeypatch.setattr(gateway, '_fit_context', lambda value: (value, {}))
+    monkeypatch.setattr(gateway, '_compaction_policy', lambda: ('fold', 90))
+    def fold(candidate, *_args, **_kwargs):
+        return candidate, {'before': 102, 'after': 76, 'model_runs_before': 110,
+                           'model_runs_after': 83, 'tail_forced': 32,
+                           'budget_target_forced': 70, 'run_pressure': True}
+    monkeypatch.setattr(gateway, '_compact_fold', fold)
+    monkeypatch.setattr(gateway.client, 'open_stream', lambda *_args, **_kwargs: object())
+    token = gateway._PREPARATION_OBSERVER.set(trace)
+    try:
+        response, sent = asyncio.run(gateway._open_upstream('synthetic-key', body))
+    finally:
+        gateway._PREPARATION_OBSERVER.reset(token)
+    assert response is not None
+    assert sent['input'][0]['content'] == [
+        {'type': 'input_text', 'text': 'synthetic plaintext'},
+        {'type': 'encrypted_content', 'encrypted_content': opaque},
+    ]
+    trace.finish('eof', http_status=200)
+    assert observe.flush(5)
+    row = next(item for item in _records(observe_dir) if item['kind'] == 'response')
+    assert row['sanitized_encrypted'] == 2
+    assert row['converted_encrypted'] == 1 and row['dropped_encrypted'] == 0
+    assert row['tail_forced'] == 32 and row['budget_target_forced'] == 70
+    assert row['model_runs_after'] == 83 and row['run_pressure'] is True
+
+
+def test_blocked_preparation_reason_is_restricted_and_persisted(observe_dir, monkeypatch):
+    trace = observe.start('synthetic-blocked', mode='responses', stream=False)
+    body = {'input': [{'type': 'message', 'role': 'user', 'content': 'synthetic'}]}
+    monkeypatch.setattr(gateway, '_compact_fold', lambda *_args, **_kwargs: (
+        body, {'blocked_reason': 'unresolved_item_reference',
+               'items_before': 1, 'items_after': 1}))
+    token = gateway._PREPARATION_OBSERVER.set(trace)
+    try:
+        with pytest.raises(gateway.CompactionBlocked):
+            asyncio.run(gateway._open_upstream_compaction('synthetic-key', body, 90))
+    finally:
+        gateway._PREPARATION_OBSERVER.reset(token)
+    trace.finish('error', http_status=422, error_kind='compaction_blocked')
+    assert observe.flush(5)
+    rows = _records(observe_dir)
+    response = next(row for row in rows if row['kind'] == 'response')
+    assert response['fold_blocked'] is True
+    assert response['fold_blocked_reason'] == 'unresolved_item_reference'
+    assert response['items_before'] == response['items_after'] == 1
 
 
 @pytest.fixture()

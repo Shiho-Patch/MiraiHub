@@ -67,6 +67,7 @@ def test_retirement_clears_old_signals_and_preserves_new_identity_failures(h, mo
     try:
         replace_account(h, mode)
         assert not xa.balance_unavailable(1) and not xa._BALANCE_PENDING
+        assert xa.balance_failure_strikes(1) == 0
         current_identity = xa.account_identity_of(1)
         assert current_identity > old_identity and xa.account_lock(1) is original_lock
         first = xa.begin_balance_unavailable(1, expected_identity=current_identity)
@@ -159,6 +160,7 @@ def test_invalid_or_missing_request_identity_cannot_gate_current_account(h):
 
 def test_executor_rejection_identity_check_and_hint_are_linearized(h):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     checked, retirement_attempted, retired = threading.Event(), threading.Event(), threading.Event()
     native_identity, native_sticky = xa.account_identity_of, xa._STICKY_LOCK
     observed, failures = [], []

@@ -13,7 +13,7 @@ def test_database_is_isolated_before_application_import():
 
     url = make_url(settings.DATABASE_URL)
     assert url.get_backend_name() == 'sqlite'
-    assert Path(url.database).parent.name.startswith('wb2api-pytest-')
+    assert Path(url.database).parent.name.startswith('miraihub-pytest-')
     for actual in (engine, scheduler_engine, stats_engine):
         assert actual.url == url
     assert os.environ['ADMIN_REDIS_URL'] == 'redis://127.0.0.1:1/15'
@@ -26,7 +26,7 @@ import runpy
 runpy.run_path('tests/conftest.py')
 from admin.config import settings
 assert settings.DATABASE_URL.startswith('sqlite:///')
-assert 'wb2api-pytest-' in settings.DATABASE_URL
+assert 'miraihub-pytest-' in settings.DATABASE_URL
 assert settings.REDIS_URL == 'redis://127.0.0.1:1/15'
 '''
     env = dict(os.environ, ADMIN_DATABASE_URL='mysql+pymysql://invalid/production',

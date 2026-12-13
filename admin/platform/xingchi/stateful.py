@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import logging
+import copy
 import threading
 import time
 
@@ -44,7 +45,7 @@ MAX_ENTRIES = 128
 #: 单条历史（序列化后字符数）上限；超过就不记，宁可让客户端重发。
 MAX_ENTRY_CHARS = 4 * 1024 * 1024
 
-_ENTRIES: dict[str, tuple[float, tuple]] = {}
+_ENTRIES: dict[tuple[str, str], tuple[float, tuple]] = {}
 _LOCK = threading.Lock()
 _HITS = {"hit": 0, "miss": 0, "stored": 0, "dropped": 0}
 
@@ -77,7 +78,7 @@ def _prune(now: float) -> None:
         _ENTRIES.pop(key, None)
 
 
-def remember(response_id: str, input_items, output_items=None) -> bool:
+def remember(response_id: str, input_items, output_items=None, *, owner: str = "") -> bool:
     """记一次「这个 response id 之后的历史」。返回是否真的记下。
 
     `input_items` 是**这一次发给上游的完整 input**，`output_items` 是上游回的
@@ -99,32 +100,34 @@ def remember(response_id: str, input_items, output_items=None) -> bool:
         logger.warning("星驰状态垫片：历史过大（>%d 字符），不缓存 id=%s",
                        MAX_ENTRY_CHARS, response_id)
         return False
+    snapshot = copy.deepcopy(snapshot)
     now = time.time()
     with _LOCK:
-        _ENTRIES[response_id] = (now, snapshot)
+        _ENTRIES[(owner, response_id)] = (now, snapshot)
         _HITS["stored"] += 1
         _prune(now)
     return True
 
 
-def recall(response_id: str):
+def recall(response_id: str, *, owner: str = ""):
     """按 id 取回完整历史；取不到返回 None（**过期也算取不到**）。"""
     if not isinstance(response_id, str) or not response_id.strip():
         return None
     now = time.time()
+    cache_key = (owner, response_id)
     with _LOCK:
-        entry = _ENTRIES.get(response_id)
+        entry = _ENTRIES.get(cache_key)
         if entry is None:
             _HITS["miss"] += 1
             return None
         at, items = entry
         if now - at > TTL_SECONDS:
-            _ENTRIES.pop(response_id, None)
+            _ENTRIES.pop(cache_key, None)
             _HITS["miss"] += 1
             return None
-        _ENTRIES[response_id] = (now, items)   # 续命：正在用的会话不该被淘汰
+        _ENTRIES[cache_key] = (now, items)   # 续命：正在用的会话不该被淘汰
         _HITS["hit"] += 1
-        return list(items)
+        return copy.deepcopy(list(items))
 
 
 def stats() -> dict:

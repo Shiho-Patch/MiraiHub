@@ -51,6 +51,8 @@ import {
   getInvitation,
   getProxyEgress,
   getRuntimeConfig,
+  reloadRuntimeEnv,
+  changeDatabasePath,
   getUnpackProgress,
   groupRuntimeFields,
   listProxies,
@@ -112,6 +114,23 @@ const runtimeLoading = ref(false)
 const runtimeSaving = ref(false)
 const runtimeError = ref('')
 const runtimeFields = ref<RuntimeField[]>([])
+const runtimePaths = ref<Record<string, string | boolean>>({})
+const databasePathDraft = ref('')
+async function reloadEnvFile() {
+  try {
+    const payload = await reloadRuntimeEnv()
+    runtimeFields.value = payload.fields
+    runtimePaths.value = payload.paths || {}
+    syncRuntimeDraft(runtimeFields.value)
+    toast.success('已重新读取 .env；系统设置中的覆盖值优先')
+  } catch (error) { toast.error(failureText('重新读取失败', error)) }
+}
+async function switchDatabase() {
+  try {
+    const result = await changeDatabasePath(databasePathDraft.value)
+    toast.success(result.restart ? '已保存，下次启动复制当前数据库并切换；原文件保留' : '当前已使用该文件')
+  } catch (error) { toast.error(failureText('数据库切换失败', error)) }
+}
 const runtimeDraft = reactive<Record<string, string | number | boolean | null>>({})
 const restartPending = ref<RuntimeField[]>([])
 
@@ -148,6 +167,8 @@ async function loadRuntime(): Promise<void> {
   runtimeError.value = ''
   try {
     const payload = await getRuntimeConfig()
+    runtimePaths.value = payload.paths || {}
+    databasePathDraft.value = String(payload.paths?.database || '')
     runtimeFields.value = Array.isArray(payload?.fields) ? payload.fields : []
     syncRuntimeDraft(runtimeFields.value)
   } catch (error) {
@@ -923,6 +944,19 @@ onBeforeUnmount(() => {
 
     <!-- 0.5 Android 本机能力（只在 APK 的 WebView 里出现：重启服务 / 通知 / 电池 / 自启动） -->
     <AndroidCard v-if="isAndroid()" />
+    <SettingsCard id="settings-paths" title="程序与数据位置" description="EXE、数据库和可编辑配置的实际位置；升级不会替换这些数据文件。" plain>
+      <div class="st-rows">
+        <div v-for="(label, key) in { executable: '程序位置', data_directory: '数据目录', database: '当前数据库', env_file: '.env 文件', qimei_config: 'QIMEI 配置', qimei_state: 'QIMEI 状态' }" :key="key" class="st-row">
+          <span>{{ label }}</span><code style="overflow-wrap:anywhere;user-select:text">{{ runtimePaths[key] || '—' }}</code>
+        </div>
+      </div>
+      <Btn :disabled="runtimeDirty" @click="reloadEnvFile">重新读取 .env</Btn>
+      <template v-if="runtimePaths.can_change_database">
+        <p>更换数据库文件位置：下次启动时复制当前数据，保留原文件。请填写新的绝对路径。</p>
+        <n-input v-model:value="databasePathDraft" aria-label="数据库文件路径" />
+        <Btn @click="switchDatabase">保存数据库位置（下次启动生效）</Btn>
+      </template>
+    </SettingsCard>
 
     <!-- 1. 运行配置 -->
     <SettingsCard

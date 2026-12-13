@@ -3,7 +3,10 @@
 ## 为什么需要（2026-12-09 事故）
 
 上游 `gpt-6.1-sol` 公布 `context_window=500000`、`effective_context_window_percent=95`，
-也就是**约 47.5 万 token** 的硬上限。超过它时上游回：
+也就是**约 47.5 万 token** 的硬上限。（该模型已在 2026-12-13 下线，接替它的
+`gpt-6.3-astra` 只有 `context_window=272000` —— 所以预算必须**按模型**算，
+写死 46 万会让 Astra 的请求稳定超出窗口。）
+超过窗口时上游回：
 
     response.failed / code=context_length_exceeded
     "prompt is too long: 对话内容太长了，请新开对话或删减内容后重试。"
@@ -58,6 +61,21 @@ CHARS_PER_TOKEN_DEFAULT = 3.0
 BUDGET_ENV = "XINGCHI_CONTEXT_TOKENS"
 BUDGET_DEFAULT = 460_000
 
+#: 各模型公布的 `context_window`（token）。站点换模型时**必须**一起更新，
+#: 否则按旧窗口裁出来的请求会超新模型的窗口，上游直接 `context_length_exceeded`。
+#:
+#: 实测来源（2026-12-13，`GET /v1/models?client_version=…` 的 Codex 目录）：
+#:   gpt-6.3-astra  context_window=272000  max_context_window=872000
+#:   gpt-6.1-sol    context_window=500000（已下线，保留以兼容历史配置）
+MODEL_CONTEXT_WINDOWS = {
+    "gpt-6.3-astra": 272_000,
+    "gpt-6.1-sol": 500_000,
+}
+
+#: 上游公布的 `effective_context_window_percent`（95%），再留 3% 给分词器误差。
+EFFECTIVE_WINDOW_PERCENT = 0.95
+SAFETY_MARGIN = 0.97
+
 #: 开关：`1` 裁剪（默认）、`0` 关闭、`reject` 只快速拒绝。
 MODE_ENV = "XINGCHI_FIT_CONTEXT"
 
@@ -82,6 +100,8 @@ def force_send_ratio() -> float:
 
 def should_send_anyway(stats: dict) -> bool:
     """`action=over` 时判断：差距不大就照发。"""
+    if mode() == "reject" or stats.get("byte_limit_exceeded"):
+        return False
     before = int(stats.get("before_tokens") or 0)
     budget = int(stats.get("budget") or 0)
     if not before or not budget:
@@ -118,9 +138,25 @@ def chars_per_token() -> float:
     return _env_float(CHARS_PER_TOKEN_ENV, CHARS_PER_TOKEN_DEFAULT, 1.0, 8.0)
 
 
-def budget_tokens() -> int:
-    # 下限放到 1000：允许在测试 / 小模型上把预算调得很小来验证裁剪路径。
-    return int(_env_float(BUDGET_ENV, float(BUDGET_DEFAULT), 1_000.0, 2_000_000.0))
+def model_budget(model: str) -> int:
+    """按模型公布的窗口算预算；不认识的模型退回全局默认。"""
+    window = MODEL_CONTEXT_WINDOWS.get(str(model or "").strip().lower())
+    if not window:
+        return BUDGET_DEFAULT
+    return int(window * EFFECTIVE_WINDOW_PERCENT * SAFETY_MARGIN)
+
+
+def budget_tokens(model: str = "") -> int:
+    """上下文预算（token）。
+
+    显式配置的 `XINGCHI_CONTEXT_TOKENS` **永远优先** —— 那是操作者的明确意图，
+    不该被模型表覆盖。没配时按 `model` 查表，查不到才用 `BUDGET_DEFAULT`。
+    """
+    raw = (os.environ.get(BUDGET_ENV) or "").strip()
+    if raw:
+        # 下限放到 1000：允许在测试 / 小模型上把预算调得很小来验证裁剪路径。
+        return int(_env_float(BUDGET_ENV, float(BUDGET_DEFAULT), 1_000.0, 2_000_000.0))
+    return model_budget(model)
 
 
 def max_bytes() -> int:
@@ -173,6 +209,11 @@ def body_chars(body: dict) -> int:
 
 def estimate_tokens(body: dict) -> int:
     return int(body_chars(body) / chars_per_token()) + 1
+
+
+def body_bytes(body: dict) -> int:
+    """UTF-8 wire size, including envelope, tools and instructions."""
+    return len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
 
 
 def _is_prefix_item(item) -> bool:
@@ -232,21 +273,23 @@ def fit(body: dict) -> tuple[dict, dict]:
     `dropped_items`、`budget`。`action=over` 表示裁到只剩尾部也装不下 —— 调用方
     应当**在发上游之前**直接拒绝。
     """
-    stats = {"action": "kept", "budget": budget_tokens(),
+    budget = budget_tokens(body.get("model") if isinstance(body, dict) else "")
+    stats = {"action": "kept", "budget": budget,
              "before_tokens": estimate_tokens(body), "after_tokens": 0,
              "dropped_items": 0}
     items = body.get("input")
+    byte_limit = max_bytes()
+    stats["byte_limit_exceeded"] = bool(byte_limit and body_bytes(body) > byte_limit)
     if not isinstance(items, list) or len(items) <= 1:
         stats["after_tokens"] = stats["before_tokens"]
         # 只有一条历史且它本身就超预算：没有可裁的东西，直接判 over
-        if stats["before_tokens"] > stats["budget"]:
+        if stats["before_tokens"] > stats["budget"] or stats["byte_limit_exceeded"]:
             stats["action"] = "over"
         return body, stats
 
-    limit_chars = int(budget_tokens() * chars_per_token())
-    byte_limit = max_bytes()
+    limit_chars = int(budget * chars_per_token())
     chars = body_chars(body)
-    within = chars <= limit_chars and (not byte_limit or chars <= byte_limit)
+    within = chars <= limit_chars and not stats["byte_limit_exceeded"]
     if within:
         stats["after_tokens"] = stats["before_tokens"]
         return body, stats
@@ -260,27 +303,37 @@ def fit(body: dict) -> tuple[dict, dict]:
         prefix_end += 1
     prefix = items[:prefix_end]
     prefix_chars = sum(_item_chars(item) for item in prefix)
-    budget_chars = limit_chars - prefix_chars
-    if byte_limit:
-        budget_chars = min(budget_chars, byte_limit - prefix_chars)
+    overhead_chars = chars - sum(_item_chars(item) for item in items)
+    note_reserve = {"type": "message", "role": "developer",
+                    "content": [{"type": "input_text", "text": _TRIM_NOTE % (
+                        len(items), stats["before_tokens"])}]}
+    budget_chars = limit_chars - prefix_chars - overhead_chars - _item_chars(note_reserve)
     if budget_chars <= 0:
         stats.update(action="over", after_tokens=stats["before_tokens"])
         return body, stats
 
     tail: list = []
     used = 0
+    wire_base = dict(body, input=prefix)
+    wire_used = (body_bytes(wire_base)
+                 + len(json.dumps(note_reserve, ensure_ascii=False).encode("utf-8")) + 2
+                 if byte_limit else 0)
     for item in reversed(items[prefix_end:]):
         cost = _item_chars(item)
-        if tail and used + cost > budget_chars:
+        wire_cost = (len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 2
+                     if byte_limit else 0)
+        if tail and (used + cost > budget_chars
+                     or byte_limit and wire_used + wire_cost > byte_limit):
             break
         # 第一条（也就是最后一条历史）无论如何都留：它的语义不能被裁掉
         tail.append(item)
         used += cost
+        wire_used += wire_cost
     tail.reverse()
     if len(tail) >= len(items) - prefix_end:
         stats["after_tokens"] = stats["before_tokens"]
         # 只有一条历史且它本身就超预算：没有可裁的东西了，直接判 over
-        if stats["before_tokens"] > stats["budget"]:
+        if stats["before_tokens"] > stats["budget"] or stats["byte_limit_exceeded"]:
             stats["action"] = "over"
         return body, stats
 
@@ -304,17 +357,24 @@ def fit(body: dict) -> tuple[dict, dict]:
     if body_chars(new_body) < chars * MIN_RETAIN_RATIO:
         stats["action"] = "over"
         return body, stats
-    if after_tokens > stats["budget"]:
+    if after_tokens > stats["budget"] or byte_limit and body_bytes(new_body) > byte_limit:
         stats["action"] = "over"
         return body, stats
+    stats["byte_limit_exceeded"] = False
     return new_body, stats
 
 
 def guard_message(stats: dict) -> str:
     """`action=over` 且确实差太远时给客户端看的说明：带上具体数字。"""
+    if stats.get("byte_limit_exceeded"):
+        return ("prompt UTF-8 请求体超过 XINGCHI_MAX_PROMPT_BYTES=%d 字节上限；"
+                "请缩短输入、工具定义或历史。" % max_bytes())
     before = stats.get("before_tokens") or 0
     budget = stats.get("budget") or 0
     ratio = (before / budget) if budget else 0
+    if mode() == "reject":
+        return ("prompt 估算 %d token，超过严格预算 %d token；请缩短输入或调整 "
+                "XINGCHI_CONTEXT_TOKENS。" % (before, budget))
     return ("prompt 估算 %d token，是预算 %d token 的 %.1f 倍（估算按 %.1f 字符/token，"
             "偏保守；%.1f 倍以内会照发让上游判）。请新开会话或删减历史，"
             "也可调大 XINGCHI_CONTEXT_TOKENS。"

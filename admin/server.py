@@ -1439,6 +1439,25 @@ app.include_router(join_gate_api.router)
 
 
 @app.on_event("startup")
+async def _startup_offload():
+    """启动钩子（异步外壳）：把真正会阻塞的 `_startup` 整体丢进线程池。
+
+    为什么必须是 `async def` + `run_in_threadpool`：Starlette / FastAPI 对
+    **同步** startup 钩子是直接在事件循环线程上 `handler()` 调用的（`is_async_callable`
+    为假就走同步调用），而 `_startup` 里有等数据库（退避重试 + `time.sleep`）、
+    建表迁移、路径预热、客户端版本扫盘 —— 任何一处阻塞都是「全站没有心跳」：
+    `loop_watch` 打印主线程栈、已建立的连接得不到响应、nginx 侧 502、前端转圈。
+    现场栈就停在 `socket.create_connection` 与 `time.sleep` 上。
+
+    换成线程池之后阻塞仍然存在（等库该等还得等），但只阻塞工作线程，事件循环
+    继续跑心跳、继续处理探活与已就绪的请求。
+
+    保留 `_startup` 这个同步名字：测试与内部调用都直接调它，改签名会连带改一堆
+    回归用例；这里只加一层外壳，语义不变。
+    """
+    await run_in_threadpool(_startup)
+
+
 def _startup():
     from admin import request_payload
     settings.LOG_REQUEST_PAYLOAD = False
@@ -1530,6 +1549,8 @@ def _startup():
         except Exception:
             logger.exception("建表/迁移失败，先不发布就绪（降级模式继续运行）")
         if init_ok:
+            from admin.account_onboarding import install as install_account_onboarding
+            install_account_onboarding(SessionLocal)
             # api_keys.key_full 旧 base64 → secret_box 密文（幂等；2026-11-24 第 3 轮）。
             _migrate_key_full = getattr(keys, "migrate_key_full", None)
             try:

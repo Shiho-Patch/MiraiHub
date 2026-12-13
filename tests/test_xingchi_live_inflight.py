@@ -5,6 +5,11 @@ import ast
 import gzip
 import importlib
 import json
+try:
+    BaseExceptionGroup
+except NameError:  # pragma: no cover - Python < 3.11 compatibility
+    class BaseExceptionGroup(BaseException):
+        pass
 from pathlib import Path
 import threading
 import types

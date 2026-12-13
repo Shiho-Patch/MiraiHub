@@ -214,15 +214,17 @@ def resolve(request: Request) -> tuple[str, str]:
     """
     disabled = _disabled_platforms()
 
+    key = _key_of(request)
+    bound = str(getattr(key, "platform", "") or "").strip() if key else ""
     explicit = _explicit_selector(request)
+    if bound and explicit and _storage_of(registry.resolve(explicit)[0]) != _storage_of(bound):
+        raise PlatformBindingViolation(bound)
     if explicit:
         picked = registry.resolve(explicit)
         if _is_disabled(picked[0], disabled):
             raise PlatformDisabled(picked[0])
         return picked
 
-    key = _key_of(request)
-    bound = str(getattr(key, "platform", "") or "").strip() if key else ""
     if bound:
         picked = registry.resolve(bound)
         if _is_disabled(picked[0], disabled):
@@ -269,6 +271,10 @@ def resolve(request: Request) -> tuple[str, str]:
             spec = registry.get(pid)
             return pid, (spec.realm if spec else "")
     return registry.DEFAULT_PLATFORM, ""
+
+
+class PlatformBindingViolation(Exception):
+    """The API key is restricted to its bound platform."""
 
 
 class PlatformDisabled(Exception):
@@ -1620,6 +1626,8 @@ def _reroute_target(db, model: str, key, disabled: set[str] | None = None) -> tu
     want = _storage_of(bound or registry.DEFAULT_PLATFORM)
     disabled = disabled or set()
 
+    if bound:
+        return None
     candidates = _candidates_for_model(db, text, _KeyView(key) if key is not None else None)
     if candidates:
         if any(_storage_of(pid) == want for pid, _realm, _mapped in candidates):
@@ -2254,7 +2262,8 @@ class PlatformDispatchMiddleware:
                     _gid = int(getattr(key, "group_id", 0) or 0)
                     payload = await _run_db(
                         models_router.build_payload,
-                        aggregate_only=aggregate_only, group_id=_gid)
+                        aggregate_only=aggregate_only, group_id=_gid,
+                        platform=str(getattr(key, "platform", "") or ""))
                     # **默认输出严格 OpenAI 形状**：`platform` / `platforms`
                     # 这些扩展字段会让严格解析的客户端（Rust serde / Go struct）
                     # 直接报 `error decoding response body`。
@@ -2317,6 +2326,11 @@ class PlatformDispatchMiddleware:
                         request = Request(scope, receive)
 
         try:
+            bound_key = await asyncio.to_thread(_key_of, request)
+            bound_platform = str(getattr(bound_key, "platform", "") or "").strip()
+            for selector in (suffix_platform, _explicit_selector(request)):
+                if bound_platform and selector and _storage_of(registry.resolve(selector)[0]) != _storage_of(bound_platform):
+                    raise PlatformBindingViolation(bound_platform)
             if suffix_platform:
                 platform_id, realm = registry.resolve(suffix_platform)
             else:
@@ -2325,6 +2339,11 @@ class PlatformDispatchMiddleware:
                 # 等于把「拿连接池 + 健康检查 + SQL」压到事件循环线程上 ——
                 # DB 一抖就是全站 15~27 秒无响应（2026-12-10 的卡死现场）。
                 platform_id, realm = await asyncio.to_thread(resolve, request)
+        except PlatformBindingViolation:
+            return await JSONResponse(status_code=403, content={"error": {
+                "message": "此 API Key 仅允许访问绑定平台",
+                "type": "platform_binding_violation", "code": "platform_binding_violation"
+            }})(scope, receive, send)
         except PlatformDisabled as exc:
             # 禁用了这个平台：拒绝，而不是偷偷换一个。
             # 静默改道会让用户以为「禁用了它还在跑」，也让排障无从下手。
@@ -2428,7 +2447,8 @@ class PlatformDispatchMiddleware:
                 if _m:
                     _dis0 = await asyncio.to_thread(_disabled_platforms)
                     _key0 = await asyncio.to_thread(_key_of, request)
-                    _target = await _run_db(_reroute_target, _m, _key0, _dis0)
+                    _target = (None if str(getattr(_key0, "platform", "") or "").strip()
+                               else await _run_db(_reroute_target, _m, _key0, _dis0))
                     if _target is not None:
                         platform_id, realm = _target[0], _target[1] or realm
                         explicit_platform = True

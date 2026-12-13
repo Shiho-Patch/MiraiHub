@@ -1,15 +1,15 @@
 @echo off
 setlocal
-title workbuddy2api - Restart
+title MiraiHub - Restart
 cd /d "%~dp0"
 
 echo ========================================
-echo   workbuddy2api Restart Service
+echo   MiraiHub Restart Service
 echo ========================================
 echo.
-echo Stop - wait for the old instance to fully exit - start - wait for ready.
-echo Requests arriving during the drain get 503 by design; this script waits
-echo instead of stacking more stop signals.
+echo Restart the worker and wait for the replacement to be ready.
+echo If the service is stopped, start it in the background and wait for ready.
+echo Requests arriving during the drain get 503 by design.
 echo.
 
 set "PORTARG="

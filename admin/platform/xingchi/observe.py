@@ -51,6 +51,21 @@ _SCALARS = frozenset({
     "tools", "error_kind", "request_record", "schema",
     "transport_stage", "transport_exception", "transport_cause", "transport_after_bytes",
 })
+_PREPARATION_INTS = frozenset({
+    "before", "after", "model_runs_before", "model_runs_after",
+    "items_before", "items_after", "tool_calls_before", "tool_calls_after", "folded",
+    "sanitized_encrypted", "converted_encrypted", "dropped_encrypted",
+    "tail_forced", "budget_target_forced",
+})
+_PREPARATION_REASONS = frozenset({
+    "line_budget_exceeded", "digest_budget_exceeded", "compaction_trigger_exceeds_limit",
+    "protected_turns_exceed_limit", "protected_turns_exceed_target",
+    "step_quota_unavailable", "rich_no_candidate", "rich_history_ineligible",
+    "request_turn_limit_exceeded", "native_validation_failed",
+    "unresolved_item_reference", "missing_call_id", "duplicate_call_id",
+    "orphan_output", "orphan_call", "unsupported_native_item",
+    "session_turn_limit_no_progress", "other",
+})
 
 
 def _hash(value) -> str:
@@ -112,6 +127,23 @@ def _histogram(raw, allowed) -> dict:
 
 def _clean_payload(payload: dict) -> dict:
     result = {}
+    for field in _PREPARATION_INTS:
+        value = payload.get(field)
+        if type(value) is int and 0 <= value <= 10 ** 15:
+            result[field] = value
+    if type(payload.get("run_pressure")) is bool:
+        result["run_pressure"] = payload["run_pressure"]
+    if "blocked_reason" in payload:
+        reason = payload.get("blocked_reason")
+        result["fold_blocked"] = bool(reason)
+        if reason:
+            result["fold_blocked_reason"] = (reason if isinstance(reason, str)
+                                               and reason in _PREPARATION_REASONS else "other")
+    elif type(payload.get("fold_blocked")) is bool:
+        result["fold_blocked"] = payload["fold_blocked"]
+        reason = payload.get("fold_blocked_reason")
+        if isinstance(reason, str) and reason in _PREPARATION_REASONS:
+            result["fold_blocked_reason"] = reason
     for key in _SCALARS:
         value = payload.get(key)
         if isinstance(value, str):
@@ -362,6 +394,7 @@ class RequestTrace:
         self._transport = {}
         self._diagnostic_lock = threading.Lock()
         self._routing, self._lease = {}, {}
+        self._preparation = {}
         self._lease_account_id = None
         self._lease_started = self._lease_finished = False
         self.truncated, self.terminal, self._deltas = False, "", False
@@ -371,7 +404,14 @@ class RequestTrace:
             routing, lease = dict(self._routing), dict(self._lease)
         return {"trace": self.trace_id, "session_hash": self.session_hash,
                 "schema": 3, "mode": self.mode, "stream": self.stream, **self._transport,
-                **routing, **lease}
+                **routing, **lease, **self._preparation}
+
+    def preparation(self, stats):
+        clean = _clean_payload({key: value for key, value in stats.items()
+                                if key in _PREPARATION_INTS
+                                or key in {"run_pressure", "blocked_reason",
+                                           "fold_blocked", "fold_blocked_reason"}})
+        self._preparation.update(clean)
 
     def selection(self, decision) -> None:
         if not isinstance(decision, dict):

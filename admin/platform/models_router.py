@@ -607,7 +607,7 @@ def _drop_retired_rows(rows):
 
 
 def build_payload(db, *, aggregate_only: bool = False,
-                  group_id: int = 0) -> dict:
+                  group_id: int = 0, platform: str = "") -> dict:
     """模型清单（OpenAI `/v1/models` 形状）。
 
     `aggregate_only=True`：同一模型跨平台只出一条，落点交给网关调度。
@@ -654,6 +654,7 @@ def build_payload(db, *, aggregate_only: bool = False,
     slot_key = ("agg" if aggregate_only else "full") + (":g%d" % group_id
                                                         if group_id else "")
     # **只读本 slot 的 at/signature**：别的 view 何时刷新与这里无关。
+    slot_key += ":p=" + platform
     entry = _cache.get(slot_key)
     if (isinstance(entry, dict) and entry.get("payload") is not None
             and entry.get("signature") == signature
@@ -672,6 +673,9 @@ def build_payload(db, *, aggregate_only: bool = False,
             return empty
         query = query.filter(ModelConfig.model_id.in_(sorted(allowed_ids)))
 
+    if platform:
+        from admin.platform.dispatch import _storage_of
+        query = query.filter(ModelConfig.platform == _storage_of(platform))
     rows = query.order_by(ModelConfig.platform.asc(),
                           ModelConfig.model_id.asc()).all()
     rows = _drop_retired_rows(rows)

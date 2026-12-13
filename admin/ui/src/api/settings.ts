@@ -39,6 +39,15 @@ export interface RuntimeField {
 
 export interface RuntimeConfigPayload {
   fields: RuntimeField[]
+  paths?: Record<string, string | boolean>
+}
+
+export function reloadRuntimeEnv(): Promise<RuntimeConfigPayload> {
+  return http('POST', '/api/runtime-config/reload-env')
+}
+
+export function changeDatabasePath(path: string): Promise<{ restart: boolean; path: string }> {
+  return http('PUT', '/api/runtime-config/database-path', { body: { path } })
 }
 
 export interface RuntimeSaveResult {

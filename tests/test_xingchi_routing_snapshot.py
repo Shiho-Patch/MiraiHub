@@ -22,7 +22,7 @@ FIELDS = frozenset({"selection_reason", "owner_account_id", "selected_account_id
                     "inflight_before", "inflight_after_hold", "inflight_after",
                     "inflight_account_id", "affinity_commit"})
 LEASE_FIELDS = frozenset({"inflight_before", "inflight_after_hold", "inflight_after", "inflight_account_id"})
-METHODS = ("selection", "lease_started", "lease_finished", "affinity_commit")
+METHODS = ("selection", "lease_started", "lease_finished", "affinity_commit", "preparation")
 
 from tests.helpers.xingchi_protocol import observation as observe
 
@@ -466,11 +466,11 @@ class RoutingSnapshotGates(unittest.TestCase):
         self.assertEqual(len(new_loops), 2)
         original_clean.body = [node for node in original_clean.body if node not in new_loops]
         original_init = current_functions["RequestTrace.__init__"]
-        state_names = {"_diagnostic_lock", "_routing", "_lease", "_lease_account_id",
+        state_names = {"_diagnostic_lock", "_routing", "_lease", "_preparation", "_lease_account_id",
                        "_lease_started", "_lease_finished"}
         new_assignments = [node for node in original_init.body if isinstance(node, ast.Assign) and any(
             isinstance(child, ast.Attribute) and child.attr in state_names for target in node.targets for child in ast.walk(target))]
-        self.assertEqual(len(new_assignments), 4)
+        self.assertEqual(len(new_assignments), 5)
         original_init.body = [node for node in original_init.body if node not in new_assignments]
         trace_class = next(node for node in current.body if isinstance(node, ast.ClassDef) and node.name == "RequestTrace")
         trace_class.body = [baseline_base if isinstance(node, ast.FunctionDef) and node.name == "_base" else node
@@ -486,6 +486,8 @@ class RoutingSnapshotGates(unittest.TestCase):
         self.assertLessEqual(len(trace._routing) + len(trace._lease), 8)
         self.assertTrue(all(type(value) in (int, str) for value in (*trace._routing.values(), *trace._lease.values())))
         self.assertEqual(set(trace._routing) | set(trace._lease), FIELDS)
+        trace.preparation({"before": 105, "after": 88, "folded": 17})
+        self.assertEqual(trace._preparation, {"before": 105, "after": 88, "folded": 17})
         self.assertFalse(FIELDS.intersection(observe._SCALARS))
         for name in (*METHODS, "_base"):
             method = current_functions["RequestTrace." + name]

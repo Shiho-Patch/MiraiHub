@@ -18,6 +18,7 @@ def failure():
 @pytest.mark.parametrize('stream', [False, True])
 def test_terminal_releases_and_keeps_loop_live_while_account_writer_is_locked(h, stream):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     entered, unlock, released = threading.Event(), threading.Event(), threading.Event()
     counts, queued = [], []
     h.mp.setattr(gw, '_queue_balance_refresh', lambda aid: queued.append(aid))
@@ -129,6 +130,7 @@ def test_pending_tokens_are_unique_and_each_writer_consumes_only_its_token(h):
 @pytest.mark.parametrize('stream', [False, True])
 def test_cancellation_cannot_cancel_submitted_balance_writer(h, stream):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     assert callable(getattr(gw, '_submit_balance_cleanup', None))
     entered, unlock, queued = threading.Event(), threading.Event(), []
     h.mp.setattr(gw, '_queue_balance_refresh', lambda aid: queued.append(aid))
@@ -173,6 +175,7 @@ def test_cancellation_cannot_cancel_submitted_balance_writer(h, stream):
 @pytest.mark.parametrize('phase', ['aggregate', 'drain'])
 def test_cancelled_nonstream_owns_already_certified_or_late_terminal(h, phase):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     entered, resume, queued = threading.Event(), threading.Event(), []
     h.mp.setattr(gw, '_queue_balance_refresh', lambda aid: queued.append(aid))
     native = getattr(gw, '_' + phase)
@@ -206,6 +209,7 @@ def test_cancelled_nonstream_owns_already_certified_or_late_terminal(h, phase):
 @pytest.mark.parametrize('stream', [False, True])
 def test_queue_failure_preserves_terminal_and_bills_once(h, stream):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     def reject(_aid):
         raise RuntimeError('synthetic queue failure')
     h.mp.setattr(gw, '_queue_balance_refresh', reject)
@@ -222,6 +226,8 @@ def test_queue_failure_preserves_terminal_and_bills_once(h, stream):
 @pytest.mark.parametrize('stream', [False, True])
 def test_failed_settlement_stays_closed_without_terminal_or_lease_loss(h, fault, stream):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
+    expected_generation = xa.account_generation_of(1)
     queued = []
     h.mp.setattr(gw, '_queue_balance_refresh', lambda aid: queued.append(aid))
     h.mp.setattr(gw, '_get_balance_refresh_hint', lambda: gw._queue_balance_refresh, raising=False)
@@ -245,7 +251,7 @@ def test_failed_settlement_stays_closed_without_terminal_or_lease_loss(h, fault,
         assert b'INSUFFICIENT_BALANCE' in raw and len(h.opens) == 1
         assert queued == [1] and xa.inflight_snapshot()['counts'] == {}
         assert xa.balance_unavailable(1) and xa._BALANCE_PENDING
-        assert xa.account_generation_of(1) == 0 and h.pick() is None
+        assert xa.account_generation_of(1) == expected_generation and h.pick() is None
         assert not gw._CLEANUP_TASKS
         expected_bills = 0 if fault == 'submit' and stream else 1
         assert len(h.bill_calls) == len(h.usage_rows) == expected_bills
@@ -299,6 +305,7 @@ def test_supported_single_user_input_stays_fresh(h, content, mode):
 
 def test_cancelled_stream_late_terminal_has_one_cleanup_owner(h):
     gw, xa = lease.gw, lease.xa
+    lease.seed_balance_failure_strike()
     captured, queued, releases = [], [], []
     native_capture, native_release = gw._capture_response_event, gw._AccountLease.release
     def capture(event, usage, state):

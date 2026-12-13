@@ -1018,6 +1018,9 @@ def _inprocess_generate(mac: str) -> str:
     try:
         from . import qimei_generate as generator
         config = generator.load_config(config_path)
+        app_key = (os.environ.get("MARVIS_QIMEI_APP_KEY") or "").strip()
+        if app_key:
+            config["app_key"] = app_key
     except Exception as exc:  # noqa: BLE001
         raise QimeiGenError("进程内生成器不可用：%s" % type(exc).__name__) from exc
 

@@ -148,18 +148,20 @@ def test_switch_off_keeps_native_history_and_never_uses_legacy_pack(env, monkeyp
     assert opened == [("/v1/responses", body, "key-1")]
 
 
-def test_switch_on_raises_before_sending_when_blocked(env, monkeypatch):
-    # 121 turns > 硬限 100，且 tail 保护全部回执：开盘即 blocked，一个请求都不发
+def test_run_pressure_can_reduce_protected_tail_after_primary_fold_fails(env, monkeypatch):
+    # The configured tail is a preference for this oversized shape; the
+    # bounded run-pressure matrix may reduce it while keeping a reversible fold.
     fold_env(env, target=5, tail=1000)
     body = session(120)
     opened: list[tuple] = []
     monkeypatch.setattr(gateway.client, "open_stream",
                         lambda *args, **kwargs: opened.append(args))
 
-    with pytest.raises(gateway.CompactionBlocked):
-        asyncio.run(gateway._open_upstream("key-1", body))
-
-    assert opened == []
+    response, sent = asyncio.run(gateway._open_upstream("key-1", body))
+    assert response is None and len(opened) == 1
+    sent_body = {"input": sent["input"]}
+    assert turns(sent_body) <= 100
+    assert turns(sent_body) < turns(body)
 
 
 def test_compaction_header_includes_default_and_positive_turns_modes(env):

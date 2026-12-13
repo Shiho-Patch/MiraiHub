@@ -1,18 +1,19 @@
 @echo off
 setlocal
-title workbuddy2api - Start
+title MiraiHub - Start
 cd /d "%~dp0"
 
 echo ========================================
-echo   workbuddy2api Start Service
+echo   MiraiHub Start Service
 echo ========================================
 echo.
 
-REM 先停**本部署**的旧守护（不会枚举、也不会杀别的 python 进程）。
+REM 幂等启动：已有服务/守护时不打断正在进行的请求。
+REM 配置（例如 .env）变更后请使用 restart-service.bat，它会等待旧实例真正退出
+REM 后再启动，使新环境变量进入监督器和 worker。
 set "PORTARG="
 if not "%~1"=="" set "PORTARG=-Port %~1"
 if "%PORTARG%"=="" if not "%WB_PORT%"=="" set "PORTARG=-Port %WB_PORT%"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\daemon.ps1" -Stop %PORTARG% >nul 2>&1
 
 REM -Detach：用 Start-Process -WindowStyle Hidden 把守护进程完全脱离本窗口/会话。
 REM 不要用 start /B：那会把服务挂在当前控制台上，关窗口即被回收。

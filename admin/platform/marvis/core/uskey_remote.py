@@ -48,7 +48,7 @@ log = logging.getLogger(__name__)
 #: 默认端口 8792 而不是 8791 —— 线上 8791 已被 `wb2api-upgrade-gate`
 #: 占用（`scripts.upgrade_gate:app`），把签名服务放在 8791 会直接抢端口失败。
 #: 实测端口占用情况：
-#:     8790  workbuddy2api（网关本体）
+#:     8790  MiraiHub（网关本体）
 #:     8791  wb2api-upgrade-gate（升级等待代理）
 #:     8792  marvis-uskey（本服务）
 _DEFAULT_URL = "http://127.0.0.1:8792/sign"

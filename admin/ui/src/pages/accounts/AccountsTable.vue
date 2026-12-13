@@ -27,7 +27,7 @@ import {
   type TableColumn,
   type TableRow,
 } from '@/components'
-import { Inbox } from 'lucide-vue-next'
+import { Inbox, Pencil, Ban, CircleCheck, Info, Trash2, Gift, Copy, Ticket, History, LogIn, ExternalLink } from 'lucide-vue-next'
 import { FMT_EMPTY, beijingParts, fmtCredit, fmtFullTime, fmtInt, toDate } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import type { AccountRow } from '@/api/accounts'
@@ -253,24 +253,25 @@ function actionList(item: AccountRow): RowAction[] {
   const actions: RowAction[] = [
     { key: 'refresh', label: t('page.accounts.actRefresh') },
     { key: 'check', label: t('page.accounts.actCheck') },
-    { key: 'edit', label: t('page.accounts.actEdit') },
+    { key: 'edit', icon: Pencil, label: t('page.accounts.actEdit') },
     {
       key: item.status === 'active' ? 'disable' : 'enable',
+      icon: item.status === 'active' ? Ban : CircleCheck,
       label: item.status === 'active' ? t('page.accounts.actDisable') : t('page.accounts.actEnable'),
     },
-    { key: 'detail', label: t('page.accounts.actDetail') },
+    { key: 'detail', icon: Info, label: t('page.accounts.actDetail') },
   ]
-  if (item.features.checkin) actions.push({ key: 'checkin', label: t('page.accounts.actCheckin') })
+  if (item.features.checkin) actions.push({ key: 'checkin', icon: Gift, label: t('page.accounts.actCheckin') })
   if (item.platform === 'xingchi') {
     // 注册密码：批量建的号密码是随机生成的，站方要求重登 / 改密时只能靠它。
     // 放进行操作里，不用进详情抽屉也能复制。
-    if (item.raw.password) actions.push({ key: 'copy-password', label: t('page.accounts.actCopyPassword') })
-    actions.push({ key: 'redeem', label: t('page.accounts.actRedeem') })
-    actions.push({ key: 'reward-log', label: t('page.accounts.actRewardLog') })
-    if (props.browserLoginAllowed) actions.push({ key: 'relogin', label: t('page.accounts.actRelogin') })
-    actions.push({ key: 'open-site', label: t('page.accounts.actOpenSite') })
+    if (item.raw.password) actions.push({ key: 'copy-password', icon: Copy, label: t('page.accounts.actCopyPassword') })
+    actions.push({ key: 'redeem', icon: Ticket, label: t('page.accounts.actRedeem') })
+    actions.push({ key: 'reward-log', icon: History, label: t('page.accounts.actRewardLog') })
+    if (props.browserLoginAllowed) actions.push({ key: 'relogin', icon: LogIn, label: t('page.accounts.actRelogin') })
+    actions.push({ key: 'open-site', icon: ExternalLink, label: t('page.accounts.actOpenSite') })
   }
-  actions.push({ key: 'delete', label: t('common.delete'), danger: true })
+  actions.push({ key: 'delete', icon: Trash2, label: t('common.delete'), danger: true })
   return actions
 }
 
@@ -379,7 +380,8 @@ const columns = computed<TableColumn[]>(() => {
       key: 'actions',
       title: t('page.accounts.colActions'),
       mobile: 'actions',
-      width: 150,
+      width: 180,
+      align: 'left',
       hideable: false,
       fixed: 'right',
       render: renderActions,

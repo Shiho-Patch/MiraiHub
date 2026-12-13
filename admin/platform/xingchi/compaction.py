@@ -7,7 +7,7 @@ zero. The required fold target defaults to 90; the upstream budget is 100. Diagn
 counts and the legacy calls/assistant/both modes remain separate explicit APIs.
 
 Old eligible users and agent messages become complete original-object JSONL.
-The first user plus the latest K users (default 8) remain native. Agent ciphertext
+The first user plus the latest K users (default 4) remain native. Agent ciphertext
 is explicitly authorized for archival without modifying its value; reasoning,
 other opaque/rich payloads, pinned controls and references remain native.
 Calls/results are selected as dependency components but rendered by original
@@ -15,9 +15,9 @@ index, so user corrections and intervening native events never move.
 
 A normal quantized tool pass is followed by older eligible weighted components
 until the target is met or none remain. If protected items prevent reaching the
-target, the original history is returned with an explicit blocked result. Native
-compaction_trigger controls are exempt from the fold target but still obey the
-complete conversation budget of 100. No text clipping or fabricated tool result
+target, the original history is returned with an explicit blocked result. The exact
+primary compaction_trigger control is exempt from ordinary turn budgets, but still
+passes native shape, dependency, and reference validation before send. No text clipping or fabricated tool result
 is used to claim success. MODE_FILE supports both legacy mode text and a small,
 strictly validated {mode, turns, tail_users} live policy.
 
@@ -174,7 +174,7 @@ def env_turns() -> int:
 def env_tail_users() -> int:
     """Keep first native user plus latest K users; K=0 keeps only the first."""
     live = _live_policy().get("tail_users")
-    return live if live is not None else max(0, _env_int("XINGCHI_COMPACT_TAIL_USERS", 8))
+    return live if live is not None else max(0, _env_int("XINGCHI_COMPACT_TAIL_USERS", 4))
 
 
 def env_block_calls() -> int:
@@ -354,7 +354,8 @@ def is_pinned(item: Any) -> bool:
 
 
 def is_compaction_request(items: Any) -> bool:
-    return isinstance(items, list) and any(_type_of(it) in _SKIP_TYPES for it in items)
+    """Only the verified primary control bypasses ordinary folding policy."""
+    return isinstance(items, list) and any(_type_of(it) == "compaction_trigger" for it in items)
 
 
 def _unknown_types(items: Iterable[Any]) -> dict[str, int]:
@@ -810,8 +811,6 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     if is_compaction_request(items):
         stats["skipped"] = "compaction_trigger"
         stats["control_exempt"] = True
-        if count_model_turns(items, mode="turns") > hard_limit:
-            stats["blocked_reason"] = "compaction_trigger_exceeds_limit"
         return items, stats
     if max_calls <= 0:
         if turns_mode and before > hard_limit:
@@ -869,6 +868,9 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                                   "protected_turns_exceed_target"}
                 or any(unit["malformed"] for unit in all_units)):
             return None
+        # Retain the configured native user tail across every recovery plan.
+        # The bounded fallback may relax the tool-call tail, but it must not
+        # silently discard recent user turns.
         plans = [(max_calls, block_calls, step_turns)]
         if before > hard_limit:
             plans.append((hard_limit, 1, 0))

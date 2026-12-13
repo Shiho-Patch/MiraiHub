@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-# workbuddy2api 守护脚本
+# MiraiHub 守护脚本
 # -----------------------------------------------------------------------------
 # 解决的问题：把服务挂在某个终端 / Agent 后台会话里跑，会话结束时子进程会被
 # 连带回收 —— 日志最后一行还是 "200 OK"，但端口没了。
@@ -19,7 +19,7 @@
 #     不再枚举、也不再强杀任何 python 进程。
 #
 # 2026-11-30 修订（Mirai）—— 修"任务管理器里一排 python 不回收"：
-#   1. 同端口加命名互斥（Global\workbuddy2api-daemon-<port>）。
+#   1. 同端口加命名互斥（Global\miraihub-daemon-<port>）。
 #      旧版 daemon.json 只记最后一次启动的 pid，重复 -Detach 时 -Stop 只能收掉
 #      最后那一个，其余守护留在后台各自探活、各自拉起服务。现场抓到 7 个。
 #   2. 探活分两层：先读 owner.json + 查 pid（毫秒级，不启动 python）；
@@ -63,6 +63,17 @@ $WatchLog = Join-Path $StateDir "daemon.log"
 $SvcLogDir = if ($RunDir) { $StateDir } else { Join-Path $Root "logs" }
 $OutLog = Join-Path $SvcLogDir "service.out.log"
 $ErrLog = Join-Path $SvcLogDir "service.err.log"
+
+# Python emits UTF-8 diagnostics. Set the child and PowerShell encodings before
+# status/stop commands too; otherwise Windows PowerShell decodes Chinese output
+# with the active code page and the startup script prints mojibake.
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"
+try {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [Console]::OutputEncoding = $utf8
+    $OutputEncoding = $utf8
+} catch { }
 
 # 解释器解析：不能硬编码 .venv。
 # 这条仓库既支持 venv 部署、也支持直接用系统 Python；venv 不存在时
@@ -421,7 +432,7 @@ if ($Once) {
 # 同端口只允许一个守护循环：重复 -Detach 不再叠出一排守护，各自拉起服务。
 $daemonMutex = $null
 try {
-    $daemonMutex = New-Object System.Threading.Mutex($false, ("Global\workbuddy2api-daemon-{0}" -f $Port))
+    $daemonMutex = New-Object System.Threading.Mutex($false, ("Global\miraihub-daemon-{0}" -f $Port))
     if (-not $daemonMutex.WaitOne(0)) {
         Write-WatchLog ("端口 {0} 已有守护在跑：本进程直接退出（不重复探活、不重复拉起）" -f $Port)
         exit 0

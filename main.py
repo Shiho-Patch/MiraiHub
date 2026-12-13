@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""main.py — 一键拉起 workbuddy2api（单端口单进程部署）。
+"""main.py — 一键拉起 MiraiHub（单端口单进程部署）。
 
 本项目对外只暴露「一个端口」即可：
   - 管理后台前端（index.html）与后端 API：http://127.0.0.1:8790/admin
@@ -972,7 +972,7 @@ def _print_manual_recovery(pid, port: int, *, reason: str) -> None:
         _log("[main]     - 面板/服务管理器里停止本服务，或执行 stop-service.bat")
         _log("[main]     - taskkill /PID %s /T /F" % (pid or "<pid>"))
     else:
-        _log("[main]     - systemctl stop workbuddy2api（或宝塔面板「停止」）")
+        _log("[main]     - systemctl stop miraihub（或宝塔面板「停止」）")
         _log("[main]     - kill -TERM %s，等它自己退出后再启动" % (pid or "<pid>"))
     _log("[main]   或改用其它端口：python main.py --port %d" % (int(port) + 1))
     _log("[main]   确认要强制接管（会中断在途工作）：python main.py --force")
@@ -980,8 +980,8 @@ def _print_manual_recovery(pid, port: int, *, reason: str) -> None:
 #: 宝塔面板的 pid 文件路径。写在这里，面板「停止」按钮才杀得对进程。
 #: Windows 上没有该目录树（`/www/...` 会被解析成 `<盘符>:\www\...`，
 #: 于是在项目之外凭空造目录），改用项目内的隐藏文件。
-_PIDFILE = (Path("/www/server/python_project/vhost/pids/workbuddy2api.pid")
-            if os.name != "nt" else ROOT / ".workbuddy2api.pid")
+_PIDFILE = (Path("/www/server/python_project/vhost/pids/miraihub.pid")
+            if os.name != "nt" else ROOT / ".miraihub.pid")
 
 
 def _write_pidfile() -> None:
@@ -1654,7 +1654,7 @@ class Supervisor:
             self._phase_hint = phase_hint
         record = {
             "version": 1,
-            "kind": "workbuddy2api-owner",
+            "kind": "miraihub-owner",
             "owner_pid": os.getpid(),
             "owner_identity": self.identity,
             "root": str(self.root),
@@ -1810,7 +1810,7 @@ class Supervisor:
                 return self._stop_pending()
         record = {
             "version": 1,
-            "kind": "workbuddy2api-generation",
+            "kind": "miraihub-generation",
             "instance_id": instance,
             "child_pid": None,
             "generation": context["generation"],
@@ -2702,7 +2702,7 @@ def main(argv=None) -> int:
         os.execv(py, [py, os.path.abspath(__file__)] + forward)
 
     ap = argparse.ArgumentParser(
-        description="workbuddy2api 一键启动（单端口：管理后台 + 内嵌网关）")
+        description="MiraiHub 一键启动（单端口：管理后台 + 内嵌网关）")
     # 默认值设为 None：用来区分"命令行显式指定"与"没写、应回落到 .env"。
     # 若默认写成 0.0.0.0/8790，就分不清用户是否真的要这个值，也就无法让
     # 命令行压过 .env（见 _resolve_host_port）。

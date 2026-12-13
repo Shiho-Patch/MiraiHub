@@ -1,10 +1,10 @@
 @echo off
 setlocal
-title workbuddy2api - Stop
+title MiraiHub - Stop
 cd /d "%~dp0"
 
 echo ========================================
-echo   workbuddy2api Stop Service
+echo   MiraiHub Stop Service
 echo ========================================
 echo.
 

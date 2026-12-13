@@ -48,6 +48,38 @@ class _RefreshFailed(RuntimeError):
         super().__init__("缺少 refresh_token，需要用浏览器重新登录一次" if status is None and need_login
                          else "refresh 失败 %s" % (status if status is not None else "请求异常"))
 
+class _RefreshPaused(RuntimeError):
+    """站点闸门挡下了这次刷新（限流退避 / 控制面熔断）。
+
+    与 `_RefreshFailed` 的区别是**责任方**：这种情况下一次上游都没打，
+    账号、token、key 全是好的，只是站点现在不让连。把它当失败上报，一整批
+    新号就会在控制台上集体变红（2026-12-13 09:54 现场：30 个新号全被打成
+    「余额刷新失败」，真实原因只是站点 429 退避）。调用方应当「稍后重试」，
+    而不是提示重新登录。
+    """
+    def __init__(self, retry_after=None, reason="rate_limited"):
+        try:
+            self.retry_after = max(0, min(int(retry_after or 0), 600))
+        except (TypeError, ValueError):
+            self.retry_after = 0
+        self.reason = str(reason or "rate_limited")[:40]
+        super().__init__("站点限流或暂不可达（%s），稍后重试" % self.reason)
+
+
+def _gate_skipped(payload) -> str:
+    """`_req` 被闸门挡下时返回的标记（`skipped=rate_limited` 之类）。"""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("skipped") or "")
+
+
+def _retry_after_of(payload) -> int:
+    try:
+        return int((payload or {}).get("retry_after") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
 class _CredentialPersistenceFailed(RuntimeError):
     """本地提交失败，不能解释为上游凭据失效。"""
 
@@ -203,6 +235,10 @@ def refresh_account(acc: Account) -> dict:
         raise _RefreshFailed(need_login=True)
 
     status, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
+    if _gate_skipped(payload):
+        # 站点在退避窗口里 / 控制面熔断：这次**一次上游都没打**。
+        # 号是好的，别记成刷新失败（否则批量建号时 30 个号一起变红）。
+        raise _RefreshPaused(_retry_after_of(payload), _gate_skipped(payload))
     if status != 200 or payload.get("code") != 0:
         login_reasons = {"invalid_refresh_token", "refresh_token_expired", "invalid_grant"}
         need_login = status == 401 or any(
@@ -225,6 +261,10 @@ def refresh_account(acc: Account) -> dict:
                                  else "刷新暂未完成，仅同步余额；请稍后重试"),
                     "need_login": need_login,
                 }
+        if status == 429:
+            # 没有闸门（`XINGCHI_RATE_BACKOFF=0`）时也会走到这里：
+            # 429 是站点对出口的态度，不是这个号的问题，同样按「稍后重试」处理。
+            raise _RefreshPaused(_retry_after_of(payload), "rate_limited")
         raise _RefreshFailed(status, need_login=need_login)
 
     data = payload.get("data") or {}
@@ -666,6 +706,11 @@ class _Ops(AccountOps):
             acc = xaccounts._fresh(db, acc)
             try:
                 patch = refresh_account(acc)
+            except _RefreshPaused as exc:
+                # 站点限流 / 控制面熔断：换个时间再刷就好，别动凭据、别提示登录。
+                return {"ok": False, "retryable": True, "retry_after": exc.retry_after,
+                        "skipped": exc.reason,
+                        "error": "站点限流或暂不可达，稍后自动重试（不需要重新登录）"}
             except Exception as exc:  # no upstream payload in a public task result
                 need_login = isinstance(exc, _RefreshFailed) and exc.need_login
                 return {"ok": False, "need_login": need_login,
@@ -686,7 +731,9 @@ class _Ops(AccountOps):
                     acc.balance_remain = int(round(balance))
                     acc.balance_total = acc.balance_remain
                 _persist_account(db, acc)
-                return {"ok": False, **patch, **balance_note,
+                return {"ok": False, "retryable": not patch.get("need_login"),
+                        "need_login": bool(patch.get("need_login")),
+                        **patch, **balance_note,
                         "error": patch.get("degraded") or "刷新暂未完成，请稍后重试"}
             info = json.loads(acc.auth_json or "{}")
             info.update({k: v for k, v in patch.items() if v is not None})
@@ -702,6 +749,13 @@ class _Ops(AccountOps):
                 import datetime
 
                 acc.balance_synced_at = datetime.datetime.utcnow()
+            # 记一次「这个号的资源已经同步过」。
+            #
+            # `post_login.resume()` 用 `last_sync_at is None` 判断要不要在启动时
+            # 把账号重新排进资源队列。星驰这条路径以前**只**写 `balance_synced_at`，
+            # 于是 40 多个号每次重启都被重新排队刷新一轮 —— 那串 429 退避和
+            # 「新增账号余额刷新失败」正是这么刷出来的（2026-12-13 09:54 现场）。
+            acc.last_sync_at = datetime.datetime.utcnow()
             _persist_account(db, acc)
             return {"ok": True, **patch, **balance_note}
 

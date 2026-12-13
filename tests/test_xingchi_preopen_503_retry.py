@@ -27,8 +27,8 @@ def waits(h):
     return state
 
 
-def fail(status=503, body='temporary upstream failure'):
-    raise lease.gw.client.UpstreamError(status, body)
+def fail(status=503, body='temporary upstream failure', *, retry_after=None):
+    raise lease.gw.client.UpstreamError(status, body, retry_after=retry_after)
 
 
 @pytest.mark.parametrize('pool_size', [1, 2])
@@ -170,7 +170,7 @@ def test_backoff_can_reselect_another_eligible_account(h, waits):
     h.run(check())
 
 
-@pytest.mark.parametrize('status', [401, 402, 403, 429])
+@pytest.mark.parametrize('status', [401, 402, 403])
 def test_permanent_account_switch_keeps_existing_rules(h, waits, status):
     h.reset_pool([{}, {}])
     source = lease.Source(lease.wire(lease.event()))
@@ -182,6 +182,39 @@ def test_permanent_account_switch_keeps_existing_rules(h, waits, status):
         assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
         assert h.account(1).cool_until is not None and h.account(2).cool_until is None
         assert waits.delays == []
+
+    h.run(check())
+
+
+def test_429_uses_site_gate_without_switching_accounts(h, waits):
+    h.reset_pool([{}, {}])
+    h.transport = lambda *args, **kwargs: fail(429)
+
+    async def check():
+        response = await h.forward()
+        assert response.status_code == 429
+        assert json.loads(response.body)['error']['code'] == 'rate_limit_exceeded'
+        assert 15 <= int(response.headers['Retry-After']) <= 120
+        assert len(h.opens) == 1 and waits.delays == []
+        assert all(h.account(aid).status == 'active' and h.account(aid).cool_until is None
+                   for aid in (1, 2))
+        assert lease.xa.inflight_snapshot()['counts'] == {}
+        response = await h.forward()
+        assert response.status_code == 429 and len(h.opens) == 1
+
+    h.run(check())
+
+
+def test_429_honors_standard_retry_after_header_without_switching(h, waits):
+    h.reset_pool([{}, {}])
+    h.transport = lambda *args, **kwargs: fail(429, retry_after='37')
+
+    async def check():
+        response = await h.forward()
+        assert response.status_code == 429
+        assert 36 <= int(response.headers['Retry-After']) <= 38
+        assert len(h.opens) == 1 and waits.delays == []
+        assert all(h.account(aid).cool_until is None for aid in (1, 2))
 
     h.run(check())
 
@@ -310,12 +343,21 @@ def test_400_tightening_keeps_existing_mixed_open_upper_bound(h, waits, last_sta
     async def check():
         response = await h.forward(body=dict(input=[
             dict(role='user', content='value-%d' % index) for index in range(18)]))
-        assert response.status_code == 503
-        assert len(h.opens) == lease.gw.MAX_ATTEMPTS * (lease.gw.MAX_TIGHTEN + 1) == 9
         counts = [lease.gw._count_model_turns(row['body']) for row in h.opens]
-        assert counts == [18, 6, 3] * lease.gw.MAX_ATTEMPTS
-        assert waits.delays == ([0.25, 0.75] if last_status == 503 else [])
-        assert len({row['key'] for row in h.opens}) == (1 if last_status == 503 else 3)
+        if last_status == 429:
+            assert response.status_code == 429
+            assert json.loads(response.body)['error']['code'] == 'rate_limit_exceeded'
+            assert 15 <= int(response.headers['Retry-After']) <= 120
+            assert len(h.opens) == lease.gw.MAX_TIGHTEN + 1 == 3
+            assert counts == [18, 6, 3]
+            assert waits.delays == [] and len({row['key'] for row in h.opens}) == 1
+            assert all(h.account(aid).cool_until is None for aid in (1, 2, 3))
+        else:
+            assert response.status_code == 503
+            assert len(h.opens) == lease.gw.MAX_ATTEMPTS * (lease.gw.MAX_TIGHTEN + 1) == 9
+            assert counts == [18, 6, 3] * lease.gw.MAX_ATTEMPTS
+            assert waits.delays == [0.25, 0.75]
+            assert len({row['key'] for row in h.opens}) == 1
 
     h.run(check())
 

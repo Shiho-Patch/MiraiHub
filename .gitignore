@@ -204,6 +204,10 @@ tests/*
 !tests/test_keepalive_schedule_next.py
 !tests/test_models_sync_skipped.py
 !tests/test_xingchi_observe_slice.py
+!tests/test_xingchi_review_followup.py
+!tests/test_xingchi_review_http_identity.py
+!tests/test_xingchi_fit_context.py
+!tests/test_xingchi_history_repair.py
 !tests/test_stats_pool_availability.py
 !tests/test_xingchi_relay_truncation.py
 # Trae 新模型同步/通道判定回归（锁「上游发了新模型但同步不到」这个故障）
@@ -420,6 +424,8 @@ temp/
 
 # 运行时观测日志（测试/本地跑会生成，不入库）
 observe/
+!tests/test_marvis_desktop_config.py
+!tests/test_xingchi_text_cleanup.py
 
 # 手工/编辑器备份（改源码前留的副本，不属于发布内容）
 *.bak
@@ -428,5 +434,6 @@ observe/
 # 第三方客户端转储与本地预览稿（调试材料，含会话 cookie，绝不入库）
 meoo/
 /admin/ui/_preview/
+!tests/test_experience_optimization.py
 !tests/test_ui_hot_update.py
 !scripts/build_ui_update.py

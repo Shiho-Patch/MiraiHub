@@ -433,18 +433,35 @@ def test_explicit_legacy_calls_mode_keeps_user_history_native():
     assert out is items and stats["before"] == stats["after"] == 0
 
 
-def test_trigger_control_exempts_target_but_obeys_complete_conversation_budget():
+def test_primary_trigger_exempts_turn_budget_but_not_v2():
     items = [message("user", "u%d" % i) for i in range(100)] + [{"type": "compaction_trigger"}]
     out, stats = c.fold_items(items, max_calls=90)
     assert out is items and stats["skipped"] == "compaction_trigger"
     assert stats["before"] == stats["after"] == 100 and not stats.get("blocked_reason")
     _, blocked_users = c.fold_items([message("user", "extra"), *items], max_calls=90)
-    assert blocked_users["blocked_reason"] == "compaction_trigger_exceeds_limit"
+    assert blocked_users["skipped"] == "compaction_trigger"
+    assert not blocked_users.get("blocked_reason")
     _, blocked_agents = c.fold_items([agent(0), *items], max_calls=90)
-    assert blocked_agents["blocked_reason"] == "compaction_trigger_exceeds_limit"
+    assert blocked_agents["skipped"] == "compaction_trigger"
+    assert not blocked_agents.get("blocked_reason")
     too_many = [x for i in range(101) for x in pair(i)] + [{"type": "compaction_trigger"}]
-    _, blocked = c.fold_items(too_many, max_calls=90)
-    assert blocked["blocked_reason"] == "compaction_trigger_exceeds_limit"
+    unchanged, control = c.fold_items(too_many, max_calls=90)
+    assert unchanged is too_many and control["skipped"] == "compaction_trigger"
+    assert control["before"] == 101 and not control.get("blocked_reason")
+
+
+def test_v2_control_does_not_exempt_ordinary_budget_or_run_pressure():
+    items = [message("user", "first")]
+    for i in range(101):
+        items.extend(pair(i))
+    items.append({"type": "compaction_trigger_v2"})
+    assert not c.is_compaction_request(items)
+    out, stats = c.fold_items(items, max_calls=90, tail_calls=65, block_calls=10)
+    assert out is not items
+    assert not stats.get("blocked_reason")
+    assert stats["after"] <= 100
+    assert out[-1] == {"type": "compaction_trigger_v2"}
+    assert_exact(items, out)
 
 
 def test_user_between_call_and_result_stays_in_original_order_when_archived():
@@ -464,7 +481,9 @@ def test_jsonl_envelope_validation_rejects_bad_indices_and_states():
 
 
 def test_policy_defaults_and_legacy_live_mode_text(monkeypatch, tmp_path):
-    assert c.env_turns() == 90 and c.env_tail_users() == 8
+    # tail_users 默认从 8 降到 4：Codex 长任务一个 user 轮里几十条
+    # function_call，「保护第一轮 + 最近 8 轮」自己就吃满上游 100 轮上限。
+    assert c.env_turns() == 90 and c.env_tail_users() == 4
     assert c.env_step_turns() == 25
     assert c.UPSTREAM_CALL_LIMIT == c.UPSTREAM_TURN_LIMIT == 100
     monkeypatch.setenv("XINGCHI_COMPACT_STEP_TURNS", "0")

@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import threading
+import time
 import weakref
 from datetime import datetime, timedelta, timezone
 
@@ -55,6 +56,8 @@ INFLIGHT_SETTING_KEY = "xingchi:concurrency"
 # 并发槽（进程内）。MiraiHub 是单进程单 worker，进程内计数就是全局真相；
 # 重启归零可以接受 —— 槽只活在一次请求的生命周期内。
 _INFLIGHT: dict[int, int] = {}
+# 每个账号的在途租约时间戳，用于诊断和回收取消/异常路径遗留的槽位。
+_INFLIGHT_LEASE: dict[int, list[tuple[object, float]]] = {}
 #: 读-改-写必须原子：hold/release 会被多个线程（流式收尾、批处理）调用，
 #: 不加锁会丢计数 —— 槽漏放或漏占，单号并发上限就被绕过。
 _INFLIGHT_LOCK = threading.Lock()
@@ -102,6 +105,11 @@ _ACCOUNT_IDENTITY_SEQUENCE = 0
 _BALANCE_UNAVAILABLE: set[int] = set()
 _BALANCE_PENDING: dict[int, set[int]] = {}
 _BALANCE_PENDING_SEQUENCE = 0
+# Explicit model-side depletion reports are counted per retired identity. The
+# first report closes admission immediately; deeper confirmation is deferred
+# until repeated independent evidence reaches the threshold.
+_BALANCE_FAILURE_STRIKES: dict[int, tuple[int, int]] = {}
+BALANCE_DEEP_CONFIRMATION_STRIKES = 2
 
 # Defaults apply only when no persisted value or environment override exists.
 BASE_INFLIGHT = 10
@@ -381,6 +389,52 @@ def inflight_of(account_id: int) -> int:
         return _INFLIGHT.get(account_id, 0)
 
 
+def inflight_age_s(account_id: int) -> float:
+    """返回该账号最老在途租约年龄；没有租约时返回 0。"""
+    now = time.monotonic()
+    with _INFLIGHT_LOCK:
+        leases = _INFLIGHT_LEASE.get(account_id) or []
+        stamps = [lease[1] if isinstance(lease, tuple) and len(lease) == 2 else lease
+                  for lease in leases]
+        return max(0.0, now - min(stamps)) if stamps else 0.0
+
+
+def reap_stale_inflight(max_age_s: float = 15 * 60) -> list[tuple[int, float]]:
+    """回收超过上限的在途租约，返回 (account_id, age_seconds)。"""
+    try:
+        limit = float(max_age_s)
+    except (TypeError, ValueError, OverflowError):
+        limit = 15 * 60.0
+    limit = max(1.0, limit)
+    now = time.monotonic()
+    dropped: list[tuple[int, float]] = []
+    global _INFLIGHT_REVISION
+    with _INFLIGHT_LOCK:
+        for account_id, leases in list(_INFLIGHT_LEASE.items()):
+            fresh = []
+            for lease in leases:
+                if isinstance(lease, tuple) and len(lease) == 2:
+                    token, stamp = lease
+                else:  # accept legacy/test counters that stored timestamps only
+                    token, stamp = None, lease
+                age = max(0.0, now - stamp)
+                if age > limit:
+                    dropped.append((account_id, age))
+                else:
+                    fresh.append((token, stamp))
+            if fresh:
+                _INFLIGHT_LEASE[account_id] = fresh
+                _INFLIGHT[account_id] = len(fresh)
+            else:
+                _INFLIGHT_LEASE.pop(account_id, None)
+                _INFLIGHT.pop(account_id, None)
+        if dropped:
+            _INFLIGHT_REVISION += len(dropped)
+    if dropped:
+        INFLIGHT_EVENTS.notify()
+    return dropped
+
+
 def inflight_snapshot() -> dict:
     """Copy the process-local sparse counts and revision atomically."""
     with _INFLIGHT_LOCK:
@@ -388,28 +442,49 @@ def inflight_snapshot() -> dict:
                 "counts": {str(aid): int(n) for aid, n in _INFLIGHT.items() if n > 0}}
 
 
-def hold(account_id: int) -> int:
-    """占用一个并发槽，返回占用后的在途数。"""
+def hold_with_token(account_id: int) -> tuple[int, object]:
+    """占用一个槽并返回不可复用的租约 token。"""
     global _INFLIGHT_REVISION
+    token = object()
     with _INFLIGHT_LOCK:
         n = _INFLIGHT.get(account_id, 0) + 1
         _INFLIGHT[account_id] = n
+        _INFLIGHT_LEASE.setdefault(account_id, []).append((token, time.monotonic()))
         _INFLIGHT_REVISION += 1
     INFLIGHT_EVENTS.notify()
-    return n
+    return n, token
 
 
-def release(account_id: int) -> None:
+def hold(account_id: int) -> int:
+    """占用一个并发槽，返回占用后的在途数（兼容计数接口）。"""
+    return hold_with_token(account_id)[0]
+
+
+def release(account_id: int, token: object | None = None) -> None:
     global _INFLIGHT_REVISION
     with _INFLIGHT_LOCK:
         current = _INFLIGHT.get(account_id, 0)
         if current <= 0:
             return
+        leases = _INFLIGHT_LEASE.get(account_id) or []
+        if token is None:
+            if not leases:
+                return
+            leases.pop(0)
+        else:
+            index = next((i for i, (lease_token, _stamp) in enumerate(leases)
+                          if lease_token is token), None)
+            # A reaped lease may finish later. It must not release a newer slot.
+            if index is None:
+                return
+            leases.pop(index)
         n = current - 1
         if n <= 0:
             _INFLIGHT.pop(account_id, None)
+            _INFLIGHT_LEASE.pop(account_id, None)
         else:
             _INFLIGHT[account_id] = n
+            _INFLIGHT_LEASE[account_id] = leases
         _INFLIGHT_REVISION += 1
     INFLIGHT_EVENTS.notify()
 
@@ -461,7 +536,8 @@ def account_identity_of(account_id: int) -> int:
         return _ACCOUNT_IDENTITIES.get(account_lock(account_id), 0)
 
 
-def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue_hint) -> bool:
+def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue_hint,
+                                  *, minimum_failure_strikes: int = 0) -> bool:
     """Atomically validate and call only a prepared, nonblocking queue hint.
 
     The caller must resolve the metadata-only enqueue entry before this call.
@@ -470,6 +546,10 @@ def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue
     with _STICKY_LOCK:
         if (type(expected_identity) is not int or expected_identity < 0
                 or account_identity_of(account_id) != expected_identity):
+            return False
+        if (minimum_failure_strikes > 0
+                and balance_failure_strikes(account_id, expected_identity=expected_identity)
+                < minimum_failure_strikes):
             return False
         queue_hint(account_id)
         return True
@@ -490,6 +570,7 @@ def _retire_identity_locked(account_id: int) -> int:
         _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
         _BALANCE_PENDING.pop(account_id, None)
         _BALANCE_UNAVAILABLE.discard(account_id)
+        _BALANCE_FAILURE_STRIKES.pop(account_id, None)
         sticky_drop_account(account_id)
         return identity
 
@@ -501,16 +582,46 @@ def retire_account_identity(account_id: int) -> int:
 
 
 def begin_balance_unavailable(account_id: int, *, expected_identity: int | None = None) -> int | None:
-    """Gate admission immediately without waiting for an account writer."""
+    """Gate immediately and record a strike for this account identity."""
     global _BALANCE_PENDING_SEQUENCE
     with _STICKY_LOCK:
         if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
                 or account_identity_of(account_id) != expected_identity):
             return None
+        identity = account_identity_of(account_id)
+        old_identity, count = _BALANCE_FAILURE_STRIKES.get(account_id, (identity, 0))
+        if old_identity != identity:
+            count = 0
+        _BALANCE_FAILURE_STRIKES[account_id] = (identity, count + 1)
         _BALANCE_PENDING_SEQUENCE += 1
         token = _BALANCE_PENDING_SEQUENCE
         _BALANCE_PENDING.setdefault(account_id, set()).add(token)
         return token
+
+
+def balance_failure_strikes(account_id: int, *, expected_identity: int | None = None) -> int:
+    """Return strikes only for the current account identity."""
+    with _STICKY_LOCK:
+        identity = account_identity_of(account_id)
+        if (expected_identity is not None
+                and (type(expected_identity) is not int or expected_identity < 0
+                     or identity != expected_identity)):
+            return 0
+        strike_identity, count = _BALANCE_FAILURE_STRIKES.get(account_id, (identity, 0))
+        return count if strike_identity == identity else 0
+
+
+def clear_balance_failure_strikes(account_id: int, *, expected_identity: int) -> bool:
+    """Clear only the current identity's strikes after a valid success terminal."""
+    with account_lock(account_id):
+        with _STICKY_LOCK:
+            if (type(expected_identity) is not int or expected_identity < 0
+                    or account_identity_of(account_id) != expected_identity):
+                return False
+            current = _BALANCE_FAILURE_STRIKES.get(account_id)
+            if current is not None and current[0] == expected_identity:
+                _BALANCE_FAILURE_STRIKES.pop(account_id, None)
+            return True
 
 
 def balance_unavailable(account_id: int) -> bool:
@@ -737,6 +848,23 @@ def cooldown(db, acc: Account, minutes: int, reason: str = "") -> None:
     db.add(acc)
     db.commit()
     sticky_drop_account(acc.id)
+
+
+def cooldown_seconds(db, acc: Account, seconds: float, reason: str = "") -> int:
+    """Apply a bounded second-grained soft cooldown and return its duration."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        value = 1.0
+    value = max(0.0, min(600.0, value))
+    acc.cool_until = _now() + timedelta(seconds=value)
+    acc.cool_kind = "soft_rate"
+    acc.last_err_at = _now()
+    acc.last_err_msg = (reason or "")[:250]
+    db.add(acc)
+    db.commit()
+    sticky_drop_account(acc.id)
+    return int(value)
 
 
 def kill(db, acc: Account, reason: str = "") -> None:
@@ -1176,8 +1304,9 @@ def _epoch(value) -> float:
         return 0.0
 
 def _pick_rank(acc: Account) -> tuple:
-    """新分配排序键：**余额降序** → 最久没被选 → id。"""
+    """新分配排序键：先铺开低负载账号，再按余额和新鲜度排序。"""
     return (
+        inflight_of(acc.id),
         -balance_of(acc),
         _epoch(getattr(acc, "last_picked_at", None)),
         int(acc.id or 0),
@@ -1250,6 +1379,54 @@ def _eligible(db, key=None) -> list[Account]:
     """当前 Key 可用的健康账号；未知余额不等于已确认耗尽。"""
     now = _now()
     return [acc for acc in list_accounts(db, key=key) if _dispatch_eligible(acc, now)]
+
+
+def _exclusion_reason(acc: Account, *, now: datetime | None = None,
+                      limit: int | None = None) -> str:
+    """Explain why one account is absent from the dispatch candidate set."""
+    now = now or _now()
+    if getattr(acc, "status", "") != "active":
+        return "状态不是 active"
+    if getattr(acc, "cool_until", None) and acc.cool_until > now:
+        return "冷却中（还剩 %.0f 秒）" % max(0.0, (acc.cool_until - now).total_seconds())
+    if getattr(acc, "breaker_until", None) and acc.breaker_until > now:
+        return "熔断中（还剩 %.0f 秒）" % max(0.0, (acc.breaker_until - now).total_seconds())
+    if not _load(acc).get("key"):
+        return "还没有 API Key（注册后没建成功，去「补建 API Key」）"
+    if balance_unavailable(getattr(acc, "id", 0)):
+        return "余额已确认不可用"
+    info = _load(acc)
+    try:
+        if limit is not None and int(info.get("round_used") or 0) >= int(limit):
+            return "本轮轮次用完了（%s/%s）" % (int(info.get("round_used") or 0), int(limit))
+    except (TypeError, ValueError):
+        pass
+    cap = hard_cap(acc)
+    current = inflight_of(getattr(acc, "id", 0))
+    if current >= cap:
+        return "并发槽满（%d/%d，最久已占 %.0f 秒）" % (
+            current, cap, inflight_age_s(getattr(acc, "id", 0)))
+    known = known_balance_of(acc)
+    if known is not None and known <= 0:
+        return "余额已用尽（%.2f）" % known
+    return ""
+
+
+def pool_report(db, key=None) -> dict:
+    """Return bounded per-account eligibility diagnostics for admin/API use."""
+    accounts = list_accounts(db, key=key)
+    limit = round_limit()
+    items = []
+    for acc in accounts:
+        reason = _exclusion_reason(acc, now=_now(), limit=limit)
+        items.append({"id": acc.id, "usable": not bool(reason),
+                      "blocked_by": reason, "inflight": inflight_of(acc.id),
+                      "inflight_age_s": round(inflight_age_s(acc.id), 1)})
+    return {"total": len(accounts),
+            "usable": sum(1 for item in items if item["usable"]),
+            "inflight_total": sum(item["inflight"] for item in items),
+            "inflight_cap": sum(hard_cap(acc) for acc in accounts),
+            "round_limit": limit, "items": items}
 # ---------------------------------------------------------------------------
 # 边封边蹬（自动补号）
 # ---------------------------------------------------------------------------

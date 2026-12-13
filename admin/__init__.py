@@ -1,4 +1,4 @@
-"""workbuddy2api 管理后台（多账号反代 + API Key 网关）。
+"""MiraiHub 管理后台（多账号反代 + API Key 网关）。
 
 ## 为什么这里要预热模块别名
 

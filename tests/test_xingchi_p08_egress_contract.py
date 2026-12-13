@@ -74,7 +74,12 @@ def test_chat_egress_drain_then_aggregate_keeps_usage_and_state(monkeypatch,styl
     output=asyncio.run(relay(stream_source,stream_state,stream_sink,include))
     parsed=objects(output)
     assert stream_sink==sink and stream_sink.updates==1
-    assert stream_state==state and stream_source.reads==stream_source.closes==1
+    # Streaming records the first downstream byte; drain/aggregate does not
+    # produce downstream bytes and therefore has no corresponding timestamp.
+    assert {k:v for k,v in stream_state.items() if k!="first_byte_at"}==state
+    assert isinstance(stream_state.get("first_byte_at"),float)
+    assert "first_byte_at" not in state
+    assert stream_source.reads==stream_source.closes==1
     assert output.count(b"data: [DONE]")==1
     if status in {"failed","cancelled"}:
         assert result.status_code==502
@@ -188,7 +193,7 @@ def test_chat_egress_prepared_body_is_copied_per_preopen_attempt(monkeypatch):
         attempts.append(deepcopy(body))
         if len(attempts)==1:
             body["input"][0]["content"][0]["text"]="mutated"
-            raise g.client.UpstreamError(429,"synthetic retry")
+            raise g.client.UpstreamError(401,"synthetic account failure")
         return await opened(key,body)
     monkeypatch.setattr(g,"_open_upstream",retry)
     body={"messages":[{"role":"user","content":"input"}],"stream":False};before=deepcopy(body)

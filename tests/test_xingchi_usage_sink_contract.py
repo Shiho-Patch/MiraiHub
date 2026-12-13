@@ -59,6 +59,7 @@ def isolated_native_gateway():
         load_native('response_stream')
         # gateway 现在还会 import stateful（有状态历史垫片），同样先载入
         load_native('stateful')
+        load_native('text_cleanup')
         observation = load_native('observe')
         gateway = load_native('gateway')
         assert 'admin.config' not in sys.modules

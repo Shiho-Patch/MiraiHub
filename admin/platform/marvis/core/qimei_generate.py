@@ -67,6 +67,9 @@ def _reject(message: str) -> None:
 @lru_cache(maxsize=1)
 def _load_client():
     """Load only the experimental components, bypassing application startup."""
+    if __package__:
+        from . import qimei_client
+        return qimei_client
     name = "_miraihub_experimental_qimei_generator"
     core = Path(__file__).resolve().parent
     package = types.ModuleType(name)

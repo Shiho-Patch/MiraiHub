@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -143,7 +144,14 @@ def isolated_admin(monkeypatch, tmp_path):
             try:
                 yield modules
             finally:
-                assert set(threading.enumerate()) == threads_before, 'test thread remained alive'
+                deadline = time.monotonic() + 2.0
+                created = [thread for thread in threading.enumerate()
+                           if thread not in threads_before]
+                for thread in created:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                remaining = [thread.name for thread in threading.enumerate()
+                             if thread not in threads_before]
+                assert not remaining, 'live test threads remained: ' + ', '.join(remaining)
                 for name in tuple(sys.modules):
                     if name == 'admin' or name.startswith('admin.'):
                         sys.modules.pop(name, None)

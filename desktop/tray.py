@@ -172,7 +172,7 @@ class TrayController:
         try:
             self._base_image = load_base_image(self.root)
             self.icon = pystray.Icon(
-                "workbuddy2api",
+                "miraihub",
                 compose(self._base_image, self.state),
                 self._title(),
                 menu=pystray.Menu(

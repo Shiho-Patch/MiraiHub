@@ -60,9 +60,24 @@ def failure():
     return lease.event('failed', error=dict(code='INSUFFICIENT_BALANCE', message='synthetic balance error'))
 
 
+def test_forced_balance_refresh_survives_busy_reward_slot(combined):
+    c = combined
+    with c.balance._LOCK:
+        c.balance._REQUESTED.discard(1)
+        c.balance._NEXT_REFRESH.pop(1, None)
+    c.balance.queue_refresh(1)
+    c.h.mp.setattr(c.rewards, '_acquire_slot', lambda _aid: False)
+
+    result = c.balance.run_account(1)
+
+    assert result['skipped'] == 'busy'
+    assert c.balance._REQUESTED == {1}
+    assert 1 not in c.balance._NEXT_REFRESH
+
+
 @pytest.mark.parametrize('mode', ['responses', 'chat'])
 @pytest.mark.parametrize('stream', [False, True])
-def test_terminal_queues_pure_hint_then_real_worker_restores_future_eligibility(combined, mode, stream):
+def test_second_balance_error_queues_hint_then_worker_restores_eligibility(combined, mode, stream):
     c, h, xa = combined, combined.h, lease.xa
     h.update(balance_synced_at=datetime.utcnow())
     original_balance = json.loads(h.account().auth_json)['balance']
@@ -72,19 +87,32 @@ def test_terminal_queues_pure_hint_then_real_worker_restores_future_eligibility(
         assert b'INSUFFICIENT_BALANCE' in raw and len(h.opens) == 1
         assert xa.inflight_snapshot()['counts'] == {} and not xa._BALANCE_PENDING
         assert xa.balance_unavailable(1) and c.calls == []
-        assert c.balance._REQUESTED == {1}
+        assert c.balance._REQUESTED == set()
+        assert xa.balance_failure_strikes(1) == 1
         assert json.loads(h.account().auth_json)['balance'] == original_balance
         assert xa.sticky_get(h.affinity()) is None
+        # An independent positive live read restores admission but does not
+        # erase the model-side failure strike.
+        c.balance.queue_refresh(1)
+        assert c.balance.run_account(1)['ok']
+        assert not xa.balance_unavailable(1) and xa.balance_failure_strikes(1) == 1
+        response = await h.forward(lease.Source(lease.wire(failure())), stream=stream, mode=mode)
+        raw = await lease.consume(response) if stream else response.body
+        assert b'INSUFFICIENT_BALANCE' in raw and len(h.opens) == 2
+        assert xa.balance_unavailable(1) and c.balance._REQUESTED == {1}
+        # The periodic frequency gate remains authoritative; model a due tick.
+        with c.balance._LOCK:
+            c.balance._NEXT_REFRESH.pop(1, None)
         c.lifecycle.mark_ready()
         assert c.balance.start()
         await lease.wait_until(lambda: not xa.balance_unavailable(1))
         assert json.loads(h.account().auth_json)['balance'] == 88.8
         assert h.pick().id == 1 and xa.sticky_get(h.affinity()) is None
-        assert len(c.calls) == 1
+        assert len(c.calls) == 2
         c.balance.queue_refresh(1)
         c.balance.queue_refresh(1)
         await asyncio.sleep(.03)
-        assert len(c.calls) == 1 and c.balance._REQUESTED == {1}
+        assert len(c.calls) == 2 and c.balance._REQUESTED == {1}
         assert c.balance.stop(3)
     h.run(check())
 
@@ -104,7 +132,7 @@ def test_old_positive_observation_cannot_clear_a_new_terminal_generation(combine
         async def check():
             response = await h.forward(lease.Source(lease.wire(failure())))
             assert b'INSUFFICIENT_BALANCE' in response.body
-            assert xa.balance_unavailable(1) and c.balance._REQUESTED == {1}
+            assert xa.balance_unavailable(1) and not c.balance._REQUESTED
         h.run(check())
     finally:
         resume.set()
@@ -342,6 +370,7 @@ def test_real_zero_refresh_rejects_old_success_terminal_without_reopen(combined)
 
 def test_cancelled_stream_late_terminal_queues_real_worker_without_reopening(combined):
     c, h, xa = combined, combined.h, lease.xa
+    lease.seed_balance_failure_strike()
     source = lease.Source(lease.wire(failure()), block_read=True)
     async def check():
         response = await h.forward(source, stream=True)

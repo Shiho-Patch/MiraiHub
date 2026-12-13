@@ -316,6 +316,20 @@ def _acct(credential: dict) -> dict:
         "login_type": str(data.get("login_type") or data.get("loginType") or "1"),
         "client_version": str(data.get("client_version") or ""),
     }
+    if os.getenv("WORKBUDDY_DESKTOP") == "1":
+        from . import qimei_assign, uskey
+        for key in ("uid", "id"):
+            if key in data:
+                acct[key] = data[key]
+        try:
+            key = uskey.account_key_of(acct)
+            if key and not uskey.table_device(key):
+                qimei_assign.assign_ex(key)
+        except Exception as exc:
+            raise UpstreamError("Marvis QIMEI 生成器配置不可用，请在系统设置检查",
+                                status=503, kind="signer_unavailable",
+                                code="qimei_generator_unavailable",
+                                detail=type(exc).__name__) from exc
     if (os.getenv("QIMEI_SNAPSHOT_PATH") or "").strip() or os.getenv("QIMEI_MANAGED_IDENTITY") == "1":
         for key in ("uid", "id", "device"):
             if key in data:

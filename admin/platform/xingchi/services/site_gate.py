@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import math
 import os
 import threading
 import time
@@ -67,7 +68,7 @@ def backoff_enabled() -> bool:
         "0", "false", "off", "no")
 
 
-def note_rate_limit(source: str = "gateway") -> dict:
+def note_rate_limit(source: str = "gateway", retry_after=None) -> dict:
     """记一次上游限流，必要时开启/升级全局退避。返回最新状态。"""
     if not backoff_enabled():
         return state()
@@ -77,6 +78,12 @@ def note_rate_limit(source: str = "gateway") -> dict:
             _state["level"] = 0
         _state["level"] = min(_state["level"] + 1, 4)
         wait = min(MAX_BACKOFF, BASE_BACKOFF * (2 ** (_state["level"] - 1)))
+        try:
+            requested = float(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            requested = None
+        if requested is not None and math.isfinite(requested) and requested >= 0:
+            wait = min(MAX_BACKOFF, max(1.0, requested))
         _state.update(until=now + wait, last_hit=now,
                       hits=_state["hits"] + 1, reason=source)
         level, hits = _state["level"], _state["hits"]
