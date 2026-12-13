@@ -441,6 +441,20 @@ class Settings:
     #: 复核退避封顶（秒）。持续 11140 的号最长 6 小时探一次，不再更密。
     BAN_RECHECK_MAX_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MAX_INTERVAL", "21600"))
 
+    #: 是否把「jar 重登」排进默认定时任务（issue #196）。
+    #:
+    #: 这个 runner 一直都在 `TASK_RUNNERS` 里，但从来没有人给它播种一条
+    #: `schedules` 行 —— 于是全新安装和升级上来的库里
+    #: `SELECT count(*) FROM schedules WHERE task='jar_relogin'` 恒为 0，
+    #: 功能写好等于没接线。默认开启；关掉后只保留后台手动触发能力。
+    JAR_RELOGIN_ENABLED = os.getenv("ADMIN_JAR_RELOGIN_ENABLED", "1") != "0"
+    #: jar 重登任务的默认周期（分钟）。与 `_JAR_RELOGIN_MIN_INTERVAL`（6h）对齐：
+    #: 跑得比单号退避更密只是空转，并不会让号恢复得更快。
+    JAR_RELOGIN_INTERVAL_MINUTES = int(os.getenv("ADMIN_JAR_RELOGIN_INTERVAL_MINUTES", "360"))
+    #: 保活逐号历史保留多少轮。只用来看「连续几轮到底发生了什么」，
+    #: 不承担审计职责，所以按轮数而不是按天数控制体积（issue #196 D）。
+    KEEPALIVE_HISTORY_ROUNDS = int(os.getenv("ADMIN_KEEPALIVE_HISTORY_ROUNDS", "20"))
+
     #: 11140（临时风控）的账号冷却时长（分钟）。
     #:
     #: 为什么单独一个旋钮：11140 是**临时**风控，上游通常几十分钟就放开；

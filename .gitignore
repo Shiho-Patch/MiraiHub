@@ -216,6 +216,8 @@ tests/*
 !tests/test_upstream_auth_guard.py
 # 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
 !tests/test_xingchi_import.py
+# issue #196：jar 续期 / 自动重登链路缺口与可观测性
+!tests/test_issue196_jar_relogin_visibility.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 

@@ -51,6 +51,66 @@ def _short_error(e) -> str:
     return msg[:160]
 
 
+#: 逐号保活轨迹最多记多少个号。池子上千时，全量记会把一条 SystemSetting
+#: 撑到几百 KB —— 这条记录是排障用的，不需要全量。
+_KEEPALIVE_TRACE_MAX = 60
+
+
+def _trace_keepalive(trace: list[dict], account, outcome: str, note: str = "") -> None:
+    """记一条逐号保活轨迹（issue #196 D）。
+
+    `outcome` 是**机器可读的分类**，不是给眼睛看的话：面板按它分列，
+    所以必须是固定取值（`rotated` / `unchanged` / `jar_relogin_ok` /
+    `jar_relogin_fail` / `dead` / `dead_disabled` / `skipped:*`）。
+
+    `note` 只放已脱敏的短原因（verdict、状态码），**不含 token / cookie**。
+    """
+    if len(trace) >= _KEEPALIVE_TRACE_MAX:
+        return
+    trace.append({
+        "id": getattr(account, "id", None),
+        "label": _account_label(account),
+        "outcome": outcome,
+        "note": (note or "")[:160],
+    })
+
+
+def _record_keepalive_history(db, round_row: dict) -> None:
+    """把这一轮保活压进**有界**历史（`keepalive:history`）。
+
+    为什么不能只靠 `schedules.last_result`：它是「最近一次」的单槽，
+    每轮覆盖。现场要回答的问题是「这个号连续几轮到底是被跳过、执行了，
+    还是刷新成功但 token 没变」—— 单槽一个字都答不了（issue #196 D）。
+
+    体积控制：只留最近 `KEEPALIVE_HISTORY_ROUNDS` 轮；万一某轮特别长，
+    再压到最近 3 轮。这条记录只做排障，不做审计，宁可少留不可撑爆行。
+    """
+    try:
+        key = "keepalive:history"
+        row = db.get(SystemSetting, key)
+        try:
+            history = json.loads(row.value) if (row is not None and row.value) else []
+        except (TypeError, ValueError):
+            history = []
+        if not isinstance(history, list):
+            history = []
+        history.append(round_row)
+        keep = max(1, int(getattr(settings, "KEEPALIVE_HISTORY_ROUNDS", 20) or 20))
+        history = history[-keep:]
+        payload = json.dumps(history, ensure_ascii=False)
+        if len(payload) > _RESULT_LIMIT:
+            history = history[-3:]
+            payload = json.dumps(history, ensure_ascii=False)
+        if row is None:
+            db.add(SystemSetting(key=key, value=payload))
+        else:
+            row.value = payload
+        db.commit()
+    except Exception:                                          # noqa: BLE001
+        # 历史是**附加信息**：写不进去也不能让保活这一轮白跑。
+        _logger.debug("保活历史写入失败", exc_info=True)
+
+
 def _next_task_run_at(schedule, now: datetime, result: dict | None = None, *,
                       completed_at: datetime | None = None) -> datetime:
     """Honor a task's bounded retry delay from completion, not its start."""
@@ -277,9 +337,32 @@ def run_refresh_balances(db, schedule=None) -> dict:
         # 槽位按账号 id 取模：同一个号固定走同一个出口（避免「同一个号
         # 每次换 IP」这种比不用代理更可疑的形状）
         url = slots[account.id % len(slots)]["url"] if slots else ""
+        # **认证证据保护**（issue #196「相关的错误分类与状态写入问题」）。
+        #
+        # `accounts._refresh_balance()` 失败时会先调
+        # `_remember_upstream_error()`，它无条件重写 `last_err_at /
+        # last_err_msg / last_upstream_error`；后面的 `on_error` 钩子
+        # （`maintenance.note_failure`）还会再写一次 `last_upstream_error`。
+        # 对一个 `renew_dead` / `session_dead` 的号来说，这三样正是
+        # 「续签已被吊销」的唯一证据：余额探测一失败就被换成一句普通的
+        # 积分错误，面板再也看不出这个号需要重新登录，`_looks_login_dead()`
+        # 按时间做的判断也失去依据。
+        #
+        # `renew_dead` 的号是**会被**这里探到的：`_looks_login_dead()` 对它
+        # 显式返回 False（它还得继续出流量），所以「反正是死号不会进来」
+        # 这个假设不成立。
+        auth_dead = (getattr(account, "cool_kind", "") or "") in ("renew_dead",
+                                                                  "session_dead")
+        evidence = ((getattr(account, "last_err_msg", "") or ""),
+                    getattr(account, "last_err_at", None),
+                    getattr(account, "last_upstream_error", "") or "") if auth_dead else None
         ok = acc_router._refresh_balance(
             account, with_expiry=True, proxy=url,
             on_error=lambda error: maintenance.note_failure(session, account, error))
+        if evidence is not None and not ok:
+            account.last_err_msg = (evidence[0] or account.last_err_msg or "")[:255]
+            account.last_err_at = evidence[1]
+            account.last_upstream_error = evidence[2]
         try:
             session.commit()
         except Exception:  # noqa: BLE001
@@ -500,6 +583,52 @@ TASK_RUNNERS = {
 }
 
 
+def _annotate_jar_staleness(db, uid: str, result: dict) -> dict:
+    """把 jar 新鲜度写进重登结果（**只在失败时有意义**）。
+
+    抽成公共函数是因为有两条路径会重登：保活里的临时补救
+    （`_try_jar_relogin`）和独立调度任务（`run_jar_relogin`）。两边各写一份
+    判断，迟早会有一边忘记更新 —— 而这块正好是「面板上看不出为什么失败」
+    的病灶（issue #196 A/C）。
+
+    任何异常都吞掉：新鲜度是**注释**，不能因为它拿不到就把重登结论丢了。
+    """
+    if not isinstance(result, dict) or result.get("applied"):
+        return result
+    try:
+        from admin.platform.workbuddy.core import oneid_jar
+
+        _cookies, saved_at = oneid_jar.load(db, uid)
+        result["jar_stale"] = not oneid_jar.fresh(db, uid)
+        result["jar_age_days"] = (round((time.time() - saved_at) / 86400, 1)
+                                  if saved_at else None)
+    except Exception:                                          # noqa: BLE001
+        _logger.debug("jar 新鲜度判定失败 uid=%s", uid[:8], exc_info=True)
+    return result
+
+
+def _jar_failure_label(result: dict) -> str:
+    """把重登结果压成一句**能指导下一步**的失败原因。
+
+    三种失败必须能分开，否则运维只能一律「重新登录」：
+
+      * 没有 jar      → 从来没导入过，要先导入；
+      * jar 太久没更新 → 补一次导入大概率就好（`jar_stale=True`）；
+      * jar 是新的还被拒 → 会话已被上游撤销，只能人工重登。
+
+    只输出 verdict / 计数 / 天数，**不含任何 token 或 cookie 明文**。
+    """
+    verdict = (result.get("verdict")
+               or result.get("apply_error")
+               or "?")[:120]
+    if not result.get("jar_stale"):
+        return verdict
+    age = result.get("jar_age_days")
+    if age is None:
+        return f"{verdict}（jar 超出新鲜度窗口）"
+    return f"{verdict}（jar 已 {age} 天未更新）"
+
+
 def _try_jar_relogin(db, account) -> dict:
     """refresh 已死时，用已存的登录 cookie 走一次纯 HTTP 重登。
 
@@ -516,7 +645,14 @@ def _try_jar_relogin(db, account) -> dict:
         cookies, _saved_at = oneid_jar.load(db, uid)
         if not cookies:
             return {"applied": False, "verdict": "NO-JAR"}
-        return relogin(uid, cookies, db=db, apply_credential=True)
+        # **jar 新鲜度与 jar 可用性是两件事**（issue #196 A）。
+        #
+        # `oneid_jar.FRESH_S` / `fresh()` 定义了「多久没续就该重新导入」的窗口，
+        # 但此前全仓没有任何调用点 —— 定义等于死代码。现在只在**失败时**
+        # 用它注释原因，不用它拦重登：jar 过了窗口也可能还能用，
+        # 拦掉等于白丢一次恢复机会。
+        result = relogin(uid, cookies, db=db, apply_credential=True)
+        return _annotate_jar_staleness(db, uid, result)
     except Exception as exc:                                   # noqa: BLE001
         _logger.warning("jar 重登异常 id=%s: %s", getattr(account, "id", "?"), exc)
         return {"applied": False, "apply_error": f"{type(exc).__name__}: {exc}"}
@@ -641,6 +777,7 @@ def run_jar_relogin(db, schedule=None) -> dict:
             # 在 docker 部署里会 ImportError，功能静默失效。
             from admin.platform.workbuddy.core.relogin import relogin
             result = relogin(uid, cookies, db=db, apply_credential=True)
+            result = _annotate_jar_staleness(db, uid, result)
         except Exception as exc:                              # noqa: BLE001
             db.rollback()
             failed += 1
@@ -649,20 +786,32 @@ def run_jar_relogin(db, schedule=None) -> dict:
         if result.get("applied"):
             ok += 1
             details.append(f"#{acc.id}: 重登成功")
-        else:
-            failed += 1
-            verdict = result.get("verdict") or "?"
-            details.append(f"#{acc.id}: {verdict}")
-            if verdict in ("NO-ONEID-SESSION", "CHAIN-ERR"):
-                acc = db.get(Account, acc.id)
-                if acc is not None:
-                    acc.last_err_msg = (f"jar 重登失败（{verdict}）："
-                                        f"登录 cookie 已过期，请重新导入")[:255]
-                    db.commit()
+            continue
+        failed += 1
+        # **失败原因要落到面板上**（issue #196 C）。原来这里只 `details.append`，
+        # 而 details 只进 `schedules.last_result.details`（截断到 10 条），
+        # 号池页面看 `accounts.last_err_msg` —— 于是「为什么不自动恢复」
+        # 在真正需要它的那一页上永远是空的。
+        label = _jar_failure_label(result)
+        details.append(f"#{acc.id}: {label}")
+        if (result.get("verdict") or "") in ("NO-ONEID-SESSION", "CHAIN-ERR"):
+            message = (f"jar 重登失败（{label}）："
+                       f"登录 cookie 已失效，请重新导入")[:255]
+            # 用 `db.get` 重新取一次：`relogin` 里可能已经改过这一行，
+            # 手里这份 `acc` 是遍历开始时读的旧对象，直接写会覆盖它的结果。
+            fresh = db.get(Account, acc.id)
+            if fresh is not None:
+                fresh.last_err_msg = message
+                db.commit()
 
+    summary = f"jar 重登：成功 {ok} / 失败 {failed}"
+    if skipped_nojar:
+        summary += f"，{skipped_nojar} 个无 cookie"
+    if backoff:
+        summary += f"，{backoff} 个退避中"
     return {"task": "jar_relogin", "ok": True, "relogged": ok, "failed": failed,
             "no_jar": skipped_nojar, "backoff": backoff,
-            "checked": len(rows), "details": details[:10]}
+            "checked": len(rows), "details": details[:10], "summary": summary}
 
 
 def _fill_task_runners() -> None:
@@ -1053,6 +1202,10 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
     failed = 0
     dead_ids: list[int] = []        # 本次判定为「登录态失效」的账号
     errors: list[str] = []
+    # 逐号轨迹（issue #196 D）：`schedules.last_result` 每轮覆盖，所以
+    # 「连续三轮都没刷成功」在库里查不到任何痕迹。这条轨迹随本轮结果
+    # 一起进有界历史，用来区分「没执行 / 被跳过 / 执行了但失败」。
+    trace: list[dict] = []
 
     skipped = Counter()
     pending = []
@@ -1063,6 +1216,7 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
         with maintenance.token_slot(a, db) as reason:
             if reason:
                 skipped[reason] += 1
+                _trace_keepalive(trace, a, f"skipped:{reason}")
                 if reason in ("inflight", "background_busy"):
                     pending.append(a.id)
                 continue
@@ -1100,6 +1254,14 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                     # 不会自过期，留着会让 _looks_login_dead 把健康号判死。
                     a.last_upstream_error = ""
                 db.commit()
+                # 「刷成功」有两种形态，历史上都被记成 `ok`，于是查不出
+                # 「跑了但一点用没有」（issue #196 D）：上游按固定节奏签发，
+                # 同一秒内刷两次拿到同一个 AT 是完全正常的。区分它们之后，
+                # 「连续几轮 unchanged」就是「这个号其实没在往前推进」的证据。
+                _trace_keepalive(
+                    trace, a,
+                    "rotated" if changed else "unchanged",
+                    "跳过业务探针（冷却/风控）" if protected else "")
             except Exception as e:
                 msg = str(e)
                 from admin.routers.proxy import _extract_http_status
@@ -1149,10 +1311,16 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                         a.last_err_msg = ""
                         a.last_upstream_error = ""
                         db.commit()
+                        _trace_keepalive(trace, a, "jar_relogin_ok", "refresh 已死，重登复活")
                         if len(errors) < 5:
                             errors.append(f"#{a.id}: refresh 已死，jar 重登成功复活")
                         continue
-                    jar_note = jar_result.get("verdict") or jar_result.get("apply_error") or "?"
+                    jar_note = _jar_failure_label(jar_result)
+                    # `jar_note` 必须落进结论（issue #196 C）。
+                    # 原来它算出来之后就被丢掉了 —— 于是「为什么没自动恢复」
+                    # 只留在本轮的 `errors` 里，而面板读的是
+                    # `accounts.last_err_msg` 与逐号轨迹，那两处一个字都没有。
+                    _trace_keepalive(trace, a, "jar_relogin_fail", jar_note)
                     # 权威判定：登录态被上游**明确拒绝**，重试多少次都一样。
                     #
                     # 两种都算权威：
@@ -1193,9 +1361,11 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                             f"不可续期（{refresh_dead_kind(msg)}）："
                             f"refresh token 已失效，但 access token 实测仍可用，"
                             f"继续出流量；请尽快重新登录：{msg[:100]}"
+                            f"｜自动重登未成功：{jar_note}"
                         )[:255]
                         db.commit()
                         failed += 1
+                        _trace_keepalive(trace, a, "renew_dead", jar_note)
                         if len(errors) < 5:
                             errors.append(f"#{a.id}: 续签失败但 token 实测可用，保留（需重登）")
                         continue
@@ -1206,9 +1376,13 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                     if authoritative:
                         a.last_err_msg = (
                             f"登录态被上游拒绝（HTTP {http_status}），需重新登录：{msg[:150]}"
+                            f"｜自动重登未成功：{jar_note}"
                         )[:255]
                     else:
-                        a.last_err_msg = (msg or "keepalive 探测失败")[:255]
+                        a.last_err_msg = (
+                            f"{msg or 'keepalive 探测失败'}"
+                            f"｜自动重登未成功：{jar_note}"
+                        )[:255]
                     # Keepalive is a health hint, not the authority for
                     # deleting a credential.  Require repeated failures; a
                     # shared route/header fault must never empty the pool.
@@ -1221,6 +1395,10 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                         dead_disabled += 1
                     db.commit()
                     failed += 1
+                    _trace_keepalive(
+                        trace, a,
+                        "dead_disabled" if a.status == "disabled" else "dead",
+                        jar_note)
                     if len(errors) < 5:
                         errors.append(f"#{a.id}: 登录态失效（{kind}"
                                       f"{'，HTTP ' + str(http_status) if authoritative else ''}）")
@@ -1229,6 +1407,7 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                     # restrictions and shared auth anomalies have already been
                     # recorded without changing account status.
                     failed += 1
+                    _trace_keepalive(trace, a, f"fail:{kind}", msg[:120])
                     if len(errors) < 5:
                         errors.append(f"#{a.id}: {kind} {msg[:90]}")
             finally:
@@ -1264,11 +1443,32 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
         summary += f"，{len(pending)} 个在途占用待重试（1 分钟后自动补跑）"
     if skipped.get("inactive"):
         summary += f"，{skipped['inactive']} 个账号已停用"
+    # 本轮结束后把逐号轨迹压进有界历史（issue #196 D）。
+    # `schedules.last_result` 只留「最近一次」，回答不了「连续三轮为什么
+    # 都没推进」；历史里带着 outcome 分类，能一眼分开
+    # 「没执行 / 被跳过 / 刷新成功但 token 没变 / 失败」。
+    _record_keepalive_history(db, {
+        "at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "total": total,
+        "alive": ok,
+        "refreshed": refreshed,
+        "dead": len(dead_ids),
+        "dead_disabled": dead_disabled,
+        "failed": failed,
+        "skipped": dict(skipped),
+        "truncated": len(trace) >= _KEEPALIVE_TRACE_MAX,
+        "accounts": trace,
+    })
     return {"task": "keepalive_tokens", "ok": True, "total": total,
             "alive": ok, "refreshed": refreshed, "failed": failed,
             "skipped": sum(skipped.values()), "skip_reasons": dict(skipped),
             "pending_ids": pending, "retry_pending": bool(pending),
             "disabled": dead_disabled, "dead_ids": dead_ids, "errors": errors,
+            # 逐号轨迹随结果一起回给调用方/后台：它同时也是
+            # `keepalive:history` 里这一轮的正文，两边不该有两套口径。
+            "accounts": trace,
+            "jar_relogin_failed": sum(1 for row in trace
+                                      if row.get("outcome") == "jar_relogin_fail"),
             "summary": summary}
 
 
@@ -2666,6 +2866,8 @@ _TASK_SCHEDULE_META = {
     "run_growth_tasks": ("自动成长任务", 1440),
     "run_growth_plan": ("成长计划", 240),
     "keepalive_tokens": ("令牌保活", 360),
+    # 与 `_JAR_RELOGIN_MIN_INTERVAL`（单号 6 小时退避）对齐：排得更密只是空转。
+    "jar_relogin": ("登录 cookie 自动重登", 360),
     # Marvis 的微信登录态只活约 2 小时，不能等 `*_keepalive` 后缀的 360 分钟兜底
     # —— 那等于「掉线两小时后才补一枪」。30 分钟一轮 + 15 分钟续签窗口刚好接得上。
     "marvis_keepalive": ("续签保活", 30),
@@ -2930,6 +3132,45 @@ def ensure_ban_recheck_schedule(db):
         db.commit()
 
 
+def ensure_jar_relogin_schedule(db):
+    """补齐「登录 cookie 自动重登」定时任务（幂等）。
+
+    ## 为什么需要这一步（issue #196 B）
+
+    `run_jar_relogin` 从 #190 起就在 `TASK_RUNNERS` 里注册好了，但**从来
+    没有人给它播种一条 `schedules` 行**：`_fill_task_runners()` 只让任务名
+    可被分发，不产生排期。于是任何一台机器上
+
+        SELECT count(*) FROM schedules WHERE task='jar_relogin';   -- 0
+
+    重登代码一直在库里，却永远不会自己跑。issue 里那条现场查询不是「这台
+    部署漏了一步」，而是所有安装都这样 —— 已安装的库不会有人去手工加，
+    新装的库也不会。
+
+    所以这里补一条幂等播种：缺就建，已存在就一个字不动（用户调过的周期、
+    停用状态都不覆盖）。默认周期与 `_JAR_RELOGIN_MIN_INTERVAL`（6 小时）
+    对齐 —— 排得比单号退避更密只是空转。
+
+    `ADMIN_JAR_RELOGIN_ENABLED=0` 时只停用、不删除，保留后台手动触发能力。
+    """
+    row = db.query(Schedule).filter(Schedule.task == "jar_relogin").first()
+    if not settings.JAR_RELOGIN_ENABLED:
+        if row is not None and row.enabled:
+            row.enabled = 0
+            db.commit()
+        return
+    if row is not None:
+        return
+    minutes = max(30, int(settings.JAR_RELOGIN_INTERVAL_MINUTES or 360))
+    db.add(Schedule(name="登录 cookie 自动重登", task="jar_relogin",
+                    interval_minutes=minutes, enabled=1,
+                    # 错开启动瞬间：让保活先把 token 刷一遍，重登面对的
+                    # 才是「刷不动」的号，而不是「还没刷」的号。
+                    next_run_at=datetime.utcnow() + timedelta(minutes=15)))
+    db.commit()
+    _logger.info("已补种定时任务：jar_relogin（每 %d 分钟）", minutes)
+
+
 def bootstrap_schedules() -> None:
     """播种 / 补种所有默认定时任务（幂等）。
 
@@ -2945,6 +3186,7 @@ def bootstrap_schedules() -> None:
         ensure_keepalive_schedule(db)
         ensure_credit_schedule(db)
         ensure_ban_recheck_schedule(db)
+        ensure_jar_relogin_schedule(db)
         ensure_growth_plan_schedule(db)
         ensure_daily_activity_schedule(db)
         # 各平台（Qoder / Loomy / Trae）的签到与会话保活：缺就补一条

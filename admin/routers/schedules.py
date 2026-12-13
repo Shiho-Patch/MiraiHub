@@ -23,6 +23,10 @@ router = APIRouter(prefix="/api/schedules", tags=["schedules"])
 TASK_CHOICES = ["refresh_balances", "refresh_credits", "sync_models", "daily_checkin",
                 "refresh_growth_tasks", "run_growth_tasks",
                 "run_growth_plan", "keepalive_tokens", "ban_recheck",
+                # `jar_relogin` 之前不在任何清单里：runner 已注册、
+                # `bootstrap_schedules()` 也会补种，但后台下拉框里选不到它，
+                # 于是「手动加一条重登任务」这条路也走不通（issue #196 B）。
+                "jar_relogin",
                 "daily_activity"]
 
 
@@ -100,6 +104,7 @@ TASK_LABELS = {
     "run_growth_tasks": "自动做成长任务",
     "run_growth_plan": "WorkBuddy 成长计划巡检",
     "keepalive_tokens": "token 保活刷新",
+    "jar_relogin": "登录 cookie 自动重登",
     "ban_recheck": "风控封号复核与自动解封",
     "daily_activity": "每日活跃对话（模拟真人使用）",
 }

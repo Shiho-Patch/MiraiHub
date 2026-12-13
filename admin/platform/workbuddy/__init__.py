@@ -62,6 +62,9 @@ def _task_runners() -> dict:
         "run_growth_tasks",
         "run_growth_plan",
         "keepalive_tokens",
+        # jar 重登：runner 一直在 `TASK_RUNNERS` 里，但没在平台的任务清单中
+        # 声明过，于是后台「新建定时任务」的下拉框看不到它（issue #196 B）。
+        "jar_relogin",
         "ban_recheck",
     )
     table = getattr(scheduler, "TASK_RUNNERS", {})
