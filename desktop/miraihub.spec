@@ -30,6 +30,7 @@ datas = [(str(root / 'admin/static'), 'admin/static'),
          # 漏打包不致命（env_sync 找不到模板就跳过），但用户就永远看不到新配置。
          (str(root / '.env.example'), '.'),
          (str(root / 'desktop/version.json'), 'desktop'),
+         (str(root / 'desktop/splash.html'), 'desktop'),
          (str(root / 'desktop/apply-update.ps1'), 'desktop'),
          (str(root / 'desktop/assets/app.svg'), 'desktop/assets'),
          # 图标由构建脚本从 app.svg 生成：Windows 是 .ico，macOS 是 .icns。

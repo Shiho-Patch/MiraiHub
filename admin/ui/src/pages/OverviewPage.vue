@@ -27,6 +27,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { NSelect } from 'naive-ui'
 import { RefreshCw, TriangleAlert } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import {
@@ -88,10 +89,16 @@ const platformStore = usePlatformStore()
 
 const table = useTableQuery('overview', {
   pageSize: 20,
-  filters: { days: '1' },
+  filters: { days: '1', scope: 'current' },
 })
 
 const days = computed(() => normalizeOverviewDays(table.state.filters.days))
+const overviewPlatform = computed(() => table.state.filters.scope || 'current')
+const platformOptions = computed(() => [
+  { label: t('page.overview.allPlatforms'), value: 'all' },
+  ...platformStore.platforms.map(item => ({ label: item.label, value: item.id })),
+])
+const selectedPlatform = computed(() => overviewPlatform.value === 'current' ? platformStore.selector : overviewPlatform.value)
 
 const dayOptions = computed<Array<SegmentedOption<string>>>(() =>
   OVERVIEW_DAYS.map((value) => ({
@@ -120,6 +127,7 @@ const motionRevision = ref(0)
 const silentBusy = ref(false)
 
 let controller: AbortController | null = null
+let requestGeneration = 0
 
 const firstLoading = computed(() => loading.value && payload.value === null)
 
@@ -141,6 +149,7 @@ async function load(options: { silent?: boolean } = {}): Promise<void> {
   // 静默刷新只在已有数据、且没有手动请求在途时进行（不打断手动刷新）。
   const silent = Boolean(options.silent) && payload.value !== null
   if (silent && controller) return
+  const generation = ++requestGeneration
   controller?.abort()
   const current = new AbortController()
   controller = current
@@ -148,19 +157,22 @@ async function load(options: { silent?: boolean } = {}): Promise<void> {
   else loading.value = true
   if (!silent) loadError.value = null
   try {
-    const [main, lanesData, sentinelData] = await Promise.all([
-      getOverview(days.value, current.signal),
+    const extras = Promise.all([
       soft(getOverviewTraffic(days.value, current.signal)),
       soft(getSentinelStatus(300, current.signal)),
     ])
+    const main = await getOverview(days.value, current.signal, selectedPlatform.value)
     if (controller !== current) return
     loadError.value = null
     payload.value = main
-    traffic.value = lanesData
-    sentinel.value = sentinelData
     updatedAt.value = new Date()
     motionRevision.value += 1
-    void loadTrend(main, current)
+    void extras.then(([lanesData, sentinelData]) => {
+      if (current.signal.aborted || generation !== requestGeneration) return
+      traffic.value = lanesData
+      sentinel.value = sentinelData
+      void loadTrend(main, current)
+    })
   } catch (error) {
     if (isAbortError(error)) return
     const detail = error instanceof ApiError && error.detail ? prettyDetail(error.detail) : ''
@@ -287,6 +299,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   offPlatform?.()
   offPlatform = null
+  requestGeneration++
   controller?.abort()
   controller = null
 })
@@ -299,7 +312,7 @@ const poll = usePolling(() => load({ silent: true }), 30000, { immediate: false 
 onMounted(() => poll.start())
 
 // 时间范围（含浏览器前进后退、分享链接）是唯一需要重新请求的视图状态。
-watch(days, () => {
+watch([days, overviewPlatform], () => {
   void load()
 })
 </script>
@@ -323,6 +336,9 @@ watch(days, () => {
         </span>
       </template>
       <template #actions>
+        <NSelect style="width: 180px" :options="platformOptions" :value="selectedPlatform"
+          :aria-label="t('page.overview.allPlatforms')"
+          @update:value="value => table.setFilter('scope', value)" />
         <Segmented
           :options="dayOptions"
           :model-value="String(days)"

@@ -580,6 +580,14 @@ describe('OverviewPage 覆盖率补测', () => {
     expect(thirty?.attributes('aria-checked')).toBe('true')
   })
 
+  it('全平台范围通过独立平台头取数，慢流量接口不阻塞主要统计', async () => {
+    getOverviewTraffic.mockReturnValue(new Promise(() => {}))
+    const { wrapper } = await mountPage({ path: '/overview?scope=all' })
+    expect(getOverview.mock.calls[0]?.[2]).toBe('all')
+    expect(kpi(wrapper, 0, 'value')).toBe('12,954')
+    expect(wrapper.find('.mh-error').exists()).toBe(false)
+  })
+
   it('刷新失败只提示，保留上次成功的数据', async () => {
     const { wrapper } = await mountPage()
     getOverview.mockRejectedValue(new ApiError(500, 'refresh boom', { trace: 'upstream 500' }))

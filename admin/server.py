@@ -2228,16 +2228,17 @@ def admin_index(request: Request):
             _attach_auth_cookies(resp, request, boot, device_id, new_device)
             return resp
 
-    if not (UI_DIST / "index.html").is_file():
+    ui_root = _active_ui_root()
+    if not (ui_root / "index.html").is_file():
         _log_ui_missing()
         raise HTTPException(status_code=404)
     if not _console_allowed(request):
-        login = UI_DIST / "login.html"
+        login = ui_root / "login.html"
         if not login.is_file():
             _log_ui_missing()
             raise HTTPException(status_code=404)
         return FileResponse(login, headers=dict(_UI_HTML_HEADERS))
-    return FileResponse(UI_DIST / "index.html", headers=dict(_UI_HTML_HEADERS))
+    return FileResponse(ui_root / "index.html", headers=dict(_UI_HTML_HEADERS))
 
 
 # ---------------------------------------------------------------------------
@@ -2268,14 +2269,16 @@ def ui_asset(file_path: str):
     缓存：文件名变了内容才变，所以一年 immutable。旧版那套「按 `?v=` 查询串校验
     内容哈希」的机制随 `admin/console` 一并移除，新版在构建期就完成了内容寻址。
     """
-    root = (UI_DIST / "assets").resolve()
-    try:
-        target = (root / file_path).resolve()
-    except OSError:
-        raise HTTPException(status_code=404) from None
-    if not str(target).startswith(str(root) + os.sep) or not target.is_file():
-        raise HTTPException(status_code=404)
-    return FileResponse(target, headers=dict(_UI_ASSET_HEADERS))
+    from admin.ui_updates import asset_roots
+    for bundle in asset_roots(UI_DIST):
+        root = (bundle / "assets").resolve()
+        try:
+            target = (root / file_path).resolve()
+        except OSError:
+            continue
+        if str(target).startswith(str(root) + os.sep) and target.is_file():
+            return FileResponse(target, headers=dict(_UI_ASSET_HEADERS))
+    raise HTTPException(status_code=404)
 
 
 class UIStaticGZipMiddleware:
@@ -2320,6 +2323,11 @@ app.user_middleware.append(_StarletteMiddleware(UIStaticGZipMiddleware))
 # 旧控制台 `admin/console/`（手写 JS）已下线，不再有任何路由服务它；
 # `/admin/v2/*` 保留一条 301 哑跳转，只是为了不让老书签和文档链接 404。
 UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
+
+
+def _active_ui_root():
+    from admin.ui_updates import active_root
+    return active_root(UI_DIST)
 
 #: 入口 HTML（含 SPA 回退）的响应头：**一律不缓存**。
 #:
@@ -2389,7 +2397,7 @@ def ui_file(file_path: str, request: Request):
     }
     if not _console_allowed(request) and not (public_entry or public_image):
         raise HTTPException(status_code=404)
-    root = UI_DIST.resolve()
+    root = _active_ui_root().resolve()
     try:
         target = (root / normalized).resolve()
     except OSError:
@@ -2426,7 +2434,7 @@ def legacy_login_page():
 @app.get("/static/join.html")
 def join_index(request: Request, db: Session = Depends(get_db)):
     """Vue public account entry; access remains controlled by the join gate middleware."""
-    target = UI_DIST / "join.html"
+    target = _active_ui_root() / "join.html"
     if not target.is_file():
         _log_ui_missing()
         raise HTTPException(status_code=404)

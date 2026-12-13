@@ -311,14 +311,8 @@ function confirmLogout(): void {
   min-height: 100vh;
   width: 100%;
   background: var(--bg);
-  /* 状态栏让位（2026-12-01 用户反馈）。
-     原来是让 `.topbar` 用 `position:sticky; top:var(--wb-safe-top)` 自己往下挪 ——
-     sticky 的元素**流程位置不动**，于是它被推下去的同时盖住了内容区顶部，
-     而且顶上那条空白不属于任何人：打开抽屉遮罩时只有内容变暗、那条空白不变，
-     看起来像裂成两块。改成整列从上往下让出一块，背景连续、遮罩覆盖完整。
-     `--wb-safe-top` 由安卓壳注入（已换成 CSS px）；桌面壳没有这个变量，
-     `env()` 兜底为 0，行为不变。 */
-  padding-top: var(--wb-safe-top, env(safe-area-inset-top, 0px));
+  /* The main surface starts at y=0; only header controls reserve the system inset.
+     Keeping the inset outside this surface creates a flat strip above its wallpaper/glow. */
 }
 
 /* 主列：内容区顶部 240px 叠一层极淡的品牌光晕（只在这里出现，10-visual-refresh §1.1） */
@@ -348,7 +342,7 @@ function confirmLogout(): void {
 /* 回到缓存页时的静默刷新：内容区右上角小转圈，不遮挡、不占位 */
 .shell-refreshing {
   position: fixed;
-  top: calc(var(--topbar-h) + var(--sp-2));
+  top: calc(var(--wb-safe-top, env(safe-area-inset-top, 0px)) + var(--topbar-h) + var(--sp-2));
   right: var(--sp-4);
   z-index: 20;
   display: inline-flex;

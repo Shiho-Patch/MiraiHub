@@ -83,7 +83,7 @@ def _cache_dir() -> Path:
     `base.mkdir()` 也只跑一次。而 `%TEMP%` 是会被系统在运行时清掉的
     （Windows 存储感知 / 磁盘清理 / 安全软件）—— 目录一没，之后每次
     `check()` 写缓存都抛
-    `[Errno 2] No such file or directory: 'C:\\\\Users\\\\ADMINI~1\\\\AppData\\\\Local\\\\Temp\\\\workbuddy2api-releases\\\\releases-cache-windows.tmp'`，
+    `[Errno 2] No such file or directory: 'C:\\\\Users\\\\ADMINI~1\\\\AppData\\\\Local\\\\Temp\\\\miraihub-releases\\\\releases-cache-windows.tmp'`，
     用户看到的就是「检查更新失败：[Errno 2] …」。
 
     改成客户端数据目录下的 `cache/`：与账号库同处一个持久卷，重启不丢、
@@ -97,14 +97,14 @@ def _cache_dir() -> Path:
         cache.mkdir(parents=True, exist_ok=True)
         return cache
     except Exception:  # noqa: BLE001 - 兜底到临时目录，检查更新仍要能用
-        base = Path(tempfile.gettempdir()) / "workbuddy2api-releases"
+        base = Path(tempfile.gettempdir()) / "miraihub-releases"
         base.mkdir(parents=True, exist_ok=True)
         return base
 
 
 @router.get("/releases", dependencies=[Depends(require_admin)])
-def releases():
-    return _releases_cached()
+def releases(refresh: bool = False):
+    return _releases_cached(force=refresh)
 
 
 #: 「检查更新」要打 api.github.com（国内经常 3~10s 甚至超时），而这个端点会被
@@ -114,14 +114,23 @@ def releases():
 _RELEASES_TTL = 300.0
 _RELEASES_CACHE: dict = {"at": 0.0, "data": None}
 _RELEASES_LOCK = threading.Lock()
+_RELEASES_FETCH_LOCK = threading.Lock()
 
 
-def _releases_cached() -> dict:
+def _releases_cached(force: bool = False) -> dict:
+    # Coalesce the maintenance summary and history requests into one network check.
+    observed = _RELEASES_CACHE["data"]
+    with _RELEASES_FETCH_LOCK:
+        refreshed = _RELEASES_CACHE["data"] is not observed
+        return _load_releases(force=force and not refreshed)
+
+
+def _load_releases(force: bool = False) -> dict:
     now = time.monotonic()
     with _RELEASES_LOCK:
         cached = _RELEASES_CACHE["data"]
         fresh = cached is not None and (now - _RELEASES_CACHE["at"]) < _RELEASES_TTL
-    if fresh:
+    if fresh and not force:
         return cached
     try:
         data = service().check()

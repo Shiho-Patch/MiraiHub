@@ -24,9 +24,8 @@ public class MainActivity extends Activity {
     private WebView web;
 
     private void applySystemTheme(boolean dark) {
-        // 与控制台主题同源：浅色页底 #f6f7f9，深色官方石墨 #0e1014。
-        // 旧值（#1E232C / 纯白）是青绿时代的残留，进工作台会闪一下旧底色。
-        int background = dark ? Color.rgb(14, 16, 20) : Color.rgb(246, 247, 249);
+        // 与 Web 登录页同源：星空银 #f3f5f7 / 星空灰 #0c1015。
+        int background = dark ? Color.rgb(12, 16, 21) : Color.rgb(243, 245, 247);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
             (dark ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) |
@@ -48,34 +47,25 @@ public class MainActivity extends Activity {
     /** 启动页卡片配色跟随主题：页面主题（WBMobile.setTheme）与系统深色都走这里。 */
     private void applyBootTheme(boolean dark) {
         if (boot == null) return;
-        // 品牌蓝渐变背景（v2 启动页）：与图标底色同源，不再是灰白/灰黑一块板。
-        boot.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, dark
-            ? new int[]{Color.rgb(18, 24, 46), Color.rgb(14, 16, 20)}
-            : new int[]{Color.rgb(223, 233, 255), Color.rgb(244, 247, 253)}));
+        int background = Color.parseColor(dark ? "#0c1015" : "#f3f5f7");
+        int foreground = Color.parseColor(dark ? "#edf2f7" : "#202a34");
+        int muted = Color.parseColor(dark ? "#94a3b2" : "#657584");
+        int accent = Color.parseColor(dark ? "#c9d3df" : "#4b657b");
+        boot.setBackgroundColor(background);
         GradientDrawable surface = new GradientDrawable();
-        surface.setColor(dark ? Color.argb(248, 22, 27, 40) : Color.argb(250, 255, 255, 255));
-        surface.setCornerRadius(dp(32));
-        surface.setStroke(dp(1), dark ? Color.rgb(56, 66, 92) : Color.rgb(228, 236, 250));
+        surface.setColor(Color.parseColor(dark ? "#14191f" : "#ffffff"));
+        surface.setCornerRadius(dp(24));
+        surface.setStroke(dp(1), Color.parseColor(dark ? "#2a333e" : "#dce3e9"));
         card.setBackground(surface);
-        GradientDrawable badge = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            dark ? new int[]{Color.rgb(38, 52, 96), Color.rgb(28, 38, 74)}
-                 : new int[]{Color.rgb(224, 234, 255), Color.rgb(206, 221, 253)});
-        badge.setShape(GradientDrawable.OVAL);
-        logoBadge.setBackground(badge);
-        bootTag.setTextColor(dark ? Color.rgb(129, 168, 255) : Color.rgb(59, 102, 232));
-        int title = dark ? Color.rgb(234, 238, 245) : Color.rgb(24, 28, 36);
-        bootBrand.setTextColor(title);
-        bootTitle.setTextColor(title);
-        status.setTextColor(dark ? Color.rgb(150, 158, 172) : Color.rgb(101, 108, 122));
-        footnote.setTextColor(dark ? Color.rgb(106, 114, 128) : Color.rgb(132, 140, 154));
-        details.setTextColor(dark ? Color.rgb(129, 168, 255) : Color.rgb(59, 102, 232));
-        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(
-            dark ? Color.rgb(129, 168, 255) : Color.rgb(59, 102, 232)));
-        restart.setTextColor(Color.WHITE);
+        bootMark.setDark(dark); bootOrbit.setDark(dark);
+        bootTag.setTextColor(muted); bootBrand.setTextColor(foreground); bootTitle.setTextColor(foreground);
+        status.setTextColor(muted); footnote.setTextColor(muted); details.setTextColor(accent);
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(accent));
+        progress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(
+            Color.parseColor(dark ? "#2a333e" : "#dce3e9")));
+        restart.setTextColor(Color.parseColor(dark ? "#18212c" : "#ffffff"));
         GradientDrawable action = new GradientDrawable();
-        action.setColor(dark ? Color.rgb(59, 102, 232) : Color.rgb(59, 102, 232));
-        action.setCornerRadius(dp(24));
-        restart.setBackground(action);
+        action.setColor(accent); action.setCornerRadius(dp(10)); restart.setBackground(action);
     }
 
     /**
@@ -103,7 +93,7 @@ public class MainActivity extends Activity {
     private void injectSafeTop() {
         if (web == null || lastSafeTop < 0) return;
         web.evaluateJavascript(
-            "document.documentElement.style.setProperty('--wb-safe-top','" + lastSafeTop + "px')", null);
+            "document.documentElement.dataset.nativeShell='android';document.documentElement.style.setProperty('--wb-safe-top','" + lastSafeTop + "px')", null);
     }
     private TextView status;
     private FrameLayout boot;
@@ -112,8 +102,7 @@ public class MainActivity extends Activity {
     private Button details;
     /** 启动页卡片与其中的文案（applyBootTheme 换肤用）。 */
     private LinearLayout card;
-    /** Logo 圆形徽章（v2 启动页）。 */
-    private FrameLayout logoBadge;
+    private BootArtwork bootMark, bootOrbit;
     private TextView bootTag, bootBrand, footnote;
     /** 最近一次注入页面的状态栏高度；-1 表示还没量到。 */
     private int lastSafeTop = -1;
@@ -296,6 +285,7 @@ public class MainActivity extends Activity {
             // CSS 的 env(safe-area-inset-bottom) 在部分 WebView 上不可靠。
             view.setPadding(left, 0, right, bottom);
             applySafeTop(top);
+            if (boot != null) boot.setPadding(0, top, 0, 0);
             return insets;
         });
         web = new WebView(this);
@@ -304,46 +294,54 @@ public class MainActivity extends Activity {
         // 初始按系统深色模式来；进工作台后由页面主题（WBMobile.setTheme）接管。
         applySystemTheme(isSystemDark());
         boot = new FrameLayout(this);
+        // Keep diagnostics reachable on small screens and in landscape.
+        ScrollView bootScroll = new ScrollView(this);
+        bootScroll.setFillViewport(true); bootScroll.setClipToPadding(false);
+        bootScroll.setPadding(dp(20), dp(24), dp(20), dp(24));
+        FrameLayout bootContent = new FrameLayout(this);
+        bootScroll.addView(bootContent, new ScrollView.LayoutParams(-1, -2));
+        boot.addView(bootScroll, new FrameLayout.LayoutParams(-1, -1));
         card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(28), dp(36), dp(28), dp(28));
-        card.setElevation(dp(8));
-        int width = Math.min(dp(340), getResources().getDisplayMetrics().widthPixels - dp(40));
+        card.setPadding(dp(26), dp(28), dp(26), dp(26));
+        card.setElevation(dp(2));
+        int width = Math.min(dp(380), getResources().getDisplayMetrics().widthPixels - dp(40));
         FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(width, -2, Gravity.CENTER);
-        boot.addView(card, cardParams);
-        // v2 启动页：Logo 坐在渐变圆徽章里，不再裸贴一张方图。
-        logoBadge = new FrameLayout(this);
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.app_icon);
-        logo.setPadding(dp(14), dp(14), dp(14), dp(14));
-        logoBadge.addView(logo, new FrameLayout.LayoutParams(-1, -1));
-        card.addView(logoBadge, new LinearLayout.LayoutParams(dp(88), dp(88)));
-        bootTag = new TextView(this);
-        bootTag.setText("你的本地 AI 网关"); bootTag.setTextSize(12);
-        bootTag.setGravity(Gravity.CENTER);
-        bootTag.setPadding(0, dp(20), 0, 0); card.addView(bootTag);
+        bootContent.addView(card, cardParams);
+        LinearLayout brandRow = new LinearLayout(this);
+        brandRow.setGravity(Gravity.CENTER_VERTICAL);
+        bootMark = new BootArtwork(this, false);
+        brandRow.addView(bootMark, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout brandText = new LinearLayout(this); brandText.setOrientation(LinearLayout.VERTICAL);
+        brandText.setPadding(dp(12), 0, 0, 0);
         bootBrand = new TextView(this);
-        bootBrand.setText("MiraiHub"); bootBrand.setTextSize(24); bootBrand.setTypeface(null, Typeface.BOLD);
-        bootBrand.setGravity(Gravity.CENTER);
-        bootBrand.setPadding(0, dp(6), 0, dp(26)); card.addView(bootBrand);
+        bootBrand.setText("MiraiHub"); bootBrand.setTextSize(20); bootBrand.setTypeface(null, Typeface.BOLD);
+        brandText.addView(bootBrand);
+        bootTag = new TextView(this); bootTag.setText("多平台账号调度台"); bootTag.setTextSize(10);
+        bootTag.setPadding(0, dp(3), 0, 0); brandText.addView(bootTag);
+        brandRow.addView(brandText); card.addView(brandRow, new LinearLayout.LayoutParams(-1, -2));
+        bootOrbit = new BootArtwork(this, true);
+        LinearLayout.LayoutParams orbitParams = new LinearLayout.LayoutParams(-1, dp(154));
+        orbitParams.topMargin = dp(16); card.addView(bootOrbit, orbitParams);
         bootTitle = new TextView(this);
-        setStartupText(bootTitle, "正在打开工作台"); bootTitle.setTextSize(16);
+        setStartupText(bootTitle, "正在打开工作台"); bootTitle.setTextSize(22);
         bootTitle.setGravity(Gravity.CENTER);
         card.addView(bootTitle);
         status = new TextView(this);
         setStartupText(status, "正在准备本地服务\n就绪后将自动进入工作台");
-        status.setTextSize(13); status.setGravity(Gravity.CENTER);
+        status.setTextSize(12); status.setGravity(Gravity.CENTER);
         status.setLineSpacing(dp(5), 1);
         status.setPadding(0, dp(12), 0, dp(20)); card.addView(status);
-        progress = new ProgressBar(this);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
         progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.rgb(65, 118, 230)));
-        card.addView(progress, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        card.addView(progress, new LinearLayout.LayoutParams(-1, dp(3)));
         restart = new Button(this);
         setStartupText(restart, "启动服务");
-        restart.setTextColor(Color.WHITE);
+        restart.setTextSize(13); restart.setAllCaps(false);
         GradientDrawable action = new GradientDrawable();
-        action.setColor(Color.rgb(65, 118, 230)); action.setCornerRadius(dp(12));
+        action.setColor(Color.rgb(75, 101, 123)); action.setCornerRadius(dp(10));
         restart.setBackground(action); restart.setVisibility(View.GONE);
         restart.setOnClickListener(view -> {
             if (LocalApiService.origin != null && !LocalApiService.starting) loadWorkbench();
@@ -356,7 +354,7 @@ public class MainActivity extends Activity {
         details.setOnClickListener(view -> showStartupDiagnostic());
         card.addView(details);
         footnote = new TextView(this);
-        footnote.setText("本地运行  ·  无需登录管理台\n首次启动可能稍慢，请保留账号数据");
+        footnote.setText("本地运行 · 无需登录管理台\n首次启动可能稍慢，请保留账号数据\nMiraiHub · v" + BuildConfig.VERSION_NAME);
         footnote.setTextSize(11); footnote.setGravity(Gravity.CENTER); footnote.setLineSpacing(dp(5), 1);
         footnote.setPadding(0, dp(22), 0, 0); card.addView(footnote);
         layout.addView(boot, new FrameLayout.LayoutParams(-1, -1));

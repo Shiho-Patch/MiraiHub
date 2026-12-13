@@ -4,7 +4,7 @@
 <resources>
     <style name="Theme.MiraiHub" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/boot_bg</item>
-        <item name="android:windowSplashScreenBackground">#12171F</item>
+        <item name="android:windowSplashScreenBackground">@color/boot_bg</item>
         <item name="android:windowSplashScreenAnimationDuration">300</item>
     </style>
 </resources>

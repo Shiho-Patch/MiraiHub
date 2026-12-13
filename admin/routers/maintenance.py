@@ -22,7 +22,6 @@ from admin.db import engine, get_db
 from pydantic import BaseModel
 from admin.models import Account, CreditEvent, SystemSetting
 from admin.security import require_admin
-from admin.routers.releases import service
 from desktop.common import VERSION, RELEASES_URL
 
 logger = logging.getLogger("admin.maintenance")
@@ -62,10 +61,48 @@ def _fs_guard() -> None:
 router = APIRouter(prefix="/api/maintenance", tags=["maintenance"], dependencies=[Depends(require_admin)])
 
 
+@router.get("/ui-update")
+def ui_update_status():
+    from admin.ui_updates import status
+    return status()
+
+
+@router.delete("/ui-update")
+def reset_ui_update():
+    from admin.ui_updates import reset
+    return reset()
+
+
+@router.post("/ui-update")
+async def ui_update(request: Request):
+    from admin.ui_updates import MAX_UPLOAD, activate
+    # An administrator may upload only a static UI bundle, never server code.
+    fd, name = tempfile.mkstemp(suffix=".zip")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    raise HTTPException(413, "热更新包不能超过 48 MB")
+                output.write(chunk)
+        try:
+            return await asyncio.to_thread(activate, path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    finally:
+        path.unlink(missing_ok=True)
+
+
 @router.get("/update")
 def update_info(db: Session = Depends(get_db)):
     from packaging.version import Version, InvalidVersion
-    snapshot = service().check()
+    from admin.routers.releases import _releases_cached
+    try:
+        snapshot = _releases_cached()
+    except HTTPException as exc:
+        snapshot = {"releases": [], "error": str(exc.detail)}
     candidates = []
     for release in snapshot.get("releases", []):
         try:

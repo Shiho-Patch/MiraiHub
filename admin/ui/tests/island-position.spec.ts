@@ -27,6 +27,16 @@ async function setup() {
 beforeEach(()=>{localStorage.clear();vi.useFakeTimers()})
 afterEach(()=>{wrapper?.unmount();queue?.dispose();wrapper=undefined;vi.useRealTimers();vi.restoreAllMocks();document.body.innerHTML=''})
 describe('Island horizontal positioning',()=>{
+  it('drags horizontally immediately without requiring a hold',async()=>{
+    const {button,surface}=await setup()
+    pointer(button,'pointerdown',200)
+    pointer(window,'pointermove',290)
+    pointer(window,'pointerup',290)
+    button.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));await nextTick()
+    expect(surface.style.getPropertyValue('--island-offset')).toBe('90px')
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+    expect(Number(localStorage.getItem('mh.island-position'))).toBeGreaterThan(0)
+  })
   it('teleports the persistent island and preserves ordinary click toggles',async()=>{
     const {anchor,button}=await setup()
     expect(anchor.parentElement).toBe(document.body)

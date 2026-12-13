@@ -586,27 +586,8 @@ def _clamp_window_to_work_area(window) -> None:
         logger.debug("窗口工作区钳制失败", exc_info=True)
 
 
-SPLASH = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
-*{box-sizing:border-box}body{margin:0;background:linear-gradient(150deg,#dfe9ff,#f5f7fa 55%,#e4ebfb);color:#1b2430;font:15px 'Segoe UI','Microsoft YaHei',sans-serif;display:grid;place-items:center;min-height:100vh}
-main{width:min(480px,90vw);padding:40px;background:#fffffff0;border:1px solid white;border-radius:28px;box-shadow:0 20px 70px #1a243320}.tag{color:#3B66E8;font-size:12px;letter-spacing:2px}h1{font-size:28px;margin:10px 0 26px}p{color:#5c6673;line-height:1.8}.bar{height:5px;background:#e6ecf6;border-radius:6px;overflow:hidden}.bar:after{content:'';display:block;width:40%;height:100%;background:#3B66E8;animation:load 1.3s infinite}@keyframes load{to{transform:translateX(260%)}}
-button{padding:11px 16px;border:0;border-radius:10px;cursor:pointer;background:#e8eef7;color:#33587F;margin:4px 6px 4px 0}button:disabled{opacity:.5;cursor:default}.hint{font-size:12px;color:#7d8794}textarea{width:100%;height:190px;border:1px solid #d8e0ea;border-radius:10px;padding:12px;resize:vertical}
-#forceDialog{position:fixed;inset:0;background:#1b243066;display:grid;place-items:center}#forceDialog[hidden]{display:none}#forceDialog>div{width:min(420px,90vw);background:#fff;border-radius:18px;padding:24px;box-shadow:0 20px 60px #1a243344}
-</style><div class="pywebview-drag-region" style="position:fixed;top:0;left:0;right:136px;height:36px"></div><div style="position:fixed;top:0;right:0"><button aria-label="最小化" onclick="pywebview.api.window_action('minimize')">−</button><button aria-label="最大化" onclick="pywebview.api.window_action('maximize')">□</button><button aria-label="关闭窗口" onclick="pywebview.api.window_action('close')">×</button></div><main><div class="tag">你的本地 AI 网关</div><h1>MiraiHub</h1><p class="hint">v__VERSION__</p><p id="status" role="status" aria-live="polite">正在启动本地服务…</p><p class="hint" id="detail"></p><div class="bar" id="bar"></div><p class="hint">就绪后自动进入工作台，无需登录管理台。<br>首次运行可能稍慢，请保留账号数据。</p>
-<button id="retryButton" onclick="retryStart()">重试启动</button><button id="forceButton" hidden onclick="openForce()">强制结束…</button><button id="diagnosticButton" hidden onclick="showDiagnostic()">查看诊断</button><section id="diagnostic" hidden><p>服务尚未启动也可复制或导出诊断。</p><textarea id="report" readonly aria-label="启动诊断"></textarea><button onclick="copyReport()">复制诊断</button><button onclick="downloadReport()">导出诊断</button></section></main>
-<div id="forceDialog" hidden role="dialog" aria-modal="true" aria-labelledby="forceTitle"><div><p><strong id="forceTitle">确定强制结束本地服务？</strong></p><p class="hint" id="forceCount">最近已知：状态未知。</p><p class="hint">强制结束会中断正在进行的请求与落库。默认继续等待。</p><button id="keepWaiting" onclick="keepWaiting()">继续等待</button><button id="confirmForce" onclick="confirmForce()">强制结束</button></div></div>
-<script>
-const began=Date.now();let reading=false;let last={};
-function $(id){return document.getElementById(id)}
-async function showDiagnostic(){try{const r=await pywebview.api.startup_diagnostic();$('report').value=r.report;$('diagnostic').hidden=false}catch(e){$('status').textContent='诊断暂不可用，请重试'}}
-function copyReport(){const r=$('report');r.select();document.execCommand('copy')}
-function downloadReport(){const u=URL.createObjectURL(new Blob([$('report').value],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=u;a.download='miraihub-startup-diagnostic.txt';a.click();setTimeout(function(){URL.revokeObjectURL(u)},1000)}
-async function retryStart(){try{await pywebview.api.retry_start()}catch(e){}}
-function openForce(){if(!last.can_force){return}$('forceCount').textContent='最近已知：'+(last.message||'状态未知');$('forceDialog').hidden=false;try{$('keepWaiting').focus()}catch(e){}}
-function keepWaiting(){$('forceDialog').hidden=true}
-async function confirmForce(){const b=$('confirmForce');b.disabled=true;try{await pywebview.api.force_stop(true)}catch(e){}$('forceDialog').hidden=true;b.disabled=false}
-async function poll(){if(reading||!window.pywebview||!window.pywebview.api){return}reading=true;try{const s=await pywebview.api.startup_status();last=s||{};$('status').textContent=s.message||'';$('detail').textContent=s.detail||'';$('bar').hidden=!!s.failed;$('forceButton').hidden=!s.can_force;$('retryButton').disabled=!(s.phase==='stopped'||s.phase==='failed');$('diagnosticButton').hidden=!(s.failed||Date.now()-began>30000)}catch(e){}finally{reading=false}}
-setInterval(poll,1000);poll();
-</script></html>""".replace("__VERSION__", VERSION)
+# Standalone local page: available before the backend or frontend server starts.
+SPLASH = Path(__file__).with_name("splash.html").read_text(encoding="utf-8").replace("__VERSION__", VERSION)
 
 
 class Generation:

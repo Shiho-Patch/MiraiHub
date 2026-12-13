@@ -32,6 +32,10 @@
  * 而不是停在登录页。用 `sessionStorage` 打标，换 Cookie 失败时不会无限重载。
  */
 
+if (typeof window !== 'undefined' && 'WBAndroid' in window) {
+  document.documentElement.dataset.nativeShell = 'android'
+}
+
 const RECHECK_KEY = 'mh.mobileEntered'
 const TOUCH_EVENT = 'wb-shell-resume'
 

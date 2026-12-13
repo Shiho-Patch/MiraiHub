@@ -428,3 +428,5 @@ observe/
 # 第三方客户端转储与本地预览稿（调试材料，含会话 cookie，绝不入库）
 meoo/
 /admin/ui/_preview/
+!tests/test_ui_hot_update.py
+!scripts/build_ui_update.py

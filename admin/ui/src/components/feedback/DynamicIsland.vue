@@ -68,8 +68,16 @@ function startDrag(event: PointerEvent): void {
 function moveDrag(event: PointerEvent): void {
   if (event.pointerId !== pointerId) return
   if (!dragging.value) {
-    if (Math.hypot(event.clientX - originX, event.clientY - originY) > 8) finishDrag()
-    return
+    const dx = Math.abs(event.clientX - originX)
+    const dy = Math.abs(event.clientY - originY)
+    if (dy > 8 && dy > dx) { finishDrag(); return }
+    if (dx <= 8) return
+    if (holdTimer) clearTimeout(holdTimer)
+    holdTimer = undefined
+    dragging.value = true
+    dragRange = travel(); originOffset = position.value * dragRange
+    toggleButton.value?.setPointerCapture?.(event.pointerId)
+    suppressClick = true
   }
   event.preventDefault()
   const offset = Math.max(-dragRange, Math.min(dragRange, originOffset + event.clientX - originX))
@@ -241,4 +249,5 @@ onBeforeUnmount(() => {
 .island-spinner{animation:island-spin 1s linear infinite}@keyframes island-spin{to{transform:rotate(360deg)}}@keyframes island-countdown{from{transform:scaleX(var(--remaining,1))}to{transform:scaleX(0)}}@keyframes island-arrive{from{opacity:0;transform:translateY(-12px) scale(.85,.8)}to{opacity:1;transform:none}}
 @media(max-width:767px){.island-anchor.is-docked{top:calc(var(--wb-safe-top,env(safe-area-inset-top,0px)) + 7px)}.dynamic-island{width:262px}.dynamic-island.has-notification{width:340px}.dynamic-island.is-expanded{width:488px}.island-panel-content{padding-left:16px;padding-right:16px}}
 @media(prefers-reduced-motion:reduce){.dynamic-island,.island-panel,.island-panel-content,.island-chevron,.island-copy-enter-active,.island-copy-leave-active,.island-arrive-leave-active{transition:none}.island-arrive-enter-active,.island-spinner{animation:none}.island-lifetime{display:none}}
+:global(html[data-native-shell="android"] .island-anchor.is-docked){top:calc(var(--wb-safe-top,0px) + 2px)}
 </style>

@@ -88,7 +88,7 @@ export interface GithubRelease {
   installable: boolean
 }
 
-/** GET /api/app/releases（生产镜像无更新模块时回 503）。 */
+/** GET /api/app/releases。 */
 export interface ReleasesPayload {
   version: string
   /** windows / android。 */
@@ -132,8 +132,20 @@ export function getUpdateInfo(): Promise<MaintenanceUpdatePayload> {
  * 生产镜像按最小面构建、不含 desktop/updates.py → 503。这是预期的降级：
  * 调用方要接住错误并只降级发布说明区，不能让整页变错误态。
  */
-export function getReleasesInfo(): Promise<ReleasesPayload> {
-  return http<ReleasesPayload>('GET', '/api/app/releases')
+export function getReleasesInfo(refresh = false): Promise<ReleasesPayload> {
+  return http<ReleasesPayload>('GET', '/api/app/releases', { query: { refresh } })
+}
+
+export function uploadUiUpdate(file: Blob): Promise<{ ok: boolean; active: string }> {
+  return http('POST', '/api/maintenance/ui-update', { body: file, headers: { 'Content-Type': 'application/zip' } })
+}
+
+export function getUiUpdate(): Promise<{ active: string }> {
+  return http('GET', '/api/maintenance/ui-update')
+}
+
+export function resetUiUpdate(): Promise<{ ok: boolean; active: string }> {
+  return http('DELETE', '/api/maintenance/ui-update')
 }
 
 /** 备份位置信息（保存位置后回读，与 /update 同源字段）。 */
@@ -420,7 +432,7 @@ export function combineUpdateState(
 ): UpdateView {
   const version = String(update?.version || releases?.version || '')
   const latestTag = String(update?.latest?.tag || releases?.latest?.tag || '')
-  const available = Boolean(update?.available)
+  const available = Boolean(update?.available ?? releases?.available)
   const warning = String(update?.error || releasesError || releases?.error || '').trim()
   const latest = releases?.latest ?? null
   const notesHtml = latest ? renderReleaseNotes(latest.body) : ''

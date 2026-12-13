@@ -75,7 +75,8 @@ function onLogout(): void {
 .drawer-root {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  /* Cover the docked island (900), while remaining below modal dialogs (2000). */
+  z-index: 1100;
 }
 
 .drawer-scrim {
@@ -92,6 +93,9 @@ function onLogout(): void {
   left: 0;
   width: 264px;
   max-width: 86vw;
+  box-sizing: border-box;
+  padding-top: var(--wb-safe-top, env(safe-area-inset-top, 0px));
+  padding-bottom: var(--wb-safe-bottom, env(safe-area-inset-bottom, 0px));
   background: var(--side-bg);
   border-right: 1px solid var(--side-border);
   box-shadow: var(--shadow-pop);

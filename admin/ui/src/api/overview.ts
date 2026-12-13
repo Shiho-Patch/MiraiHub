@@ -177,8 +177,11 @@ export interface SentinelStatusPayload {
   traffic?: TrafficPayload
 }
 
-export function getOverview(days: number, signal?: AbortSignal): Promise<OverviewPayload> {
-  return http<OverviewPayload>('GET', '/api/overview', { query: { days }, signal })
+export function getOverview(days: number, signal?: AbortSignal, platform?: string): Promise<OverviewPayload> {
+  return http<OverviewPayload>('GET', '/api/overview', {
+    query: { days }, signal,
+    headers: platform === undefined ? undefined : { 'X-Platform': platform },
+  })
 }
 
 export function getSentinelStatus(window = 300, signal?: AbortSignal): Promise<SentinelStatusPayload> {

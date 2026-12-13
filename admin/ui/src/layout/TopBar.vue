@@ -76,19 +76,20 @@ onMounted(() => { if (dragRegion.value) bindWindowDrag(dragRegion.value) })
 </template>
 
 <style scoped>
-/* 安全区已经由 `.shell` 的 padding-top 让出来了（见 AppShell.vue），
-   这里只负责「滚动时吸顶」，所以 top 是 0 —— 再写 var(--wb-safe-top)
-   就会让顶栏二次下移，顶上多出一条空白。 */
-.topbar{position:sticky;top:0;z-index:40;flex:none;height:var(--topbar-h,68px);pointer-events:none;-webkit-app-region:drag}
+/* Paint the header surface through the status bar; reserve its inset once here. */
+.topbar{position:sticky;top:0;z-index:40;flex:none;height:calc(var(--topbar-h,68px) + var(--wb-safe-top,env(safe-area-inset-top,0px)));pointer-events:none;-webkit-app-region:drag}
 /* 无边框壳的拖拽条：垫在浮岛与按钮下面，占满整条顶栏；浮岛/按钮自己的
    pointer-events:auto 优先命中，空隙处落到这里拖动窗口。 */
 .topbar-drag{position:absolute;inset:0;pointer-events:auto}
 .topbar :deep(button),.topbar :deep(.picker),.topbar :deep(input){-webkit-app-region:no-drag;pointer-events:auto}
-.topbar-mobile-menu{position:absolute;left:12px;top:13px;z-index:55;display:grid;place-items:center;width:32px;height:32px;border:1px solid var(--border);border-radius:50%;background:var(--surface);color:var(--fg-2);cursor:pointer}
+.topbar-mobile-menu{position:absolute;left:12px;top:calc(var(--wb-safe-top,env(safe-area-inset-top,0px)) + 13px);z-index:55;display:grid;place-items:center;width:32px;height:32px;border:1px solid var(--border);border-radius:50%;background:var(--surface);color:var(--fg-2);cursor:pointer}
 .island-breadcrumb{padding:12px 0 13px;border-top:1px solid var(--border-soft);font-size:11px;color:var(--fg-muted)}.island-breadcrumb strong{font-weight:500;color:var(--fg)}
 .island-service{display:flex;align-items:center;gap:11px;padding-bottom:16px}.service-icon{display:grid;place-items:center;width:36px;height:36px;border-radius:12px;background:var(--ok-soft);color:var(--ok)}.service-icon.is-warn{color:var(--warn);background:var(--warn-soft)}.service-icon.is-danger{color:var(--danger);background:var(--danger-soft)}.island-service>div{display:grid;gap:3px;flex:1;min-width:0}.island-service strong{font-size:13px;font-weight:500}.island-service>div>span{font-size:10px;color:var(--fg-muted)}.service-badge{font:9px var(--font-mono);letter-spacing:1px;color:var(--ok)}.service-badge.is-warn{color:var(--warn)}.service-badge.is-danger{color:var(--danger)}
 .island-search{display:flex;align-items:center;gap:9px;min-height:38px;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);color:var(--fg-muted);font:inherit;font-size:11px;text-align:left;cursor:pointer}.island-search span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.island-search kbd{font:9px var(--font-mono);white-space:nowrap;color:var(--fg-muted)}
 .island-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-top:12px}.island-tool{display:flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:6px 10px;border:1px solid var(--border);border-radius:11px;background:var(--surface);color:var(--fg-2);font:inherit;font-size:11px;cursor:pointer}.island-tool:hover,.island-search:hover{background:var(--surface-hover);border-color:var(--border-strong)}.island-tool:focus-visible,.island-search:focus-visible,.topbar-mobile-menu:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+/* Android keeps a small gap below status icons, without a separate safety-area band. */
+:global(html[data-native-shell="android"] .topbar){height:calc(var(--topbar-h,60px) + var(--wb-safe-top,0px) - 5px)}
+:global(html[data-native-shell="android"] .topbar-mobile-menu){top:calc(var(--wb-safe-top,0px) + 8px)}
 /* 移动端的浮岛宽度/内边距规则已随 teleport 搬到 DynamicIsland.vue（岛不再
    是顶栏的 DOM 子节点，:deep() 选不到）。这里只留顶栏自己的东西。 */
 </style>

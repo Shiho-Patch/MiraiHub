@@ -108,6 +108,7 @@ watch(
           block
           :disabled="action.disabled"
           class="mh-row-actions__item"
+          :icon="action.icon"
           @click="pickMenu(action.key)"
         >
           {{ action.label }}
@@ -121,6 +122,7 @@ watch(
           block
           :disabled="action.disabled"
           class="mh-row-actions__item"
+          :icon="action.icon"
           @click="pickMenu(action.key)"
         >
           {{ action.label }}
@@ -134,8 +136,9 @@ watch(
 .mh-row-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: var(--sp-1);
+  justify-content: flex-start;
+  gap: var(--sp-2);
+  flex-shrink: 0;
 }
 
 /* 浮层锚点必须是真实元素：直接拿 IconBtn 当 trigger 时，它的根是 NTooltip 的片段，
@@ -153,6 +156,11 @@ watch(
 
 .mh-row-actions__item {
   justify-content: flex-start;
+  text-align: left;
+}
+.mh-row-actions__item :deep(.n-button__content) {
+  justify-content: flex-start;
+  width: 100%;
 }
 
 .mh-row-actions__divider {

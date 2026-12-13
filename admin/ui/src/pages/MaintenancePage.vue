@@ -2,15 +2,15 @@
 /**
  * S06 更新与备份 /maintenance（设计稿 06-pages-d P24，模板 C）。
  *
- * 三块旧功能：当前版本 + 检查更新（含升级操作）、数据库备份（含备份列表）、恢复与重启。
+ * 版本与热更新、发布历史、数据库备份、恢复与重启。
  * 硬约束：
- *   · 浏览器只下载安装包，只有 pywebview 外壳才安装更新（不硬编本机能力）；
+ *   · 静态 UI 更新不停止服务；完整 EXE 安装只交给 pywebview 外壳；
  *   · fs_ops=false 时恢复/重启/改备份位置一律禁用并写清开启方法，不靠点下去报错；
  *   · 发布说明必须经 DOMPurify（见 @/api/maintenance:renderReleaseNotes）。
  */
 import { computed, h, onBeforeUnmount, onMounted, ref } from "vue"
 import { NCheckbox, NInput } from "naive-ui"
-import { ExternalLink } from "lucide-vue-next"
+import { ExternalLink, RefreshCw, Upload, History } from "lucide-vue-next"
 import SettingsLayout from "@/layout/SettingsLayout.vue"
 import SettingsCard from "@/layout/SettingsCard.vue"
 import { Badge, Btn, CodeBlock, DataTable, Empty, ErrorBlock, FormField, KV, Section, Segmented } from "@/components"
@@ -38,6 +38,10 @@ import {
   saveDeployMethod,
   setBackupDir,
   toBackupRow,
+  renderReleaseNotes,
+  uploadUiUpdate,
+  getUiUpdate,
+  resetUiUpdate,
   type BackupRecord,
   type CommandTab,
   type DeployDetectResult,
@@ -54,6 +58,7 @@ const confirm = useConfirm()
 
 const sections = computed(() => [
   { id: "maintenance-version", title: t("page.maintenance.section.version") },
+  { id: "maintenance-history", title: t("page.maintenance.history.title") },
   { id: "maintenance-backup", title: t("page.maintenance.section.backup") },
   { id: "maintenance-records", title: t("page.maintenance.section.records") },
   { id: "maintenance-recover", title: t("page.maintenance.section.recover") },
@@ -88,6 +93,39 @@ const nativeBusy = ref(false)
 const nativeMessage = ref("")
 const nativeReady = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
+const uiInput = ref<HTMLInputElement | null>(null)
+const uiBusy = ref(false)
+const uiMessage = ref("")
+const uiActive = ref(false)
+const history = computed(() => (releases.value?.releases ?? []).map(item => ({ ...item, html: renderReleaseNotes(item.body) })))
+
+async function onUiFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ""
+  if (!file) return
+  uiBusy.value = true
+  uiMessage.value = ""
+  try {
+    const result = await uploadUiUpdate(file)
+    uiActive.value = Boolean(result.active)
+    uiMessage.value = t("page.maintenance.hot.done")
+    toast.success(uiMessage.value)
+  } catch (caught) {
+    toast.error(errorMessage(caught))
+  } finally { uiBusy.value = false }
+}
+
+async function onResetUi(): Promise<void> {
+  uiBusy.value = true
+  try {
+    await resetUiUpdate()
+    uiActive.value = false
+    uiMessage.value = t("page.maintenance.hot.resetDone")
+    toast.success(uiMessage.value)
+  } catch (caught) { toast.error(errorMessage(caught)) }
+  finally { uiBusy.value = false }
+}
 
 const view = computed(() => combineUpdateState(update.value, releases.value, releasesError.value))
 const canFsOps = computed(() => Boolean(update.value?.fs_ops))
@@ -171,31 +209,29 @@ const backupColumns = computed<TableColumn<TableRow>[]>(() => [
   },
 ])
 
-async function load(initial = false): Promise<void> {
+async function load(initial = false, force = false): Promise<void> {
+  if (checking.value) return
   if (initial) loading.value = true
   checking.value = true
   if (initial) error.value = ""
+  const releaseTask = getReleasesInfo(force).then(payload => {
+    releases.value = payload
+    releasesError.value = ""
+  }).catch(caught => { releasesError.value = errorMessage(caught) })
   try {
     const payload = await getUpdateInfo()
+    if (!dirDirty.value) dirDraft.value = payload.backup_dir
     update.value = payload
-    dirDraft.value = payload.backup_dir
     const available = commandTabs(payload)
     if (available.length && !available.includes(commandTab.value)) commandTab.value = available[0]
-    try {
-      releases.value = await getReleasesInfo()
-      releasesError.value = ""
-    } catch (caught) {
-      // 生产镜像没有更新模块（503）：只降级发布说明与安装入口，整页保持可用。
-      releases.value = null
-      releasesError.value = errorMessage(caught)
-    }
   } catch (caught) {
     if (update.value) toast.error(failureText(t("page.maintenance.action.checkUpdate"), caught))
     else error.value = errorMessage(caught)
   } finally {
     loading.value = false
-    checking.value = false
   }
+  await releaseTask
+  checking.value = false
 }
 
 function onCommandTab(value: string | number): void {
@@ -233,7 +269,7 @@ function scrollToVersionCard(): void {
 
 async function onCheckUpdate(): Promise<void> {
   if (checking.value) return
-  await load(false)
+  await load(false, true)
   const current = view.value
   if (current.warning) {
     toast.error(failureText(t("page.maintenance.action.checkUpdate"), new Error(current.warning)))
@@ -411,20 +447,31 @@ function stopNativePoll(): void {
   }
 }
 
+let nativePolling = false
+async function syncNative(): Promise<void> {
+  if (nativePolling) return
+  nativePolling = true
+  try {
+    const status = await callDesktop<{ busy?: boolean; ready?: boolean; message?: string }>("update_status")
+    if (!status) { stopNativePoll(); return }
+    nativeBusy.value = Boolean(status.busy)
+    nativeMessage.value = String(status.message ?? "")
+    nativeReady.value = Boolean(status.ready)
+    if (!status.busy) stopNativePoll()
+  } finally { nativePolling = false }
+}
 function pollNative(): void {
   stopNativePoll()
-  nativeTimer = setInterval(() => {
-    void (async () => {
-      const status = await callDesktop<{ busy?: boolean; ready?: boolean; message?: string }>("update_status")
-      if (!status) {
-        stopNativePoll()
-        return
-      }
-      nativeMessage.value = String(status.message ?? "")
-      nativeReady.value = Boolean(status.ready)
-      if (!status.busy && !status.ready) stopNativePoll()
-    })()
-  }, 1000)
+  nativeTimer = setInterval(() => { void syncNative() }, 1000)
+}
+function detectNative(): void {
+  nativeShell.value = isDesktop()
+  if (nativeShell.value) {
+    detected.value = detectDeployMethod({ desktop: true })
+    deployMethod.value = "exe"
+    pollNative()
+    void syncNative()
+  }
 }
 
 async function onNativeUpdate(): Promise<void> {
@@ -441,17 +488,18 @@ async function onNativeUpdate(): Promise<void> {
   nativeBusy.value = true
   try {
     const result = await callDesktop<{ error?: string }>("download_update", id)
-    if (result?.error) {
-      toast.error(failureText(t("page.maintenance.action.downloadUpdate"), result.error))
+    if (!result || result.error) {
+      toast.error(failureText(t("page.maintenance.action.downloadUpdate"), result?.error || t("page.maintenance.upgrade.notShell")))
       return
     }
     nativeMessage.value = t("page.maintenance.toast.downloading")
     toast.success(t("page.maintenance.toast.downloadStarted"))
     pollNative()
+    await syncNative()
   } catch (caught) {
     toast.error(failureText(t("page.maintenance.action.downloadUpdate"), caught))
   } finally {
-    nativeBusy.value = false
+    if (!nativeTimer) nativeBusy.value = false
   }
 }
 
@@ -466,7 +514,7 @@ async function onNativeApply(): Promise<void> {
   nativeBusy.value = true
   try {
     const result = await callDesktop<{ error?: string }>("apply_update")
-    if (result?.error) toast.error(failureText(t("page.maintenance.action.installUpdate"), result.error))
+    if (!result || result.error) toast.error(failureText(t("page.maintenance.action.installUpdate"), result?.error || t("page.maintenance.upgrade.notShell")))
   } catch (caught) {
     toast.error(failureText(t("page.maintenance.action.installUpdate"), caught))
   } finally {
@@ -484,10 +532,13 @@ useRevisit(
 )
 
 onMounted(() => {
+  void getUiUpdate().then(state => { uiActive.value = Boolean(state.active) }).catch(() => {})
+  detectNative()
+  window.addEventListener("pywebviewready", detectNative)
   void load(true)
 })
 
-onBeforeUnmount(stopNativePoll)
+onBeforeUnmount(() => { stopNativePoll(); window.removeEventListener("pywebviewready", detectNative) })
 </script>
 
 <template>
@@ -501,7 +552,7 @@ onBeforeUnmount(stopNativePoll)
     @discard="onCancelDir"
   >
     <template #actions>
-      <Btn variant="default" :loading="checking" @click="onCheckUpdate">
+      <Btn variant="default" :icon="RefreshCw" :loading="checking" @click="onCheckUpdate">
         {{ t('page.maintenance.action.checkUpdate') }}
       </Btn>
     </template>
@@ -556,6 +607,20 @@ onBeforeUnmount(stopNativePoll)
         </a>
       </div>
 
+      <div class="update-panel">
+        <div class="action-row">
+          <Btn variant="primary" :icon="Upload" :loading="uiBusy" @click="uiInput?.click()">{{ t('page.maintenance.hot.action') }}</Btn>
+          <Btn v-if="uiActive" :loading="uiBusy" @click="onResetUi">{{ t('page.maintenance.hot.reset') }}</Btn>
+          <Btn v-if="view.available && nativeShell && view.installable && !nativeReady" :loading="nativeBusy" @click="onNativeUpdate">{{ t('page.maintenance.upgrade.downloadInstall') }}</Btn>
+          <Btn v-if="nativeReady" :loading="nativeBusy" @click="onNativeApply">{{ t('page.maintenance.upgrade.restartInstall') }}</Btn>
+          <a v-if="view.downloadUrl && !nativeShell" class="ext-link" :href="view.downloadUrl" target="_blank" rel="noopener noreferrer">{{ view.downloadLabel }}<ExternalLink :size="14" /></a>
+        </div>
+        <p class="hint">{{ t('page.maintenance.hot.hint') }}</p>
+        <p v-if="uiMessage || nativeMessage" class="hint" role="status">{{ uiMessage || nativeMessage }}</p>
+        <input ref="uiInput" class="hidden-input" type="file" accept=".zip" @change="onUiFile" />
+      </div>
+      <details class="deploy-details">
+        <summary>{{ t('page.maintenance.deploy.title') }} · {{ t('page.maintenance.upgrade.title') }}</summary>
       <Section :title="t('page.maintenance.deploy.title')">
         <Segmented
           :options="deployOptions"
@@ -564,16 +629,6 @@ onBeforeUnmount(stopNativePoll)
           @update:model-value="onDeploy"
         />
         <p class="hint">{{ detected.hint }}</p>
-      </Section>
-
-      <Section v-if="view.available" :title="t('page.maintenance.notes.title')">
-        <p v-if="view.notesTag && view.notesTag !== view.latestTag && view.notesHtml" class="hint">
-          {{
-            t('page.maintenance.notes.from', { notes: view.notesTag, latest: view.latestTag })
-          }}
-        </p>
-        <div v-if="view.notesHtml" class="release-notes" v-html="view.notesHtml" />
-        <Empty v-else compact :description="view.notesEmptyText" />
       </Section>
 
       <Section v-if="view.available" :title="t('page.maintenance.upgrade.title')">
@@ -601,29 +656,6 @@ onBeforeUnmount(stopNativePoll)
                 : t('page.maintenance.upgrade.exeHint')
             }}
           </p>
-          <div class="action-row">
-            <Btn
-              v-if="nativeShell && view.installable"
-              variant="primary"
-              :loading="nativeBusy"
-              @click="onNativeUpdate"
-            >
-              {{ t('page.maintenance.upgrade.downloadInstall') }}
-            </Btn>
-            <Btn v-if="nativeReady" variant="primary" :loading="nativeBusy" @click="onNativeApply">
-              {{ t('page.maintenance.upgrade.restartInstall') }}
-            </Btn>
-            <a
-              v-if="view.downloadUrl"
-              class="ext-link"
-              :href="view.downloadUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {{ view.downloadLabel }}<ExternalLink :size="14" />
-            </a>
-          </div>
-          <p v-if="nativeMessage" class="hint" role="status">{{ nativeMessage }}</p>
           <p v-if="!view.installable" class="hint">
             {{
               deployMethod === "apk"
@@ -636,6 +668,18 @@ onBeforeUnmount(stopNativePoll)
           </p>
         </template>
       </Section>
+      </details>
+    </SettingsCard>
+
+    <SettingsCard id="maintenance-history" :title="t('page.maintenance.history.title')" plain>
+      <p v-if="releasesError" class="warn-text" role="alert">{{ releasesError }}</p>
+      <p v-if="checking && !history.length" class="hint">{{ t('page.maintenance.history.loading') }}</p>
+      <Empty v-else-if="!history.length" compact :description="t('page.maintenance.history.empty')" />
+      <details v-for="(release, index) in history" :key="release.id" class="history-item" :open="index === 0">
+        <summary><History :size="16" /><strong>{{ release.name || release.tag }}</strong><time>{{ release.date?.slice(0, 10) }}</time></summary>
+        <div v-if="release.html" class="release-notes" v-html="release.html" />
+        <a class="ext-link" :href="release.url" target="_blank" rel="noopener noreferrer">{{ t('page.maintenance.releasesLink') }}<ExternalLink :size="14" /></a>
+      </details>
     </SettingsCard>
 
     <SettingsCard
@@ -762,6 +806,13 @@ onBeforeUnmount(stopNativePoll)
 </template>
 
 <style scoped>
+.update-panel { display: grid; gap: var(--sp-3); padding: var(--sp-4); background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: var(--r-ctl); }
+.deploy-details > summary { cursor: pointer; color: var(--fg-2); padding: var(--sp-3) 0; }
+.history-item { padding: var(--sp-3) 0; border-bottom: 1px solid var(--border-soft); }
+.history-item > summary { cursor: pointer; display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.history-item time { margin-left: auto; color: var(--fg-muted); font-size: var(--fs-small); }
+.history-item .release-notes { margin: var(--sp-3) 0; }
+
 .version-hero {
   display: flex;
   align-items: flex-end;
