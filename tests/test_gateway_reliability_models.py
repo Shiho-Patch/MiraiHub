@@ -130,10 +130,17 @@ def _ids(payload: dict) -> list:
 
 
 def _cache_entry(slot: str):
-    """当前 slot 的缓存条目（接线后是 dict）。"""
-    entry = mr._cache.get(slot)
-    assert isinstance(entry, dict), "slot %r 没写进独立缓存条目：%r" % (slot, entry)
-    return entry
+    """当前 slot 的缓存条目（接线后是 dict）。
+
+    `build_payload` 会给 slot 追加 `:p=<platform>` 后缀（按平台收窄的缓存槽），
+    不传 platform 时后缀为空串。这里先按精确 key 找，再退回空 platform 后缀，
+    免得测试被缓存 key 的拼法绑死（曾经因为多了这个后缀，三个用例一起变红）。
+    """
+    for key in (slot, slot + ":p="):
+        entry = mr._cache.get(key)
+        if isinstance(entry, dict):
+            return entry
+    raise AssertionError("slot %r 没写进独立缓存条目：%r" % (slot, mr._cache))
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +323,9 @@ def test_invalidate_clears_every_slot() -> None:
             agg_first = mr.build_payload(db, aggregate_only=True)
             full_first = mr.build_payload(db, aggregate_only=False)
             group_first = mr.build_payload(db, aggregate_only=True, group_id=7)
-            assert set(mr._cache) >= {"agg", "full", "agg:g7"}, set(mr._cache)
+            # slot 后面带 `:p=<platform>` 后缀，缺一个都会在 _cache_entry 里断言
+            for slot in ("agg", "full", "agg:g7"):
+                _cache_entry(slot)
 
             mr.invalidate()
             assert mr._cache == {}, "invalidate() 必须清空所有 slot：%r" % (mr._cache,)
