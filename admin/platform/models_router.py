@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 logger = logging.getLogger("admin.platform.models_router")
@@ -100,6 +101,26 @@ _VISION_TAGS = frozenset({"vision", "image", "img", "omni", "multimodal",
 #: 表示「支持思考/推理」的标签。
 _REASON_TAGS = frozenset({"reasoning", "thinking", "cot", "reason"})
 
+#: 能力字段的**来源**标记。
+#:
+#: 为什么要单独记来源：`caps` 末尾有两层兜底（品牌推断 + 通用安全值），
+#: 所以它**永远非空**。跨平台聚合时如果拿「caps 是否为空」判断数据可信度，
+#: 结论必然错 —— 字母序靠前的槽位兜底值会盖掉后面平台的完整显式声明
+#: （issue #195：qoder 的 `mmodel` 用 128K/16K 盖掉了 workbuddy 的 1M/128K）。
+CAP_SOURCE_DECLARED = "declared"   # 上游显式元数据（maxInputTokens / supportsImages…）
+CAP_SOURCE_TAGS = "tags"           # 上游能力标签推断（vision / reasoning）
+CAP_SOURCE_BRAND = "brand"         # 按模型名里的品牌推断
+CAP_SOURCE_DEFAULT = "default"     # 通用安全值（128K / 16K / 纯文本）
+CAP_SOURCE_OVERRIDE = "override"   # 本站手调（`_override`），优先级最高
+#: 算「可信声明」的来源：聚合时以它们为准，其余只兜底。
+_TRUSTED_CAP_SOURCES = frozenset({CAP_SOURCE_DECLARED, CAP_SOURCE_OVERRIDE})
+
+#: 平台内部代号形态（`mmodel` / `dfmodel` / `kmodel_latest` / `qmodel_38max`）。
+#:
+#: 与 `admin.model_alias._OPAQUE_ID` 同一套判定：这种名字即使出现在
+#: `upstream_metadata.name` 里也不是展示名，不能拿它代表整组的名字。
+_OPAQUE_NAME = re.compile(r"^(?:[a-z]{0,4})?model(?:_?[a-z0-9]+)?$")
+
 def _num(value) -> int:
     """把上游的 `1000000` / `"1M"` / `"256K"` 之类统一成整数。"""
     if isinstance(value, (int, float)):
@@ -118,12 +139,16 @@ def _num(value) -> int:
         return 0
 
 
-def _capabilities_of(row) -> dict:
-    """从一条 model_config 里提取能力信息。
+def _caps_and_source(row) -> tuple[dict, dict[str, str]]:
+    """从一条 model_config 里提取能力信息，**并记录每个字段的来源**。
 
     输出形状（客户端/控制台都用这套字段名）：
         context_window / max_output_tokens / supports_images /
         supports_reasoning / supports_tools / reasoning_efforts
+
+    第二个返回值是 `{字段: 来源}`（取值见 `CAP_SOURCE_*`）。跨平台聚合靠它
+    区分「上游显式声明」与「本模块的推断兜底」：`caps` 末尾有两层兜底，
+    **永远非空**，所以「caps 非空 = 数据可信」这个判断一定是错的。
     """
     import json as _json
 
@@ -138,24 +163,36 @@ def _capabilities_of(row) -> dict:
         md = {}
 
     caps: dict = {}
+    src: dict[str, str] = {}
+
+    def _set(field: str, value, source: str) -> None:
+        """写入字段（覆盖已有值）并记来源。"""
+        caps[field] = value
+        src[field] = source
+
+    def _fill(field: str, value, source: str) -> None:
+        """字段缺失时才写入并记来源（兜底层的 `setdefault`）。"""
+        if field not in caps:
+            _set(field, value, source)
+
     ctx = _num(md.get("maxInputTokens")) or _num(md.get("contextWindow")) \
         or _num(md.get("maxInputToken"))
     out = _num(md.get("maxOutputTokens")) or _num(md.get("maxTokens")) \
         or _num(md.get("maxOutputToken"))
     if ctx:
-        caps["context_window"] = ctx
+        _set("context_window", ctx, CAP_SOURCE_DECLARED)
     if out:
-        caps["max_output_tokens"] = out
+        _set("max_output_tokens", out, CAP_SOURCE_DECLARED)
 
     img = md.get("supportsImages")
     if img is None:
         img = md.get("supportImage")
     if isinstance(img, bool):
-        caps["supports_images"] = img
+        _set("supports_images", img, CAP_SOURCE_DECLARED)
 
     reason = md.get("supportsReasoning")
     if isinstance(reason, bool):
-        caps["supports_reasoning"] = reason
+        _set("supports_reasoning", reason, CAP_SOURCE_DECLARED)
     efforts = []
     rinfo = md.get("reasoning")
     can_disable = None
@@ -169,16 +206,17 @@ def _capabilities_of(row) -> dict:
         if "canDisableThinking" in rinfo:
             can_disable = bool(rinfo.get("canDisableThinking"))
             if "supports_reasoning" not in caps:
-                caps["supports_reasoning"] = True
+                _set("supports_reasoning", True, CAP_SOURCE_DECLARED)
         if "defaultEffort" in rinfo:
-            caps["default_reasoning_effort"] = str(rinfo["defaultEffort"])
+            _set("default_reasoning_effort", str(rinfo["defaultEffort"]),
+                 CAP_SOURCE_DECLARED)
     # `onlyReasoning: true` 表示**不能关闭思考**，等同于 canDisableThinking=false
     if can_disable is None and isinstance(md.get("onlyReasoning"), bool):
         can_disable = not md["onlyReasoning"]
     if can_disable is not None:
-        caps["can_disable_thinking"] = can_disable
+        _set("can_disable_thinking", can_disable, CAP_SOURCE_DECLARED)
     if efforts:
-        caps["reasoning_efforts"] = efforts
+        _set("reasoning_efforts", efforts, CAP_SOURCE_DECLARED)
 
     # ---- 兜底 0：上游自带的 tags ----
     #
@@ -192,13 +230,13 @@ def _capabilities_of(row) -> dict:
             if str(t).strip()]
     if tags:
         if "supports_images" not in caps and any(t in _VISION_TAGS for t in tags):
-            caps["supports_images"] = True
+            _set("supports_images", True, CAP_SOURCE_TAGS)
         if "supports_reasoning" not in caps and any(t in _REASON_TAGS for t in tags):
-            caps["supports_reasoning"] = True
+            _set("supports_reasoning", True, CAP_SOURCE_TAGS)
 
     tools = md.get("supportsToolCall")
     if isinstance(tools, bool):
-        caps["supports_tools"] = tools
+        _set("supports_tools", tools, CAP_SOURCE_DECLARED)
 
     # ---- 兜底 1：按模型名里的品牌推断 ----
     if "context_window" not in caps or "supports_images" not in caps:
@@ -210,10 +248,10 @@ def _capabilities_of(row) -> dict:
                 fallback = conf
                 break
         if fallback:
-            caps.setdefault("context_window", fallback["context"])
-            caps.setdefault("max_output_tokens", fallback["output"])
-            caps.setdefault("supports_images", fallback["images"])
-            caps.setdefault("supports_reasoning", fallback["reasoning"])
+            _fill("context_window", fallback["context"], CAP_SOURCE_BRAND)
+            _fill("max_output_tokens", fallback["output"], CAP_SOURCE_BRAND)
+            _fill("supports_images", fallback["images"], CAP_SOURCE_BRAND)
+            _fill("supports_reasoning", fallback["reasoning"], CAP_SOURCE_BRAND)
 
     # ---- 兜底 2：仍缺就填一组安全值 ----
     # 剩下的多是平台内部工具模型（`refactor_planner` / `code-review-judge`）
@@ -223,6 +261,9 @@ def _capabilities_of(row) -> dict:
     caps.setdefault("max_output_tokens", 16000)
     caps.setdefault("supports_images", False)
     caps.setdefault("supports_reasoning", False)
+    for _field in ("context_window", "max_output_tokens", "supports_images",
+                   "supports_reasoning"):
+        src.setdefault(_field, CAP_SOURCE_DEFAULT)
 
     # ---- 最后一层：**本站手调覆盖**（每个模型自己一份） ----
     #
@@ -236,25 +277,31 @@ def _capabilities_of(row) -> dict:
         for key in ("context_window", "max_output_tokens"):
             value = override.get(key)
             if isinstance(value, (int, float)) and value > 0:
-                caps[key] = int(value)
+                _set(key, int(value), CAP_SOURCE_OVERRIDE)
                 merged += 1
         for key in ("supports_images", "supports_tools", "supports_reasoning",
                     "can_disable_thinking"):
             if isinstance(override.get(key), bool):
-                caps[key] = override[key]
+                _set(key, override[key], CAP_SOURCE_OVERRIDE)
                 merged += 1
         efforts = override.get("reasoning_efforts")
         if isinstance(efforts, list):
-            caps["reasoning_efforts"] = [str(x) for x in efforts if str(x).strip()]
+            _set("reasoning_efforts",
+                 [str(x) for x in efforts if str(x).strip()], CAP_SOURCE_OVERRIDE)
             merged += 1
         effort = override.get("default_reasoning_effort")
         if isinstance(effort, str) and effort.strip():
-            caps["default_reasoning_effort"] = effort.strip()
+            _set("default_reasoning_effort", effort.strip(), CAP_SOURCE_OVERRIDE)
             merged += 1
         if merged:
             # 让前端知道「这不是上游值，是本站调过的」
             caps["overridden"] = True
-    return caps
+    return caps, src
+
+
+def _capabilities_of(row) -> dict:
+    """只要能力值（老调用点保持不变；来源见 `_caps_and_source`）。"""
+    return _caps_and_source(row)[0]
 
 
 def _caps_flat(caps: dict, display_name: str = "") -> dict:
@@ -606,6 +653,102 @@ def _drop_retired_rows(rows):
     return kept
 
 
+def _name_quality(item: dict) -> int:
+    """展示名的可信度（0 最好）。
+
+    三种情况要分开，不能只看「有没有官方展示名」：
+
+    * `0`  上游给了**真模型名**（`MiniMax-M3.1-Flash`）；
+    * `1`  只有槽位别名，但 `MODEL_NAME_MAP` 能还原成真模型名
+           （qoder `mmodel` -> `minimax-m3.1-flash`）；
+    * `2`  两样都没有，只能拿内部 id 当名字。
+
+    qoder 的 `upstream_metadata.name` 就是 `mmodel` 本身 —— 官方字段存在，
+    但值是个内部代号。只判非空会让它压过 workbuddy 的真名（issue #195）。
+    """
+    official = str(item.get("official_name") or "").strip()
+    model_id = str(item.get("model_id") or "").strip()
+    readable = str(item.get("readable") or "").strip()
+    if official and not _OPAQUE_NAME.match(official.lower()):
+        return 0
+    if readable and readable != model_id:
+        return 1
+    return 2
+
+
+def _member_rank(item: dict) -> tuple:
+    """组内「代表行」的排序键（越小越优先）。
+
+    ## 为什么不能直接用 `next(iter(by_platform.values()))`
+
+    那等于**按平台字母序**取第一条。qoder 的槽位别名 `mmodel`、trae 的
+    `minimax-m3.1-flash` 都排在 workbuddy 前面，于是聚合条目的展示名和
+    能力全被槽位兜底值拿走（issue #195）。
+
+    排序依据按可信度从高到低：
+
+    1. 展示名可信度（见 `_name_quality`）；
+    2. 显式声明的能力字段多；
+    3. 平台 id（只是为了结果稳定，不是判断依据）。
+    """
+    return (
+        _name_quality(item),
+        -len(item.get("caps_trusted") or ()),
+        str(item.get("platform") or ""),
+    )
+
+
+def _aggregate_caps(members: list[dict]) -> dict:
+    """组内多平台 → 一份对外能力声明。
+
+    ## 规则（issue #195）
+
+    * **声明优先**：任一平台显式声明了某字段就用声明值，别的平台的推断值
+      不参与竞争。这正是「`caps` 非空」判断做错的地方。
+    * **数值取最小**：多个平台都显式声明时取较小值。聚合条目是「自动调度」，
+      按最大值公布会让只有小上下文的后端承接超限请求。
+    * **布尔取与**：只在所有声明行都支持时才对外说支持，避免客户端传图 /
+      开推理后落到不支持的后端上。
+    * **推理档位取交集**：只公布所有声明行都认的档位，交集为空退回首行，
+      免得客户端选了它在本地就被拦（`UNSUPPORTED_REASONING_EFFORT`）。
+    * 全组都没有声明时退回代表行的推断值 —— 行为与修复前一致。
+    """
+    lead = min(members, key=_member_rank)
+    merged = dict(lead.get("caps") or {})
+
+    declared: dict[str, list] = {}
+    for item in members:
+        caps = item.get("caps") or {}
+        for field in item.get("caps_trusted") or ():
+            if field in caps:
+                declared.setdefault(field, []).append(caps[field])
+
+    for field in ("context_window", "max_output_tokens"):
+        values = [v for v in declared.get(field, ())
+                  if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+        if values:
+            merged[field] = min(values)
+
+    for field in ("supports_images", "supports_reasoning", "supports_tools",
+                  "can_disable_thinking"):
+        values = [v for v in declared.get(field, ()) if isinstance(v, bool)]
+        if values:
+            merged[field] = all(values)
+
+    efforts = [v for v in declared.get("reasoning_efforts", ())
+               if isinstance(v, list) and v]
+    if efforts:
+        common = [tier for tier in efforts[0]
+                  if all(tier in other for other in efforts[1:])]
+        merged["reasoning_efforts"] = common or list(efforts[0])
+
+    default_effort = [v for v in declared.get("default_reasoning_effort", ())
+                      if isinstance(v, str) and v]
+    if default_effort:
+        merged["default_reasoning_effort"] = default_effort[0]
+    return merged
+
+
 def build_payload(db, *, aggregate_only: bool = False,
                   group_id: int = 0, platform: str = "") -> dict:
     """模型清单（OpenAI `/v1/models` 形状）。
@@ -692,12 +835,26 @@ def build_payload(db, *, aggregate_only: bool = False,
         storage = str(row.platform or "").lower()
         if not storage:
             continue
-        display = model_display(getattr(row, "upstream_metadata", None))
+        official = model_display(getattr(row, "upstream_metadata", None))
         mid = str(row.model_id or "")
+        # 官方字段里也可能放的是**内部代号**（qoder 的 `upstream_metadata.name`
+        # 就是 `mmodel` 本身）。这种名字不能当展示名用 —— 否则卡片上又是一串
+        # 槽位名，聚合时还会盖掉别的平台的真实模型名（issue #195）。
+        if official and _OPAQUE_NAME.match(official.lower()):
+            official = ""
         # **可读名**（2026-11-15）：Marvis 的 model_id 是上游槽位名
         # （`main-auto`），对外必须换成真实模型名（`deepseek-v4.1-flash`）。
         # 它同时决定三件事：跨平台分组、`/v1/models` 的 id、要不要加平台后缀。
         readable = readable_model_id(storage, mid) or mid
+        # 能力信息（上下文/输出/图片/推理）来自上游 metadata，
+        # 之前完全没输出，客户端只能看到模型名 —— 于是所有模型
+        # 都显示成「文本 / 256K / 不支持推理」。
+        #
+        # 连**来源**一起留下：聚合时靠它区分「上游显式声明」和「本模块推断兜底」，
+        # 只判 `caps` 是否非空是错的（它永远非空，见 `_caps_and_source`）。
+        caps, caps_source = _caps_and_source(row)
+        caps_trusted = frozenset(field for field, origin in caps_source.items()
+                                 if origin in _TRUSTED_CAP_SOURCES)
         for pid, realm in _entry_targets({
                 "platform": storage, "model_id": mid,
                 "_has_intl_twin": (storage, mid) in twins}):
@@ -707,13 +864,14 @@ def build_payload(db, *, aggregate_only: bool = False,
                 "realm": realm,
                 "model_id": str(row.model_id or ""),
                 "readable": readable,
-                # display 只在有官方展示名时才用；没有就退回可读名
+                # display 只在有**可读的**官方展示名时才用；没有就退回可读名
                 # （否则槽位名会被当成展示名，卡片上又是 `main-auto`）
-                "display": display or readable,
-                # 能力信息（上下文/输出/图片/推理）来自上游 metadata，
-                # 之前完全没输出，客户端只能看到模型名 —— 于是所有模型
-                # 都显示成「文本 / 256K / 不支持推理」。
-                "caps": _capabilities_of(row),
+                "display": official or readable,
+                # 上游官方展示名（内部代号已剔空）：聚合时用它判断「这条能不能代表组名」
+                "official_name": official,
+                "caps": caps,
+                "caps_source": caps_source,
+                "caps_trusted": caps_trusted,
             })
 
     # 按归一 key 分组（用于判断「是否跨平台同名」）
@@ -736,13 +894,18 @@ def build_payload(db, *, aggregate_only: bool = False,
             by_platform: dict[str, dict] = {}
             for item in members:
                 by_platform.setdefault(item["platform"], item)
-            head = next(iter(by_platform.values()))
+            pool = list(by_platform.values())
+            # **代表行**：官方展示名 / 可读名归一 / 声明字段多者优先。
+            # 不能用 `next(iter(by_platform.values()))` —— 那是平台字母序，
+            # qoder 的槽位别名 `mmodel` 会盖掉 workbuddy 的真实模型名（#195）。
+            primary = min(pool, key=_member_rank)
             # 聚合视图的 id 也用**可读名**（`deepseek-v4.1-flash`），
             # 不能用 `model_id`（Marvis 那边是槽位名 `main-auto`）。
-            agg_id = slugify_model_id(head["readable"] or head["model_id"])
+            agg_id = slugify_model_id(primary["readable"] or primary["model_id"])
             if not agg_id or agg_id in seen:
                 continue
             seen.add(agg_id)
+            caps = _aggregate_caps(members)
             entries.append({
                 "id": agg_id,
                 "object": "model",
@@ -750,15 +913,12 @@ def build_payload(db, *, aggregate_only: bool = False,
                 "owned_by": "gateway",
                 "platform": "",
                 "platform_label": "自动调度",
-                "base_model": head["model_id"],
-                "display_name": head["display"],
+                "base_model": primary["model_id"],
+                "display_name": primary["display"],
                 "platforms": sorted(by_platform.keys()),
-                # 能力信息（取组内第一条有数据的）
-                **next(({"caps": it["caps"]} for it in by_platform.values()
-                        if it.get("caps")), {}),
-                **_caps_flat(
-                    next((it["caps"] for it in by_platform.values()
-                          if it.get("caps")), None) or {}, head["display"]),
+                # 能力信息：显式声明优先、数值取小、布尔取与（见 `_aggregate_caps`）
+                "caps": caps,
+                **_caps_flat(caps, primary["display"]),
             })
     else:
         for key_, members in groups.items():
