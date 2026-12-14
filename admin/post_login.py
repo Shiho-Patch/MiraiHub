@@ -32,12 +32,49 @@ def _initialize_models(account_id, platform):
             _invalidate_routing_cache()
 
 
+def _as_text(value):
+    """把平台给的错误值收敛成一行字符串（各平台形态不统一）。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ('message', 'msg', 'error', 'detail', 'code'):
+            text = _as_text(value.get(key))
+            if text:
+                return text
+        return ''
+    if isinstance(value, (int, float)):
+        return str(value)
+    return ''
+
+
+def _result_message(result):
+    """从刷新结果里取一句人话当失败原因。
+
+    平台可能给字符串，也可能给上游错误体
+    （`{'message': ..., 'status': 401, 'code': 'TOKEN_INVALID', 'kind': 'auth'}`）。
+    早先直接把整个 dict 塞进 `RuntimeError`，traceback 就成了
+
+        RuntimeError: {'message': '额度查询失败（HTTP 401）', ...}
+
+    —— 读不出发生了什么，也没法按分类落在正确的状态上。
+    """
+    for key in ('message', 'error', 'detail'):
+        text = _as_text(result.get(key))
+        if text:
+            return text
+    return '额度刷新失败'
+
+
 def _initialize_platform_account(account_id, platform):
     from admin.platform import registry
     errors = []
     # 平台自己说「现在刷不了，稍后再说」（站点限流 / 控制面熔断）时的结果。
     # 单独拿出来：这不是失败，不该打 ERROR + 堆栈，也不该把账号标成 failed。
     deferred = None
+    # 平台自己的登录态已经结束（401 / TOKEN_INVALID）：重试不会好，等用户在
+    # 账号页重新登录。同样不该打 ERROR + 堆栈、不该标 failed ——
+    # 与 `_resource_worker` 里 401/403 的落点（`auth_required`）保持一致。
+    need_login = ''
     try:
         with SessionLocal() as db:
             account = db.get(Account, account_id)
@@ -49,14 +86,24 @@ def _initialize_platform_account(account_id, platform):
                 raise RuntimeError('平台未提供账号刷新能力')
             result = gateway.account_ops().refresh(db, account_id)
             if isinstance(result, dict) and result.get('ok') is False:
-                if result.get('retryable') and not result.get('need_login'):
+                message = _result_message(result)
+                if result.get('need_login'):
+                    need_login = message
+                elif result.get('retryable'):
                     deferred = result
                 else:
-                    raise RuntimeError(result.get('message') or result.get('error') or '额度刷新失败')
+                    raise RuntimeError(message)
             db.commit()
     except Exception:
         errors.append('余额刷新失败，可在账号页重试')
         _log.exception('新增账号余额刷新失败 account_id=%s platform=%s', account_id, platform)
+    if need_login:
+        # 状态落 `auth_required`：`resume()` 不会自动重试（不拿死令牌反复撞上游），
+        # 也不显示成 failed —— 用户重新登录后自然恢复。
+        _save_resource(account_id, 'auth_required', [need_login])
+        _log.warning('新增账号需重新登录 account_id=%s platform=%s：%s',
+                     account_id, platform, need_login)
+        return
     try:
         _initialize_models(account_id, platform)
     except Exception:
@@ -65,7 +112,8 @@ def _initialize_platform_account(account_id, platform):
     if deferred is not None and not errors:
         # 状态留在 `queued`：下一次启动的 `resume()` 与平台自己的余额维护都会
         # 接着刷，不需要运维手动点。日志只留一行 WARNING，不进 traceback。
-        message = str(deferred.get('error') or '刷新暂缓，稍后自动重试')
+        message = (_as_text(deferred.get('error')) or _as_text(deferred.get('message'))
+                   or '刷新暂缓，稍后自动重试')
         _save_resource(account_id, 'queued', [message],
                        retry_after=deferred.get('retry_after'))
         _log.warning('新增账号余额刷新暂缓 account_id=%s platform=%s：%s',

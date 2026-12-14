@@ -35,6 +35,10 @@ export const PLATFORM_RASTER_ICONS: Record<string, PlatformRaster> = {
    * （512×512，官方圆角应用图标），缩成 256/64/32 三档。
    * 淡紫底 + 蓝紫渐变 claw，深色主题下也清晰，按 color 原样渲染。 */
   "mobileclaw": { file: "mobileclaw-256.png", tone: "color" },
+  /* LobsterAI（有道龙虾）：取自客户端 resources/app-icon/512x512.png
+   * （512×512，官方圆角应用图标：橙红底 + 白色龙虾），缩成 256/64/32 三档。
+   * 底色饱和度够高，深色主题下也清晰，按 color 原样渲染。 */
+  "lobsterai": { file: "lobsterai-256.png", tone: "color" },
 }
 
 export const PLATFORM_ALIASES: Record<string, string> = {
@@ -81,6 +85,12 @@ export const PLATFORM_ALIASES: Record<string, string> = {
   "mclaw": "mobileclaw",
   "cmcc": "mobileclaw",
   "移动云": "mobileclaw",
+  "lobsterai": "lobsterai",
+  "lobster": "lobsterai",
+  "lobster-ai": "lobsterai",
+  "youdao-lobsterai": "lobsterai",
+  "龙虾": "lobsterai",
+  "有道龙虾": "lobsterai",
 }
 
 export const PLATFORM_FALLBACK = "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect>"

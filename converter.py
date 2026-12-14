@@ -218,7 +218,7 @@ def describe_client() -> str:
     """
     ua = cprofile.ua()
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         return f"UA={ua}｜{WB.describe()}"
     except Exception:
         return f"UA={ua}"

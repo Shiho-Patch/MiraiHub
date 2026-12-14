@@ -58,12 +58,46 @@ function looksLikeSdk(dir) {
 }
 
 // 目录是否是桌面端安装基目录（以存在 resources/app.asar 为准）
-function looksLikeInstall(dir) {
+// 5.13 起是**版本化布局**：安装根目录只有启动器与 `versions/`，
+// 真正的 Electron 包在 `versions/<ver>/` 下。只拼 `<dir>/resources` 会在这种
+// 机器上永远找不到 SDK 与 product.json（表现为「客户端明明装了就报未找到」）。
+function resourcesDirsOf(base) {
+  const out = [];
+  if (!base) return out;
+  const push = (d) => { if (d && !out.includes(d)) out.push(d); };
+  push(path.join(base, "resources"));              // 扁平布局（≤5.12）
+  let entries = [];
   try {
-    return fs.statSync(path.join(dir, "resources", "app.asar")).isFile();
+    entries = fs.readdirSync(path.join(base, "versions"), { withFileTypes: true });
+  } catch (_) {
+    return out;
+  }
+  const names = entries
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !/stub/i.test(e.name))
+    .map((e) => e.name)
+    .sort((a, b) => {
+      const ka = (a.match(/\d+/g) || []).map(Number);
+      const kb = (b.match(/\d+/g) || []).map(Number);
+      for (let i = 0; i < Math.max(ka.length, kb.length); i += 1) {
+        const diff = (kb[i] || 0) - (ka[i] || 0);
+        if (diff) return diff;
+      }
+      return b.localeCompare(a);
+    });
+  for (const name of names) push(path.join(base, "versions", name, "resources"));
+  return out;
+}
+
+function hasAsar(resourcesDir) {
+  try {
+    return fs.statSync(path.join(resourcesDir, "app.asar")).isFile();
   } catch (_) {
     return false;
   }
+}
+
+function looksLikeInstall(dir) {
+  return resourcesDirsOf(dir).some(hasAsar);
 }
 
 function readJson(p) {
@@ -78,30 +112,32 @@ function readJson(p) {
 function readInstallMeta(base) {
   const out = { version: "", channelId: 0, productName: "", source: {} };
   if (!base) return out;
-  const unpacked = path.join(base, "resources", "app.asar.unpacked");
-
-  const productJson = readJson(path.join(unpacked, "cli", "product.json"));
-  if (productJson) {
-    const turing = (productJson.config || {}).turingSdk;
-    if (turing && Number.isInteger(turing.channelId) && turing.channelId > 0) {
-      out.channelId = turing.channelId;
-      out.source.channelId = "cli/product.json";
+  // 依次看每一份 resources（版本化布局里最新版本排在最前），先命中先返回。
+  for (const resources of resourcesDirsOf(base)) {
+    const unpacked = path.join(resources, "app.asar.unpacked");
+    const productJson = readJson(path.join(unpacked, "cli", "product.json"));
+    if (productJson) {
+      const turing = (productJson.config || {}).turingSdk;
+      if (turing && Number.isInteger(turing.channelId) && turing.channelId > 0) {
+        out.channelId = turing.channelId;
+        out.source.channelId = "cli/product.json";
+      }
+      if (typeof productJson.genieVersion === "string" && productJson.genieVersion) {
+        out.version = productJson.genieVersion;
+        out.source.version = "cli/product.json";
+      }
+      if (typeof productJson.applicationName === "string" && productJson.applicationName) {
+        out.productName = productJson.applicationName;
+        out.source.productName = "cli/product.json";
+      }
     }
-    if (typeof productJson.genieVersion === "string" && productJson.genieVersion) {
-      out.version = productJson.genieVersion;
-      out.source.version = "cli/product.json";
+    const manifest = readJson(path.join(resources, "install-manifest.json"));
+    if (manifest && !out.version &&
+        typeof manifest.appVersion === "string" && manifest.appVersion) {
+      out.version = manifest.appVersion;
+      out.source.version = "install-manifest.json";
     }
-    if (typeof productJson.applicationName === "string" && productJson.applicationName) {
-      out.productName = productJson.applicationName;
-      out.source.productName = "cli/product.json";
-    }
-  }
-
-  const manifest = readJson(path.join(base, "resources", "install-manifest.json"));
-  if (manifest && !out.version &&
-      typeof manifest.appVersion === "string" && manifest.appVersion) {
-    out.version = manifest.appVersion;
-    out.source.version = "install-manifest.json";
+    if (out.channelId || out.version) break;
   }
   return out;
 }
@@ -109,6 +145,14 @@ function readInstallMeta(base) {
 function collectCandidateDirs() {
   const out = [];
   const add = (d) => { if (d && !out.includes(d)) out.push(d); };
+  // 一个安装基目录可能有多份 resources（扁平 / 版本化，后者按版本降序），
+  // 每份各拼一次 SDK 路径（`REL_SDK_PATHS` 里那两条的锚点换成实际 resources）。
+  const addBase = (base) => {
+    for (const resources of resourcesDirsOf(base)) {
+      add(path.join(resources, "app.asar.unpacked", "native", "turing-sdk"));
+      add(path.join(resources, "native", "turing-sdk"));
+    }
+  };
 
   // 1) 显式覆盖（最高优先级）
   //    WORKBUDDY_TURING_SDK_DIR 是历史变量名，继续支持；
@@ -122,6 +166,7 @@ function collectCandidateDirs() {
     } else {
       // 当作安装基目录，拼上已知相对路径再试
       for (const rel of REL_SDK_PATHS) add(path.join(e, rel));
+      addBase(e);
     }
   }
 
@@ -155,6 +200,7 @@ function collectCandidateDirs() {
 
   for (const base of bases) {
     for (const rel of REL_SDK_PATHS) add(path.join(base, rel));
+    addBase(base);
   }
   return out;
 }

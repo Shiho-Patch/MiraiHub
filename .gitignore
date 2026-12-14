@@ -192,6 +192,7 @@ tests/*
 !tests/test_raccoon_quota_surface.py
 !tests/test_platform_rating.py
 !tests/test_workbuddy_credential_codec.py
+!tests/test_issue296_keepalive_jar.py
 # 回归：docker（APP_ENV=prod）首启被启动断言拒绝的那一类事故。
 !tests/test_docker_env.py
 !tests/test_negative_credit_repair.py
@@ -203,6 +204,8 @@ tests/*
 !tests/test_xingchi_inflight.py
 !tests/test_xingchi_cleanup_atomicity.py
 !tests/test_xingchi_model_catalog.py
+!tests/test_xingchi_client_fingerprint.py
+!tests/test_xingchi_loop_failover.py
 !tests/test_keepalive_schedule_next.py
 !tests/test_models_sync_skipped.py
 !tests/test_xingchi_observe_slice.py
@@ -448,3 +451,8 @@ meoo/
 .mysql-*
 verification/
 verificationmarvis-*/
+
+# 本机运行残留：DSH 内存脚本、探测缓存、runtime-check 临时库
+_dsh-oom/
+_tmp/
+wb-runtime-check-*/

@@ -100,17 +100,24 @@ def machine_id_of(data: dict) -> str:
     return str(uuid.uuid4())
 
 
-def ensure_token(db: Session, account: Account) -> dict:
-    """保证 token 可用：过期就刷新，刷不动抛 `UpstreamError(kind="auth")`。"""
+def ensure_token(db: Session, account: Account, *, force: bool = False) -> dict:
+    """保证 token 可用：过期就刷新，刷不动抛 `UpstreamError(kind="auth")`。
+
+    `force=True` 时**跳过「还没到期就直接用」的短路**。上游回
+    `TOKEN_INVALID` 时，本地 `expires_at` 往往还在有效期里 —— 令牌被轮换、
+    被其它端登录顶掉、或者 PAT 重建都不会改这个字段。这时只有强制换一次
+    才拿得到能用的令牌（见 `sync_quota` 的 401 重试）。
+    """
     data = credentials_of(account)
     token = token_of(data)
     expires = int(data.get("expires_at") or 0)
     now = int(time.time())
-    # 提前 5 分钟刷新，避免「发出去的瞬间过期」
-    if token and expires and expires - now > 300:
-        return data
-    if token and not expires:
-        return data
+    if not force:
+        # 提前 5 分钟刷新，避免「发出去的瞬间过期」
+        if token and expires and expires - now > 300:
+            return data
+        if token and not expires:
+            return data
 
     refresh = str(data.get("refresh_token") or "")
     if not refresh:
@@ -536,6 +543,33 @@ def quota_is_fresh(account: Account) -> bool:
     return (datetime.utcnow() - synced).total_seconds() < QUOTA_TTL
 
 
+def _quota_failure(exc, *, message: str = "", need_login: bool | None = None) -> dict:
+    """额度刷新的失败结果（**字段固定**，上层按它决定排队重试还是要求重新登录）。
+
+    `error` 必须是**字符串**。早先这里直接把 `exc.to_dict()` 塞进 `error`，
+    `post_login` 拿它当异常消息抛，日志里就成了
+
+        RuntimeError: {'message': '额度查询失败（HTTP 401）', 'status': 401, ...}
+
+    —— 既读不出发生了什么，也没法按 `kind` 分类，账号还被标成 failed。
+    """
+    text = str(message or getattr(exc, "message", "") or "额度刷新失败")
+    kind = str(getattr(exc, "kind", "") or "")
+    status = int(getattr(exc, "status", 0) or 0)
+    if need_login is None:
+        need_login = kind == "auth" or status in (401, 403)
+    retryable = False
+    if not need_login:
+        try:
+            retryable = bool(exc.retryable())
+        except Exception:  # noqa: BLE001 - 非 UpstreamError 按不可重试处理
+            retryable = False
+    return {"ok": False, "error": text, "message": text, "kind": kind,
+            "status": status, "code": str(getattr(exc, "code", "") or ""),
+            "need_login": bool(need_login), "retryable": retryable,
+            "detail": str(getattr(exc, "detail", "") or "")[:400]}
+
+
 def sync_quota(db: Session, account: Account) -> dict:
     """拉额度并写回统一列。
 
@@ -544,14 +578,40 @@ def sync_quota(db: Session, account: Account) -> dict:
       addOnQuota  资源包 / 签到发的
     两边都算进 `balance_remain/total`（用户关心的是「总共还能用多少」），
     同时把 addOn 单独留着供界面区分。
+
+    ## 401 时先续期再重试一次
+
+    `TOKEN_INVALID` 有两种来源：令牌真的死了（必须重新登录），或者令牌在本地
+    还算「有效期内」、上游却已经把它作废 / 轮换掉（另一端登录、PAT 重建、
+    作业令牌被顶掉都不会改本地 `expires_at`）。后者只要拿 `refresh_token`
+    强制换一次就能继续用 —— 早先这里直接报错，表现是「号看着没过期，
+    额度却永远刷不出来，只能重新导入凭证」。
     """
-    data = ensure_token(db, account)
-    realm = realm_of(account)
-    token = token_of(data)
     try:
-        usage = client.fetch_usage(token, realm)
+        data = ensure_token(db, account)
     except client.UpstreamError as exc:
-        return {"ok": False, "error": exc.to_dict()}
+        return _quota_failure(exc)
+    realm = realm_of(account)
+    try:
+        usage = client.fetch_usage(token_of(data), realm)
+    except client.UpstreamError as exc:
+        if not (exc.kind == "auth" or exc.status in (401, 403)):
+            return _quota_failure(exc)
+        if not str(credentials_of(account).get("refresh_token") or ""):
+            return _quota_failure(exc)
+        try:
+            data = ensure_token(db, account, force=True)
+        except client.UpstreamError as renew_exc:
+            # 续期也被拒：登录态确实结束了，等用户在账号页重新授权
+            return _quota_failure(
+                renew_exc, need_login=True,
+                message="额度查询被上游拒绝，令牌续期也失败（%s）：请重新登录该账号"
+                        % renew_exc.message)
+        try:
+            usage = client.fetch_usage(token_of(data), realm)
+        except client.UpstreamError as retry_exc:
+            return _quota_failure(retry_exc)
+        logger.info("Qoder 账号 %s 额度查询 401，强制续期后重试成功", account.id)
 
     user_quota = usage.get("userQuota") or {}
     addon_quota = usage.get("addOnQuota") or {}

@@ -67,6 +67,7 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 | **接华为云系产品**（AK/SK 签名 / OSCrypt 凭证 / DPoP 续期） | [CASE-CODEARTS.md](CASE-CODEARTS.md) |
 | **接 KroWork**（Keycloak 30 分钟 id_token / 分 provider 端点前缀 / 槽位两层目录 / 管道取票） | [CASE-KROWORK.md](CASE-KROWORK.md) |
 | **接 QuWork**（DSH 二开 / 模型与账号双后端 / 每日签到 / 美元与分两种单位 / UA 被 WAF 回 405） | [CASE-QUWORK.md](CASE-QUWORK.md) |
+| **接 LobsterAI 有道龙虾**（DSH 二开 / 凭证在 SQLite / 上游恒流式 / 无领取式签到） | [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md) |
 | 追凭证存哪 | [NO-CREDENTIAL.md](NO-CREDENTIAL.md) — 追凭证四跳 |
 | 新平台接入 | [ONBOARDING.md](ONBOARDING.md) |
 | 任务/签到/保活 | [ACTIONS-AND-TASKS.md](ACTIONS-AND-TASKS.md) |
@@ -196,9 +197,15 @@ admin/platform/
 > `codearts`（华为云，AK/SK 签名 —— 见 [CASE-CODEARTS.md](CASE-CODEARTS.md)）·
 > `mobileclaw`（移动云，OpenAI 兼容 + 三档活动奖励 —— 见 `docs/mobileclaw-recon.md`）·
 > `quwork`（DSH 二开客户端，模型网关 + 账号后端双链路，带每日签到 —— 见
-> [CASE-QUWORK.md](CASE-QUWORK.md)）。
+> [CASE-QUWORK.md](CASE-QUWORK.md)）·
+> `lobsterai`（有道龙虾，DSH 二开 + 凭证在 SQLite + 上游恒流式 —— 见
+> [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md)）。
 > 新增平台只改两处（新建目录 + `loader.BUILTIN` 一行），其余自动生效 ——
-> 如果不能做到，说明有平台相关的判断漏在了框架层。
+> 但**带管理接口的平台**还要在 `admin/server.py` 补一次 `include_router`
+> （框架层不做自动发现，见 §2 目录结构注释），否则 `/api/<platform>/*` 404。
+> 接完先**同步一次模型**再测对话 —— 否则 `model_configs` 为空，`dispatch`
+> 会拿全局缩写表把模型名改写成别的平台的 id（`deepseek-flash` → Qoder 的
+> `dfmodel`，见 [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md) §6.2）。
 
 > **⚠️ 对话面「必须带某个自定义头」的平台，别把它当可选头写。**
 > `mobileclaw` 的对话面少了 `pkg-types` 不是 401/400，而是 **HTTP 500**

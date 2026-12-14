@@ -11,7 +11,7 @@
 为什么需要它
 ------------
 逆向产物（`app_source/`）本来要用户自己跑 `asar` 解包，门槛不低：
-装 Node、装 npm、跑命令、等 14 秒。而 `wb_asar.py` 已经能用**纯标准库**
+装 Node、装 npm、跑命令、等 14 秒。而 `wb_asar` 已经能用**纯标准库**
 读 asar，于是这里把它收进后台 —— 点一个按钮就拆开，还能手动指定
 客户端安装目录（用户不一定装在默认盘符）。
 
@@ -69,12 +69,8 @@ def _guard() -> None:
 
 
 def _wb():
-    """取 wb_install 单例（延迟导入，便于测试替换）。"""
-    root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))))
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from wb_install import WB
+    """取安装目录发现单例（延迟导入，便于测试替换）。"""
+    from admin.platform.workbuddy.core.wb_install import WB
     return WB
 
 
@@ -229,7 +225,7 @@ def unpack_plan(_: bool = Depends(require_admin)):
     if asar is None:
         raise HTTPException(status_code=400, detail="找不到 app.asar，请先指定安装目录")
     try:
-        from wb_asar import Asar
+        from admin.platform.workbuddy.core.wb_asar import Asar
         s = Asar(asar).survey()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取 asar 失败：{e}")

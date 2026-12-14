@@ -58,9 +58,7 @@ COPY main.py ./main.py
 COPY converter.py responses_adapter.py responses_projection.py \
      anthropic_adapter.py desensitize.py upstream_compat.py \
      repository_instructions.py model_metadata.py ./
-# 客户端版本发现被 admin/server.py 的启动日志引用；缺少时降级为兜底版本。
-COPY wb_install.py wb_asar.py ./
-
+# 客户端版本发现（admin/platform/workbuddy/core/wb_install.py）随 admin 包一起进镜像。
 # desktop 只拷**只读元数据**：版本号、仓库地址、图标。
 # 明确不拷 app.py / updates.py / runtime.py / apply-update.ps1 ——
 # 那几个模块带着"写脚本并执行 / 下载安装包"的能力，生产不该有这条通道。

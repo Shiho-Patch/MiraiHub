@@ -47,7 +47,9 @@ hidden = collect_submodules('admin') + collect_submodules('desktop')
 hidden += ['uvicorn.logging', 'uvicorn.loops.asyncio', 'uvicorn.protocols.http.h11_impl',
            'uvicorn.lifespan.on', 'sqlalchemy.dialects.sqlite', 'sqlalchemy.dialects.mysql.pymysql',
            'converter', 'anthropic_adapter', 'responses_adapter', 'responses_projection',
-           'desensitize', 'upstream_compat', 'repository_instructions', 'model_metadata', 'wb_install', 'wb_asar', 'wb_envcheck']
+           'desensitize', 'upstream_compat', 'repository_instructions', 'model_metadata']
+# 安装目录发现 / asar 读写 / 环境自检已归位到 admin.platform.workbuddy.core.*，
+# 由上面的 collect_submodules('admin') 收集，不必再单独列。
 # 各平台的 WebView / 托盘后端：只收当前目标平台的那一个（另一端的模块在
 # 这里的解释器里根本不装，收进去只会让构建报「找不到」）。
 if MACOS:

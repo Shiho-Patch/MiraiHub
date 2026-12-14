@@ -100,7 +100,7 @@ def load_into_wb(db=None) -> dict:
     """
     data = _load_raw(db)
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         WB.set_overrides(
             install_dir=(data.get("install_dir") or "").strip() or None,
             asar_path=(data.get("asar_path") or "").strip() or None,

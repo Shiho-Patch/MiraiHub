@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +22,8 @@ from admin import client_paths
 from admin.config import settings
 from admin.platform.workbuddy.core import client_session
 from admin.platform.workbuddy.core.credential_codec import _workbuddy_executable
-from wb_install import find_app_exe, version_dirs
+from admin.platform.workbuddy.core.wb_install import (_WorkBuddyInstall, find_app_exe,
+                                                      layout_resources, version_dirs)
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +98,61 @@ def test_missing_install_returns_none(tmp_path):
     assert find_app_exe(tmp_path) is None
     assert find_app_exe(None) is None
     assert version_dirs(None) == []
+
+
+# ---------------------------------------------------------------------------
+# 安装目录发现（版本化布局）
+# ---------------------------------------------------------------------------
+
+def test_versioned_layout_locates_resources_dir(tmp_path):
+    """5.13 安装根目录**没有** `resources/`，asar 在 `versions/<ver>/resources/`。
+
+    只探测 `<install>/resources/app.asar` 的结果是「客户端明明装在这台机器上，
+    却一直报未发现安装目录」，版本退化成兜底值。
+    """
+    version_dir = tmp_path / "versions" / "5.12.3"
+    asar = _touch(version_dir / "resources" / "app.asar")
+    _touch(tmp_path / "WorkBuddy.exe")
+
+    assert layout_resources(tmp_path) == asar.parent
+    assert layout_resources(version_dir) == asar.parent          # 后台填的是版本目录
+    assert layout_resources(tmp_path / "nope") is None
+
+
+def test_versioned_layout_picks_newest_resources(tmp_path):
+    """装了两个版本时，用版本号最大的那一份。"""
+    _touch(tmp_path / "versions" / "5.9.0" / "resources" / "app.asar")
+    newest = _touch(tmp_path / "versions" / "5.13.1" / "resources" / "app.asar")
+    _touch(tmp_path / "versions" / ".5.13.2.stub" / "resources" / "app.asar")
+
+    assert layout_resources(tmp_path) == newest.parent
+
+
+def test_flat_layout_still_wins_when_present(tmp_path):
+    """扁平布局（≤5.12）行为不变。"""
+    flat = _touch(tmp_path / "resources" / "app.asar")
+    _touch(tmp_path / "versions" / "5.13.1" / "resources" / "app.asar")
+
+    assert layout_resources(tmp_path) == flat.parent
+
+
+def test_explicit_install_dir_accepts_versioned_layout(tmp_path, monkeypatch):
+    """用户把安装根目录填进 WORKBUDDY_INSTALL_DIR 时，版本化布局也要认出元数据。"""
+    version_dir = tmp_path / "versions" / "5.12.3"
+    _touch(version_dir / "resources" / "app.asar")
+    _touch(version_dir / "WorkBuddy-app.exe")
+    (version_dir / "resources" / "install-manifest.json").write_text(
+        json.dumps({"appVersion": "5.12.3"}), encoding="utf-8")
+    monkeypatch.setenv("WORKBUDDY_INSTALL_DIR", str(tmp_path))
+    monkeypatch.delenv("WORKBUDDY_ASAR_PATH", raising=False)
+
+    wb = _WorkBuddyInstall()
+    data = wb.refresh()
+
+    assert data["install_dir"] == tmp_path
+    assert data["asar"] == version_dir / "resources" / "app.asar"
+    assert data["desktop_version"] == "5.12.3"
+    assert wb.is_version_dynamic() is True
 
 
 def test_credential_codec_uses_the_same_rule(tmp_path):

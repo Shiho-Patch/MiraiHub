@@ -47,7 +47,7 @@ Electron 打包时，原生模块与体积大/需可执行的文件不会被塞�
 
 用法::
 
-    from wb_asar import Asar
+    from admin.platform.workbuddy.core.wb_asar import Asar
     a = Asar(path)
     print(a.list_files()[:5])
     obj = a.read_json("/package.json")      # -> dict 或 None
@@ -394,13 +394,18 @@ class Asar:
 def find_asar(install_dir=None) -> Path | None:
     """定位 app.asar：显式安装目录 > 环境变量 > 自动发现 > None。"""
     if install_dir:
-        p = Path(install_dir) / "resources" / "app.asar"
+        # 显式给了安装目录就按两种布局各试一次（扁平 / versions/<ver>/resources）
+        try:
+            from admin.platform.workbuddy.core.wb_install import layout_resources
+
+            res = layout_resources(install_dir)
+        except Exception:  # noqa: BLE001 - 发现失败退回裸路径拼接
+            res = None
+        p = (res / "app.asar") if res else (Path(install_dir) / "resources" / "app.asar")
         return p if p.is_file() else None
     # 走统一发现逻辑（不写死盘符）
     try:
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         return WB.asar_path()
     except Exception:
         env = (os.getenv("WORKBUDDY_ASAR_PATH") or "").strip()
@@ -415,11 +420,11 @@ def _cli(argv=None) -> int:
     设计意图：**取代对 `asar` npm 包的依赖**。以前要解包得先装 Node+npm 再
     `npm i asar`；现在一个 Python 命令就够，服务器上也能跑。
 
-        python wb_asar.py where                  # 打印自动发现的 asar 路径
-        python wb_asar.py list --grep canvas     # 列出内部文件
-        python wb_asar.py read /package.json     # 读单个文件（unpacked 自动分流）
-        python wb_asar.py extract [--dest DIR]   # 抽取源码（默认到用户缓存目录）
-        python wb_asar.py search "wbx_design"    # 按字节检索
+        python -m admin.platform.workbuddy.core.wb_asar where
+        python -m admin.platform.workbuddy.core.wb_asar list --grep canvas
+        python -m admin.platform.workbuddy.core.wb_asar read /package.json
+        python -m admin.platform.workbuddy.core.wb_asar extract [--dest DIR]
+        python -m admin.platform.workbuddy.core.wb_asar search "wbx_design"
     """
     import argparse
 
@@ -465,8 +470,7 @@ def _cli(argv=None) -> int:
     if args.cmd == "where":
         print(f"asar = {path}")
         try:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from wb_install import WB
+            from admin.platform.workbuddy.core.wb_install import WB
             print(WB.describe())
         except Exception:
             pass
@@ -508,8 +512,7 @@ def _cli(argv=None) -> int:
         dest = args.dest
         if not dest:
             try:
-                sys.path.insert(0, str(Path(__file__).resolve().parent))
-                from wb_install import WB
+                from admin.platform.workbuddy.core.wb_install import WB
                 dest = str(WB.source_dir())
             except Exception:
                 dest = str(Path.cwd() / "app_source")

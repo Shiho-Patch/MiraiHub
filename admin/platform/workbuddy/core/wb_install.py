@@ -71,7 +71,7 @@ unpacked 目录缺失，这几个来源就全断了。此时本模块会回退�
 
 用法::
 
-    from wb_install import WB
+    from admin.platform.workbuddy.core.wb_install import WB
     WB.desktop_version()   # '5.5.6'
     WB.cli_version()       # '2.137.1'
     WB.desktop_ua()        # 'WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1'
@@ -199,16 +199,48 @@ def _iso_to_ms(s: str) -> int:
         return 0
 
 
-def _looks_like_install(d: Path) -> bool:
-    """目录是否是 WorkBuddy 安装基目录（以存在 resources/app.asar 为准）。
+def layout_resources(d) -> Path | None:
+    """定位**实际放着 `app.asar` 的 `resources` 目录**（两种布局都认）。
 
-    只认 `resources/app.asar` 这一个特征：它是 Electron 打包的必然产物，
-    比「目录名像 WorkBuddy」可靠得多（用户可以把目录改名成任意名字）。
+        <install>\\resources\\app.asar                          扁平（≤ 5.12）
+        <install>\\versions\\<ver>\\resources\\app.asar          版本化（5.13+）
+
+    ## 为什么必须兼容版本化布局
+
+    5.13 起安装根目录**不再有** `resources/`，只剩启动器 `WorkBuddy.exe` 与
+    `versions/`；真正的 Electron 包在 `versions/<ver>/` 下。只探测
+    `<dir>/resources/app.asar` 的结果就是：客户端明明装在 `D:\\WorkBuddy`，
+    却一直报「未发现安装目录」，版本退化成兜底值、asar 读不到、
+    风控令牌也抓不到（2026-12-14 现场：`D:\\WorkBuddy\\versions\\5.12.3`）。
     """
+    if not d:
+        return None
     try:
-        return (d / _ASAR_REL[0] / _ASAR_REL[1]).is_file()
+        base = Path(d)
+    except TypeError:
+        return None
+    try:
+        if (base / _ASAR_REL[0] / _ASAR_REL[1]).is_file():
+            return base / _ASAR_REL[0]
     except OSError:
-        return False
+        return None
+    for folder in version_dirs(base):          # 新版本优先
+        try:
+            if (folder / _ASAR_REL[0] / _ASAR_REL[1]).is_file():
+                return folder / _ASAR_REL[0]
+        except OSError:
+            continue
+    return None
+
+
+def _looks_like_install(d: Path) -> bool:
+    """目录是否是 WorkBuddy 安装基目录（以真的存在 `app.asar` 为准）。
+
+    只认 `app.asar` 这一个特征：它是 Electron 打包的必然产物，
+    比「目录名像 WorkBuddy」可靠得多（用户可以把目录改名成任意名字）。
+    扁平布局与版本化布局都由 `layout_resources` 归一。
+    """
+    return layout_resources(d) is not None
 
 
 #: 5.13+ 真正的 Electron 主程序名。
@@ -468,17 +500,19 @@ class _WorkBuddyInstall:
             "plugin_name": "",        # authentication.id -> 指纹 extName
             "sources": {},     # 每项值的来源，便于排障
         }
+        # resources 目录由布局决定：扁平布局在 <install>/resources，
+        # 版本化布局在 <install>/versions/<ver>/resources（见 layout_resources）
+        res = layout_resources(inst) if inst is not None else None
         if inst is not None:
-            asar = inst.joinpath(*_ASAR_REL)
-            info["asar"] = asar if asar.is_file() else None
-            unpacked = inst.joinpath(*_UNPACKED_REL)
-            info["unpacked"] = unpacked if unpacked.is_dir() else None
+            info["asar"] = (res / _ASAR_REL[1]) if res else None
+            unpacked = (res / _UNPACKED_REL[1]) if res else None
+            info["unpacked"] = unpacked if (unpacked is not None
+                                             and unpacked.is_dir()) else None
 
         # --- 桌面端版本 + 风控配置 ---
         # 优先 install-manifest.json（安装器写的，最贴近「用户装的是哪版」）
         manifest = self._read_json(
-            (info["install_dir"] / "resources" / "install-manifest.json")
-            if info["install_dir"] else None)
+            (res / "install-manifest.json") if res else None)
         cli_product = self._read_json(
             (info["unpacked"] / "cli" / "product.json")
             if info["unpacked"] else None)
@@ -666,6 +700,14 @@ class _WorkBuddyInstall:
                     require=(os.path.join(*_ASAR_REL),),
                     stop_after_first=False, max_depth=3):
                 out.append(Path(raw))
+            # 版本化布局（5.13+）的根目录里没有 resources/，特征是 `versions/`。
+            # 名字对得上、且带 versions/ 的目录才算候选；里面是否真有 asar
+            # 由 `_looks_like_install` 复核，所以这里放宽不会引入误命中。
+            for raw in ip.find_named(
+                    _base_names(),
+                    require=("versions",),
+                    stop_after_first=False, max_depth=3):
+                out.append(Path(raw))
         except Exception as exc:  # noqa: BLE001
             _logger.debug("动态定位安装目录失败：%s", exc)
 
@@ -720,11 +762,7 @@ class _WorkBuddyInstall:
         if asar is None or not asar.is_file():
             return ""
         try:
-            import sys
-            root = os.path.dirname(os.path.abspath(__file__))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from wb_asar import Asar
+            from admin.platform.workbuddy.core.wb_asar import Asar
             obj = Asar(asar).read_json("/package.json") or {}
             return _usable_version(obj.get("version"))
         except Exception:
@@ -900,8 +938,9 @@ class _WorkBuddyInstall:
                            "请选择安装根目录（例如 D:\\WorkBuddy）"),
             }
 
-        asar = base.joinpath(*_ASAR_REL)
-        unpacked = base.joinpath(*_UNPACKED_REL)
+        res = layout_resources(base)
+        asar = (res / _ASAR_REL[1]) if res else base.joinpath(*_ASAR_REL)
+        unpacked = (res / _UNPACKED_REL[1]) if res else base.joinpath(*_UNPACKED_REL)
         try:
             size = asar.stat().st_size
         except OSError:
@@ -1022,11 +1061,7 @@ class _WorkBuddyInstall:
                     "reason": "找不到 app.asar（" + self.describe() + "）"}
 
         try:
-            import sys
-            root = os.path.dirname(os.path.abspath(__file__))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from wb_asar import Asar
+            from admin.platform.workbuddy.core.wb_asar import Asar
             a = Asar(asar)
             stat = a.extract(dest, prefixes=prefixes, extensions=extensions,
                              overwrite=force, progress=progress)
@@ -1161,4 +1196,5 @@ __all__ = [
     "DEFAULT_DESKTOP_VERSION", "DEFAULT_CLI_VERSION", "DEFAULT_TURING_CHANNEL_ID",
     "DEFAULT_TURING_PRODUCT_NAME", "DEFAULT_COMMIT", "DEFAULT_RELEASE_DATE_MS",
     "expand_path", "normalize_install_dir",
+    "layout_resources", "version_dirs", "find_app_exe",
 ]

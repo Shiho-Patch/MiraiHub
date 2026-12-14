@@ -182,7 +182,8 @@ def check_npm() -> list[Item]:
     return [Item(
         "npm", "npm", LEVEL_DEV, _WARN, "未找到 npm",
         "仅在需要手工解包 app.asar 时需要；本项目已内置纯 Python 的 asar "
-        "读取/抽取（wb_asar.py），不做逆向取证可以不装")]
+        "读取/抽取（admin/platform/workbuddy/core/wb_asar.py），"
+        "不做逆向取证可以不装")]
 
 
 # ---------------------------------------------------------------------------
@@ -191,11 +192,10 @@ def check_npm() -> list[Item]:
 def check_desktop() -> list[Item]:
     items = []
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
     except Exception as e:
         return [Item("desktop", "WorkBuddy 桌面端", LEVEL_OPTIONAL, _WARN,
-                     f"无法加载 wb_install：{e}")]
+                     f"无法加载安装目录发现模块：{e}")]
 
     inst = WB.install_dir()
     if inst:
@@ -271,8 +271,7 @@ def check_desktop() -> list[Item]:
 def check_reverse_source() -> list[Item]:
     """逆向产物是否可用；不可用时能否自动产出。"""
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
     except Exception as e:
         return [Item("source", "逆向产物", LEVEL_DEV, _WARN, str(e))]
 
@@ -287,7 +286,8 @@ def check_reverse_source() -> list[Item]:
         return [Item(
             "source", "逆向产物", LEVEL_DEV, _WARN,
             f"未产出（{dest}）",
-            "需要时可用 `python -m wb_asar ...` 或 WB.ensure_source() "
+            "需要时可用 `python -m admin.platform.workbuddy.core.wb_asar ...` "
+            "或 WB.ensure_source() "
             "从 app.asar 自动抽取，无需 Node/npm")]
     return [Item("source", "逆向产物", LEVEL_DEV, _WARN,
                  "未产出，且找不到 app.asar", "设置 WORKBUDDY_ASAR_PATH")]

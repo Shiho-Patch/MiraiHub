@@ -1252,7 +1252,7 @@ def _isolated_startup(server_module):
         enter(mock.patch("admin.runtime_settings.apply_overrides", lambda db: 0))
         enter(mock.patch("admin.platform.install_paths.warmup", lambda: None))
         enter(mock.patch("admin.wb_paths.load_into_wb", lambda: {}))
-        enter(mock.patch("wb_install.WB", _StubWB))
+        enter(mock.patch("admin.platform.workbuddy.core.wb_install.WB", _StubWB))
         enter(mock.patch("admin.scheduler.start_scheduler", lambda: None))
         enter(mock.patch("admin.post_login.resume", lambda: None))
         enter(mock.patch("admin.upstream_http.install_ssl_defaults", lambda: None))

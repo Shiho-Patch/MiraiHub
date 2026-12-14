@@ -1010,7 +1010,7 @@ def _log_client_version() -> None:
     except Exception:  # noqa: BLE001 - 数据库不可用时继续用自动扫描
         logger.debug("后台路径设置暂时套用不上（继续用自动扫描）", exc_info=True)
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         logger.info("客户端版本：%s", WB.describe())
         if not WB.is_version_dynamic():
             logger.warning(
@@ -1421,6 +1421,21 @@ try:
     app.include_router(xingchi_accounts_router.router)
 except Exception:  # noqa: BLE001 - xingchi 目录被裁剪时降级为不挂载
     logger.exception("星驰公益站管理接口挂载失败（其它功能不受影响）")
+try:
+    # 有道龙虾（DSH 二开）：扫本机 SQLite 凭证、续期、注入、导出
+    from admin.platform.lobsterai.routers import accounts as lobsterai_accounts_router
+    app.include_router(lobsterai_accounts_router.router)
+except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
+    logger.exception("LobsterAI 管理接口挂载失败（其它功能不受影响）")
+try:
+    # 有道龙虾 浏览器授权：/api/lobsterai/auth/{start,status,callback,exchange}
+    from admin.platform.lobsterai.routers import oauth as lobsterai_oauth_router
+    app.include_router(lobsterai_oauth_router.router)
+    # 裸 /auth/callback：门户前端的 redirect_uri 校验写死了这个路径，
+    # 挂到 /api/lobsterai/auth/callback 上永远收不到 code（见 core/oauth.py）
+    app.include_router(lobsterai_oauth_router.root_router)
+except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
+    logger.exception("LobsterAI 授权接口挂载失败（其它功能不受影响）")
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。

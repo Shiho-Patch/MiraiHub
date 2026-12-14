@@ -30,8 +30,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from wb_asar import Asar  # noqa: E402
-from wb_install import WB  # noqa: E402
+from admin.platform.workbuddy.core.wb_asar import Asar  # noqa: E402
+from admin.platform.workbuddy.core.wb_install import WB  # noqa: E402
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

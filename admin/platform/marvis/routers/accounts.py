@@ -179,13 +179,23 @@ def export_accounts(mode: str = "backup", realm: str = "",
                     _: bool = Depends(require_admin),
                     db: Session = Depends(get_db)):
     """导出凭证（默认只给最小字段，`mode=full` 才带 token 原文）。"""
+    from admin.platform.marvis.core import uskey as _uskey
     rows = marvis_accounts.accounts_for(db, realm)
     items = []
     for account in rows:
         data = marvis_accounts.credentials_of(account)
+        # 设备串（qimei36）不是密钥，但它是**这个账号登录时绑定的那台设备**。
+        # 客户端导入聊天凭证时必须一起带走，否则换一台设备请求会被上游
+        # 判成 4100404（客户端通用错误:请求被风控拦截）。
+        try:
+            qimei = _uskey.table_device(_uskey.account_key_of(data))
+        except Exception:  # noqa: BLE001 - 导出不能因为设备表读不到就整体失败
+            qimei = ""
         if mode != "full":
             data = {k: v for k, v in data.items()
                     if k in ("openid", "login_type", "nickname", "guid")}
+        if qimei:
+            data["qimei36"] = qimei
         items.append(data)
     return {"platform": endpoints.PLATFORM, "mode": mode,
             "count": len(items), "accounts": items}

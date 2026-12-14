@@ -70,6 +70,11 @@ collect_ignore = [
     "test_marvis_no_redirect.py",
     "test_marvis_stream_framing.py",
     "test_marvis_stream_latency.py",
+    # `tests/manual/` 下是手工探针脚本，**模块顶层就**去 glob 另一个项目的凭证
+    # 目录并打真实上游（路径不存在时直接 IndexError → 整轮 collection 报 2 errors）。
+    # 它们不是 pytest 用例，跳过收集，文件保留。
+    "manual/_ab_test.py",
+    "manual/wb_logout_test.py",
 ]
 
 

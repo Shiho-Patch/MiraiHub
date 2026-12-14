@@ -133,6 +133,19 @@ CATALOG: list[Field] = [
     # ---- 保活与复核 ----
     Field("KEEPALIVE_ENABLED", "token 保活", G_KEEP, "bool"),
     Field("KEEPALIVE_ACCOUNT_GAP", "保活账号间隔（秒）", G_KEEP, "float", "批量保活拟人化间隔", 0, None, 0.1),
+    Field("KEEPALIVE_ROTATE_MIN_HOURS", "轮换最小间隔（小时）", G_KEEP, "float",
+          "两次真正轮换 refreshToken 之间的最小间隔；中间的轮次只探活。"
+          "0 = 每轮都轮换（旧行为，每号每天 6 次）", 0, None, 1),
+    Field("KEEPALIVE_SPREAD_MINUTES", "保活摊开窗口（分钟）", G_KEEP, "int",
+          "各号落在窗口内自己的偏移上，不再按 id 顺序连成一条突发。0 = 关闭。"
+          "窗口是在调度线程里真等的，别设成几小时（会拖住同轮其它任务）", 0, 240, 5),
+    Field("KEEPALIVE_SPREAD_MIN_GAP_SECONDS", "摊开最小间距（秒）", G_KEEP, "int",
+          "同批两个号之间的最小间隔，0 = 只做随机", 0, 3600, 5),
+    Field("JAR_PROBE_MIN_HOURS", "jar 探活最小间隔（小时）", G_KEEP, "float",
+          "多久让登录 cookie 自动跑一遍授权链：既验证还能不能自动重登，"
+          "也把滚动后的会话 cookie 回存。0 = 每轮都探", 0, None, 1),
+    Field("JAR_PROBE_SPREAD_MINUTES", "jar 探活摊开窗口（分钟）", G_KEEP, "int",
+          "jar 重登任务同样按账号摊开。0 = 关闭", 0, 240, 5),
     Field("BAN_RECHECK_ENABLED", "封号自动复核", G_KEEP, "bool", "定时真调模型探测，通过即自动解封"),
     Field("BAN_RECHECK_MIN_INTERVAL", "复核最小间隔（秒）", G_KEEP, "int", "退避基数", 300, None, 60),
     Field("BAN_RECHECK_MAX_INTERVAL", "复核退避封顶（秒）", G_KEEP, "int", "", 1800, None, 60),

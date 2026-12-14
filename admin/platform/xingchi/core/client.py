@@ -43,7 +43,24 @@ _UPSTREAM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 #: 站点认这个指纹；换成普通 UA 会被 `client_not_allowed` 拦掉。
-CODEX_UA = "codex_cli_rs/0.60.0 (Windows 10.0.26200; x86_64) vscode"
+#:
+#: ## 为什么 UA 的版本号必须跟 `CODEX_CLIENT_VERSION` 同源
+#:
+#: 2026-12-13 站点把入口规则改成「只认**最新版**官方编程客户端」，并且明确把
+#: 「伪装旧版」列进拒绝名单。当时这里写死 `codex_cli_rs/0.60.0`，而目录请求
+#: 带的是 `client_version=0.171.0` —— 两个版本号差了三代，站点判定为伪装版：
+#:
+#:     403 client_not_allowed：本站仅支持最新版官方编程客户端使用…
+#:
+#: 后果不是「这一条请求失败」，而是**全池 61 个号在几分钟内被熔断冷却**，
+#: 对外就是 503「星驰号池无可用账号」。同一个故障会让运维误判成「号全被封了」
+#: 而去批量删号建号 —— 实际上一个号都没事，只有指纹过期了。
+#:
+#: 所以：UA = 目录版本，单一旋钮。要跟站点对齐只改 `XINGCHI_CODEX_CLIENT_VERSION`
+#: （或整体覆盖 `XINGCHI_CODEX_UA`），别再出现第二个写死的版本号。
+CODEX_UA = (os.getenv("XINGCHI_CODEX_UA")
+            or f"codex_cli_rs/{CODEX_CLIENT_VERSION} "
+               "(Windows 10.0.26200; x86_64) vscode").strip()
 CODEX_HEADERS = {
     "User-Agent": CODEX_UA,
     "originator": "codex_cli_rs",

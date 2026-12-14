@@ -440,6 +440,33 @@ def _is_relay_failure_body(body: str) -> bool:
 
 
 
+#: 站点中继「请求回环」拒单（2026-12-13 现场，用户截图）：
+#:
+#:     loop detected: request looped back from upstream ext-channel#26(zoowyoo.xyz)
+#:
+#: 这是**站点自己的通道路由**把请求又转回同一个入口（A→B→A），既不是账号坏了，
+#: 也不是模型或请求体有问题 —— 换一条通道（换一个号）通常立刻就好。
+#:
+#: 但它原来的下场很重：code 是站点自造的陌生值，既不在 `_RETRYABLE_FIRST_EVENTS`
+#: 里、也不含 `upstream_error` 字样，于是 `_first_event_retryable()` 判 False，
+#: 首块就被原样转给客户端 —— Codex 直接把整轮任务判死（「用了半天突然断了」）。
+#: 更糟的是它偶尔以 HTTP 4xx 的形式回，只会按 `MAX_ATTEMPTS=3` 换 3 个号，
+#: 刚好 3 个号都落在坏通道上就照样断。
+#:
+#: 所以这里把它单列成一类「可换号重试的中继故障」，并给它比别的错误更宽的
+#: 重试预算（`LOOP_RETRIES`）：账号、模型、账单都不动。
+_LOOP_MARKERS = (
+    "loop detected", "looped back", "loop_detected", "upstream loop",
+    "request looped", "ext-channel", "回环",
+)
+
+
+def _is_loop_text(*values) -> bool:
+    """原文里出现「回环」特征就算。code 是站点自造的，只能看文案。"""
+    low = " ".join(str(value or "") for value in values).lower()
+    return any(marker in low for marker in _LOOP_MARKERS)
+
+
 def _schedule_model_resync() -> None:
     """上游说「没这个模型」时，后台把星驰的模型清单重同步一次。
 
@@ -3047,7 +3074,16 @@ _RETRYABLE_FIRST_EVENTS = frozenset({
     "upstream_stream_read_error", "upstream_error", "upstream_transport_error",
     "upstream_incomplete_stream", "stream_timeout", "rate_limit_exceeded",
     "server_error", "overloaded", "internal_error",
+    # 站点通道路由回环（`_LOOP_MARKERS`）。换号 = 换通道，通常立刻就好。
+    "upstream_loop",
 })
+
+#: 回环失败额外允许的换号次数（在 `MAX_ATTEMPTS` 之上再加）。
+#:
+#: 站点一个分组里可能同时挂着几条坏通道，`MAX_ATTEMPTS=3` 很容易刚好全撞上。
+#: 回环对账号零伤害，多试几个号是纯收益；给到 5 次额外预算，客户端那边就是
+#: 「卡一下接着跑」而不是「任务直接死」。
+LOOP_RETRIES = 5
 
 
 def _first_event_failure(chunk: bytes) -> str:
@@ -3080,13 +3116,41 @@ def _first_event_failure(chunk: bytes) -> str:
             error = response.get("error") if isinstance(response, dict) else None
         if not isinstance(error, dict):
             error = {}
-        return str(error.get("code") or error.get("type") or kind)
+        code = str(error.get("code") or error.get("type") or kind)
+        if _is_loop_text(code, error.get("message"), payload):
+            # 回环的 code 是站点自造的陌生值（也可能是 `upstream_error`），
+            # 只有原文能认出来。归一成固定 code，让重试预算能按类识别。
+            return "upstream_loop"
+        return code
     return ""
 
 
 def _first_event_retryable(code: str) -> bool:
     """首块失败是不是「换个号可能就好了」。"""
     return str(code or "").strip().lower() in _RETRYABLE_FIRST_EVENTS
+
+
+def _first_event_detail(chunk: bytes, limit: int = 160) -> str:
+    """把首块里失败事件的 `message` 抠出来，用在日志与最终报错文案里。"""
+    if not chunk:
+        return ""
+    for line in chunk.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:].strip())
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        error = event.get("error")
+        if not isinstance(error, dict):
+            response = event.get("response")
+            error = response.get("error") if isinstance(response, dict) else None
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:limit]
+    return ""
 
 
 def _has_complete_data_line(chunk: bytes) -> bool:
@@ -3136,8 +3200,70 @@ def content_gate_seconds() -> float:
     return value if 5.0 <= value <= CONTENT_GATE_MAX else CONTENT_GATE_DEFAULT
 
 
+_CONTENT_EVENT_TYPES = frozenset({
+    "response.output_item.added", "response.content_part.added",
+    "response.output_text.delta", "response.refusal.delta",
+    "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+    "response.function_call_arguments.delta", "response.output_item.done",
+    "response.completed", "response.incomplete",
+})
+_FAILURE_EVENT_TYPES = frozenset({"error", "response.failed"})
+
+
+def _stream_prefix_state(buffered: bytes) -> str:
+    """首块缓冲「成形到哪一步」：`""` / `"content"` / `"failure"`。
+
+    只认完整的 `data:` 行；半截 JSON 一律当还没成形。
+    """
+    if not buffered:
+        return ""
+    state = ""
+    for line in buffered.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("type") or "")
+        if kind in _FAILURE_EVENT_TYPES:
+            return "failure"
+        if kind in _CONTENT_EVENT_TYPES:
+            state = "content"
+    return state
+
+
+#: 首块只有 `response.created` / `in_progress` 时，再多等这么一小会儿。
+#:
+#: 站点把失败事件紧跟在 created 后面发（两个 TCP 段各一条）时，按「首条 data 行」
+#: 收手就只拿到 created，失败会留给 `_relay` 原样转给客户端 —— 客户端那边就是
+#: 「任务被打断」。多等一小段能把这条失败一起收进 prefetch，换号重试对客户端透明。
+#: 上限只有 2 秒：等不到内容就照常返回，绝不为了它拖慢正常请求。
+FIRST_EVENT_GUARD_ENV = "XINGCHI_FIRST_EVENT_GUARD_SECONDS"
+FIRST_EVENT_GUARD_DEFAULT = 2.0
+
+
+def first_event_guard_seconds() -> float:
+    raw = (os.environ.get(FIRST_EVENT_GUARD_ENV) or "").strip()
+    if not raw:
+        return FIRST_EVENT_GUARD_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return FIRST_EVENT_GUARD_DEFAULT
+    if value <= 0:
+        return 0.0            # 显式 0 = 关闭（老行为）
+    return min(value, 10.0)
+
+
 async def _peek_first_content(resp, *, observation=None):
-    """读到**第一条完整的 data 事件**为止，最多等 `content_gate_seconds()` 秒。
+    """读到**第一条完整 data 事件**为止，最多等 `content_gate_seconds()` 秒。
 
     返回值与 `_peek_first_byte` 一致：`b""` = 闸门关闭；`None` = 等不到内容
     （调用方换号）；bytes = 累积的原始字节（原样交给 `_relay(prefetch=...)`）。
@@ -3147,15 +3273,22 @@ async def _peek_first_content(resp, *, observation=None):
         return b""
     deadline = time.monotonic() + limit
     buffered = b""
+    grace_deadline = 0.0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if grace_deadline:
+                # 已经拿到响应头（created/in_progress），只是没等到内容：
+                # 按正常路径交给 `_relay`，不要判失败。
+                return buffered
             observe.safe(observation, "content_gate_timeout", limit, len(buffered))
             return None
         try:
             chunk = await asyncio.wait_for(asyncio.to_thread(_read_some, resp),
                                            timeout=remaining)
         except asyncio.TimeoutError:
+            if grace_deadline:
+                return buffered
             observe.safe(observation, "content_gate_timeout", limit, len(buffered))
             return None
         except Exception:  # noqa: BLE001 - 读失败等同于没拿到内容
@@ -3165,8 +3298,18 @@ async def _peek_first_content(resp, *, observation=None):
             # 上游 EOF：已经收到什么就交给 `_relay` 走正常收尾路径。
             return buffered
         buffered += chunk
-        if _has_complete_data_line(buffered):
+        if not _has_complete_data_line(buffered):
+            continue
+        state = _stream_prefix_state(buffered)
+        if state:
+            # 已经在出内容，或已经是失败终态：prefetch 到此为止。
             return buffered
+        grace = first_event_guard_seconds()
+        if grace <= 0:
+            return buffered
+        # 只有 created / in_progress：多等一小段，把紧跟其后的失败事件收进来。
+        grace_deadline = time.monotonic() + grace
+        deadline = min(deadline, grace_deadline)
 
 
 async def _peek_first_byte(resp, *, observation=None):
@@ -3579,7 +3722,13 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         return _err(status, code, message, typ=typ, param=param)
 
     try:
-        for attempt in range(MAX_ATTEMPTS):
+        # `attempt` 在循环体里是 **1-based**：`attempt_cap` 直接读作「最多试到第几个号」。
+        # 默认上限 MAX_ATTEMPTS；只有 `upstream_loop` 会把上限往上抬（见 LOOP_RETRIES），
+        # 因为回环坏的是站点通道、不是账号，多换几个号是纯收益。
+        attempt = 0
+        attempt_cap = MAX_ATTEMPTS
+        while attempt < attempt_cap:
+            attempt += 1
             resp, source_closed = None, False
             prefetch = b""
             acc, info, lease = await _thread_result(
@@ -3676,12 +3825,26 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     last_error = first_fault
                     observe.safe(observation, "first_event_failed", first_fault,
                                  first_byte_failures)
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 2,
-                                         first_fault)
+                    # 回环不是「这个号坏了」而是「这条通道坏了」：冷却只给 1 分钟，
+                    # 把预算留给「换号再试」，别让一次通道抖动把整轮任务判死。
+                    await _thread_result(
+                        _account_action, xaccounts.cooldown, acc,
+                        1 if first_fault == "upstream_loop" else 2, first_fault)
                     release()
                     await close_owned()
                     logger.warning("星驰首块即失败 %s，换号重试第 %d 次 account=%s",
                                    first_fault, first_byte_failures, acc.id)
+                    if first_fault == "upstream_loop":
+                        attempt_cap = max(attempt_cap, min(
+                            MAX_ATTEMPTS + LOOP_RETRIES, attempt + LOOP_RETRIES))
+                        if attempt < attempt_cap:
+                            await asyncio.sleep(0.2)
+                            continue
+                        return failed(502, "upstream_loop",
+                                      "站点通道路由回环（%s），已连续换 %d 个号重试仍未恢复："
+                                      "这是上游通道问题，账号没有被封，稍后重发即可。"
+                                      % (_first_event_detail(prefetch) or "loop detected",
+                                         len(tried)))
                     if first_byte_failures > FIRST_BYTE_RETRIES:
                         return failed(502, first_fault,
                                       "上游在返回首块时即失败（%s），已换 %d 个号重试"
@@ -3739,6 +3902,25 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 顺手把模型清单重同步一次：下次请求就能在控制台上看到新模型。
                     _schedule_model_resync()
                     return failed(404, "model_not_available", message, error=detail)
+                if _is_loop_text(exc.body):
+                    # 站点通道路由回环：坏的是「那条通道」，不是这个号。
+                    # 换成另一个号（=另一条通道）通常立刻就好，所以给很短的冷却 +
+                    # 更宽的重试预算，让客户端表现为「卡一下接着跑」而不是「任务直接死」。
+                    logger.warning("星驰上游回环 status=%s account=%s，换号重试：%s",
+                                   exc.status, acc.id, str(exc.body)[:200])
+                    await _thread_result(_account_action, xaccounts.cooldown, acc, 1,
+                                         "upstream_loop")
+                    release()
+                    attempt_cap = max(attempt_cap, min(MAX_ATTEMPTS + LOOP_RETRIES,
+                                                       attempt + LOOP_RETRIES))
+                    if attempt < attempt_cap:
+                        await asyncio.sleep(0.2)
+                        continue
+                    return failed(502, "upstream_loop",
+                                  "站点通道路由回环（%s），已换 %d 个号重试仍未恢复："
+                                  "这是上游通道问题，账号没有被封，稍后重发即可。"
+                                  % (str(_http_upstream_error(exc.body).get("message")
+                                         or "")[:120], len(tried)))
                 if exc.status < 500 and _is_relay_failure_body(exc.body):
                     # 站点自己的中继坏了（它 → OpenAI 那一段），不是我们的请求
                     # 有问题，也不是这个号废了：换一个号（另一条通道）通常是纯收益。
@@ -3747,7 +3929,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     await _thread_result(_account_action, xaccounts.cooldown, acc, 10,
                                          "upstream_relay_failed")
                     release()
-                    if attempt < MAX_ATTEMPTS - 1:
+                    if attempt < attempt_cap:
                         continue
                     detail = _http_upstream_error(exc.body)
                     detail["code"] = "upstream_relay_failed"
@@ -3756,15 +3938,29 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                                   % (len(tried), str(detail.get("message") or "")[:120]),
                                   error=detail)
                 release()
-                if _retryable_preopen_503(exc) and attempt < MAX_ATTEMPTS - 1:
+                if _retryable_preopen_503(exc) and attempt < attempt_cap:
                     # A temporary 503 does not invalidate the account. Release
                     # before waiting, then recheck the same trusted candidate
                     # pool and hard caps through normal atomic selection.
                     tried.discard(acc.id)
-                    await asyncio.sleep(_PREOPEN_503_DELAYS[attempt])
+                    await asyncio.sleep(_PREOPEN_503_DELAYS[
+                        min(attempt - 1, len(_PREOPEN_503_DELAYS) - 1)])
                     continue
-                if exc.status == 400 and "client_not_allowed" in exc.body:
-                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                if exc.status in (400, 403) and "client_not_allowed" in exc.body:
+                    # 站点 2026-12-13 起把这条从 400 改成 403，并且只认最新版
+                    # 官方客户端的 UA。它不是「这个号坏了」——换号、冷却、删号
+                    # 全都没用，只有把指纹版本调上去。所以这里既不重试也不冷却，
+                    # 直接把「改哪个环境变量」告诉调用方。
+                    logger.error(
+                        "星驰上游拒绝客户端指纹（client_not_allowed）：UA 版本落后于站点要求。"
+                        "调 XINGCHI_CODEX_CLIENT_VERSION（当前 %s）后重启；"
+                        "上游原文：%s",
+                        client.CODEX_CLIENT_VERSION, str(exc.body)[:160])
+                    return failed(
+                        403, "client_not_allowed",
+                        "上游要求最新版官方客户端指纹（当前 UA 版本 %s 已被判定为旧版/伪装版）。"
+                        "调大 XINGCHI_CODEX_CLIENT_VERSION 并重启服务即可，不需要删号重建。"
+                        % client.CODEX_CLIENT_VERSION)
                 return failed(exc.status if exc.status >= 400 else 502,
                               "upstream_error", "upstream error", error=_http_upstream_error(exc.body))
             except CompactionBlocked as exc:

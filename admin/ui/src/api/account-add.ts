@@ -386,6 +386,31 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
     fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },
   },
+  // LobsterAI（有道龙虾）：浏览器授权。
+  //
+  // 回调地址必须落在网关根路径 `/auth/callback` —— 门户前端的校验把
+  // protocol/host/path 全写死了（`http://127.0.0.1:<port>/auth/callback`），
+  // 挂到 `/api/lobsterai/auth/callback` 上会被判成非法回调，前端改走
+  // `lobsterai://` 深链（浏览器里没人接），表现为「登录成功但一条 code 都没收到」。
+  //
+  // 浏览器里已登录过有道时点一下就完成，不用回客户端再登一次；
+  // 服务端拿到 code 后会顺手把凭证写回本机客户端（auto_inject）。
+  lobsterai: {
+    kind: 'browser',
+    begin: { path: '/api/lobsterai/auth/start' },
+    poll: {
+      path: '/api/lobsterai/auth/status',
+      query: (session) => ({
+        state: String(session.state || session.session || session.auth_id || ''),
+      }),
+    },
+    // 网关不在本机（回调打不回来）时：把浏览器地址栏整段粘过来，后端会自己取 code。
+    fallback: {
+      kind: 'callback',
+      path: '/api/lobsterai/auth/exchange',
+      body: (form) => ({ code: form.value.trim() }),
+    },
+  },
 }
 
 /** 平台 id 归一：trae-cn → trae（授权流程按落库平台登记）。 */

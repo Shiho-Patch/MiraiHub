@@ -17,14 +17,14 @@ import httpx
 from converter import (BACKEND, CredentialError, CredentialManager,  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
                        normalize_enterprise_id)
 
-#: 项目根加入 sys.path，便于导入根目录的 wb_install（与 converter 同级）。
+#: 项目根加入 sys.path，便于导入根目录的 `converter`（与 admin 包同级）。
 #: admin 包可能在 `uvicorn admin.server:app` 下被导入，此时根目录不一定在
 #: sys.path 里，所以显式补一次。
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wb_install import WB  # noqa: E402  安装位置 / 版本号 / 风控配置自动发现
+from admin.platform.workbuddy.core.wb_install import WB  # noqa: E402  安装位置 / 版本号 / 风控配置自动发现
 from admin import client_profile as cprofile  # noqa: E402  客户端参数档案（可后台配置/同步）
 
 # ---------------------------------------------------------------------------

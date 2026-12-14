@@ -55,11 +55,6 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 
-#: 项目根加入 sys.path，便于导入根目录的 wb_install
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
-
 #: SystemSetting 里的键名
 PROFILE_KEY = "client_profile"          # 档案本体（JSON 字符串）
 SOURCE_KEY = "client_profile_source"    # auto | saved
@@ -177,9 +172,9 @@ def _snapshot_package() -> dict:
     """
     out: dict[str, Any] = {}
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
     except Exception as e:
-        _logger.debug("wb_install 不可用，跳过客户端探测：%s", e)
+        _logger.debug("安装目录发现模块不可用，跳过客户端探测：%s", e)
         return out
 
     try:
@@ -871,7 +866,7 @@ def _probe_node_version_once() -> str:
     if sys.platform != "win32" or os.getenv("WORKBUDDY_SKIP_NODE_PROBE"):
         return ""
     try:
-        from wb_install import WB, find_app_exe
+        from admin.platform.workbuddy.core.wb_install import WB, find_app_exe
         exe = find_app_exe(WB.install_dir())
         if exe is None:
             return ""

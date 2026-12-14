@@ -783,7 +783,19 @@ _HARD_CREDIT_MARKERS = [
     "not enough credit",
     "积分不足", "额度不足", "余额不足", "积分用完", "额度用尽", "没有积分",
 ]
-_SESSION_DEAD_MARKERS = ["Offline user session not found", "12153", "session not found", "invalid session"]
+#: 「登录态在服务端已经不存在」的信号。命中即终态，重试没有意义。
+#:
+#: `invalid_grant` / `refresh token revoked` 这组是 2026-12 补的（issue #296）：
+#: 上游吊销 refreshToken 时回的就是这句话，而此前它落在分类器的
+#: `transport` 兜底里 —— 于是**最常见的死法既不计 `session_dead_fails`、
+#: 也不写 `cool_kind`**，`_try_jar_relogin` 永远不会被触发，表现就是
+#: 「401 还是 401，自动重登从来没跑过」。
+#: 精确分层见 `_classify_error` 里的 refresh 分支与
+#: `admin.upstream_errors.refresh_dead_kind`。
+_SESSION_DEAD_MARKERS = [
+    "Offline user session not found", "12153", "session not found", "invalid session",
+    "invalid_grant", "refresh token revoked", "token revoked", "refresh token failed",
+]
 
 #: 账号级授权/配额故障：不是余额问题，也不是限流，而是「这个号当前不允许调」。
 #:   * 11140 "request illegal" —— 账号级授权风控；
@@ -1212,6 +1224,9 @@ def _classify_error(status: int, body: str) -> str:
 
     分层顺序**很重要**，每层都要先于「更宽泛」的层判定：
       1. 11102 模型不存在 —— 明确业务码优先于 HTTP 状态。
+      1.5. refresh 失败的死法（issue #296）—— 「RT 被吊销」必须落到
+          `session_dead`，否则 jar 重登 / 连续计数 / 禁用整条链都不会触发；
+          而「边缘 401」只是通道异常，不能据此判账号死刑。
       2. session 死亡（12153）—— 终态，需要人工重登。它可能与 "rate limit"
          文案混排，若被 429 先判会误当软冷却，让死号留在池里反复被选中。
       3. 账号级授权故障（11140/14017）—— 常带 429 状态码，必须先于限流判定。
@@ -1257,6 +1272,31 @@ def _classify_error(status: int, body: str) -> str:
     for m in _MODEL_BLOCK_MARKERS:
         if status in (400, 404) and m in body_l:
             return "model_block"
+
+    # 1.5 refresh 失败的**死法分层**（issue #296 / 参考实现 verify.go）。
+    #
+    # 上游用一个 12153 信封把三种完全不同的情况糊在一起，而 `_refresh()`
+    # 抛出来的只是一句 `刷新 token 失败：<msg>` —— 没有 HTTP 状态码、也常常
+    # 没有 12153 这几个字。此前这类文本一路落到函数末尾的 `transport` 兜底，
+    # 于是「RT 已被上游吊销」这个**最常见的死法**既不计数也不写 `cool_kind`，
+    # `if kind == "session_dead"` 那段（jar 重登 / 连续计数 / 禁用）永远进不去。
+    #
+    # 分层依据 `upstream_errors._DEAD_KINDS`：
+    #   revoked / expired / invalid_grant / 12153 → RT 真死，只能重登；
+    #   gateway401                                → 边缘（APISIX/openresty）把刷新
+    #                                               请求一起拦了，**不能**据此判死，
+    #                                               按共享通道异常记录即可。
+    #
+    # 只对「刷新失败」的文本生效（`refresh` 出现在原文里），不碰普通对话错误：
+    # 对话侧的死活由真实 401 决定，那是权威信号，不该被一句话术改写。
+    # 这段**不再用 `code` 把关**：`_json_code` 会从 "401 Authorization Required"
+    # 里抠出 401，若因此跳过本段，边缘拦截就又会被当成账号死刑。
+    if "refresh" in body_l:
+        dead_kind = upstream_errors.refresh_dead_kind(body)
+        if dead_kind in ("revoked", "expired", "invalid_grant", "12153"):
+            return "session_dead"
+        if dead_kind == "gateway401":
+            return "upstream_auth_anomaly"
 
     # 2. session 死亡（终态，连续计数后才禁用）
     if code in ('401', '402', '3004', '12153'):

@@ -7,7 +7,7 @@
 
 注意检索范围：asar 的**数据区**。标记为 unpacked 的文件（如 `cli/product.json`、
 `cli/dist/codebuddy.js`）正文不在 asar 里，而在旁边的 `app.asar.unpacked/`，
-对它们请直接用普通 grep / 或 `wb_asar.py read`。
+对它们请直接用普通 grep / 或 `python -m admin.platform.workbuddy.core.wb_asar read`。
 
 用法:
     python scripts/asar_grep.py "wbx_design_canvas_task_create" --before 800 --after 2500 --max 3
@@ -24,8 +24,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from wb_asar import Asar  # noqa: E402
-from wb_install import WB  # noqa: E402
+from admin.platform.workbuddy.core.wb_asar import Asar  # noqa: E402
+from admin.platform.workbuddy.core.wb_install import WB  # noqa: E402
 
 try:  # Windows 控制台默认 GBK，会把替换字符打崩
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

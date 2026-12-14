@@ -1111,7 +1111,8 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                  error_kind: str = "", client_ip: str = "", use_case: str = "",
                  seq: int = 0, ttfb_ms: int | None = None,
                  latency_ms: int | None = None, reasoning_effort: str = "",
-                 deduct: bool = True, charge_key: bool | None = None) -> int | None:
+                 deduct: bool = True, charge_key: bool | None = None,
+                 diagnostic: dict | None = None) -> int | None:
     """写一条带 `platform` 的用量日志，并扣 Key/账号额度。
 
     这是「用量日志里看不到 Qoder/Loomy」的直接修复点：两个网关以前根本没写。
@@ -1198,7 +1199,14 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                        client_ip=client_ip or "", use_case=use_case or "",
                        reasoning_effort=reasoning_effort or "",
                        seq=seq, ttfb_ms=ttfb_ms, latency_ms=latency_ms,
-                       error_kind=error_kind or "")
+                       error_kind=error_kind or "",
+                       # 请求级诊断（finish_reason / 是否只有思考链 / 是否流式）。
+                       # 为什么必须留痕：上游偶发「思考完就 stop、没有正文」，
+                       # 客户端会自动重试 —— 日志里两次调用都成功、都扣了额度，
+                       # 看不出是「一次空回 + 一次重试」。有了这几项，
+                       # 「为什么这条 0 缓存命中」能一眼回答。
+                       diagnostic_json=(json.dumps(diagnostic, ensure_ascii=False)
+                                        if diagnostic else None))
         db.add(log)
         db.commit()
         # **平台链路也要把请求详情挂到这条账上**。

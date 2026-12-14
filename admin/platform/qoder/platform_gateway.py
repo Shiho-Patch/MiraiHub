@@ -185,7 +185,20 @@ class QoderAccountOps:
             raise ValueError("账号不存在")
         result = qoder_accounts.sync_quota(db, account)
         if not result.get("ok"):
-            return {"ok": False, "error": result.get("error")}
+            # 透传 `kind` / `need_login` / `retryable`：上层靠它分
+            # 「稍后再刷」与「这个号要重新登录」。
+            #
+            # 原来只回 `{"ok": False, "error": <嵌套 dict>}`，调用方拿不到分类，
+            # `post_login` 只能把整个 dict 当异常消息抛出 —— 于是 401 也进了
+            # ERROR + traceback，账号还被记成 failed（2026-12-14 现场）。
+            message = str(result.get("message") or result.get("error") or "额度刷新失败")
+            out = {"ok": False, "error": message, "message": message}
+            for key in ("kind", "status", "code", "need_login", "retryable", "detail"):
+                if key in result:
+                    out[key] = result[key]
+            out.setdefault("need_login", False)
+            out.setdefault("retryable", False)
+            return out
         return {"ok": True, "balance_remain": result["remain"],
                 "balance_total": result["total"],
                 "user_quota": result.get("user_quota"),

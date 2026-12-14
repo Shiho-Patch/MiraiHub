@@ -145,15 +145,23 @@ class MarvisAccountOps:
         return {"supported": False, "summary": "腾讯 Marvis 不做客户端注入"}
 
     def export(self, db, ids=None):
+        from admin.platform.marvis.core import uskey as _uskey
         rows = marvis_accounts.accounts_for(db, self.realm)
         if ids:
             wanted = {int(i) for i in ids}
             rows = [r for r in rows if r.id in wanted]
+        def _qimei(account):
+            try:
+                return _uskey.table_device(
+                    _uskey.account_key_of(marvis_accounts.credentials_of(account)))
+            except Exception:  # noqa: BLE001
+                return ""
         return {"format": "backup", "platform": "marvis",
                 "accounts": [{
                     "id": a.id, "name": a.name, "uid": a.uid,
                     "realm": marvis_accounts.realm_of(a),
                     "token": marvis_accounts.token_of(marvis_accounts.credentials_of(a)),
+                    "qimei36": _qimei(a),
                 } for a in rows]}
 
 

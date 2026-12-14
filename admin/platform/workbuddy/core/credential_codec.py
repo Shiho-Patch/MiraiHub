@@ -72,7 +72,7 @@ def _workbuddy_executable(install) -> Path | None:
     `electron_browser_workbuddy_storage` 绑定，密钥那一步会超时。
     旧版（只有 `WorkBuddy.exe` / `WorkBuddyAI.exe`）仍然覆盖。
     """
-    from wb_install import find_app_exe
+    from admin.platform.workbuddy.core.wb_install import find_app_exe
 
     return find_app_exe(install)
 
@@ -94,7 +94,7 @@ def _local_key() -> tuple[str, bytes]:
             raise CredentialDecodeError('凭证加密运行配置无效，请管理员重新配置官方客户端加密能力') from None
     if os.name != 'nt' or os.getenv('WORKBUDDY_ANDROID') == '1':
         raise CredentialDecodeError('未配置官方客户端加密能力，请管理员配置 WORKBUDDY_CREDENTIAL_KEY_FILE；也可使用明文备份或手机号授权登录')
-    from wb_install import WB
+    from admin.platform.workbuddy.core.wb_install import WB
     executable = _workbuddy_executable(WB.install_dir())
     if executable is None:
         raise CredentialDecodeError(

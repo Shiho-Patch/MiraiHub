@@ -121,7 +121,7 @@ def get_device_token(force: bool = False) -> str | None:
     # 下发给 helper，避免 Node 侧再扫一遍盘符；同时让 helper 报的版本号
     # 与本机真实客户端一致（而不是 helper 里的兜底默认值）。
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         inst = WB.install_dir()
         if inst and not env.get("WORKBUDDY_INSTALL_DIR"):
             env["WORKBUDDY_INSTALL_DIR"] = str(inst)

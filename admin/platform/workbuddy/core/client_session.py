@@ -174,7 +174,7 @@ def _start_client() -> bool:
     只会拿到原生启动器（或干脆不存在）（#191）。
     """
     try:
-        from wb_install import WB, find_app_exe
+        from admin.platform.workbuddy.core.wb_install import WB, find_app_exe
 
         exe = find_app_exe(WB.install_dir())
         if exe is None or not exe.is_file():

@@ -355,6 +355,53 @@ class Settings:
     KEEPALIVE_ENABLED = os.getenv("ADMIN_KEEPALIVE_ENABLED", "1") != "0"
     #: 保活/批量任务里账号之间的最小间隔（秒），避免批量请求被识别为机器行为。
     KEEPALIVE_ACCOUNT_GAP = float(os.getenv("ADMIN_KEEPALIVE_ACCOUNT_GAP", "0.8"))
+
+    # ---------- 保活节奏：轮换 vs 探活（issue #296） ----------
+    #
+    # 为什么要把「轮换」和「探活」拆开：
+    #
+    #   原实现每轮无条件 `_refresh()`。默认 240 分钟一轮 → **每号每天 6 次**
+    #   refreshToken 轮换；而官方客户端是按 ~24 小时固定节奏刷的。多出来的
+    #   那几次既不延长任何有效期，又给「同一出口 IP 上一批号整齐轮换」这个
+    #   时间形状添了 6 倍样本。issue #296 里 12 个号同一分钟登录、同一天被
+    #   一起清退，时间相关性正是最容易被聚类的信号。
+    #
+    #   参考实现（workbuddy2api-panel）用 `KeepaliveRefreshWindow` 做同一件事：
+    #   排程到点只刷「剩余寿命 ≤ 7 天」的号。这里换成时间维度，语义等价：
+    #   **至少隔 N 小时才轮换一次，中间的轮次只做可信探针**
+    #   （`fetch_balance` / 账号信息）—— 同样打上游、同样让会话保持活跃，
+    #   但不动 refreshToken。手动「立即保活」永远轮换，不受节流影响。
+    #: 两次真正轮换之间的最小间隔（小时）。0 = 每轮都轮换（旧行为）。
+    KEEPALIVE_ROTATE_MIN_HOURS = float(os.getenv("ADMIN_KEEPALIVE_ROTATE_MIN_HOURS", "12"))
+
+    #: 保活账号级摊开窗口（分钟）。0 = 关闭（按 id 顺序连续跑）。
+    #:
+    #: 为什么默认 20 而不是 0：全池按 id 秒级排过去，在上游看是一条单调递增
+    #: 的突发（1000 号 × 0.8s ≈ 13 分钟、每天 6 轮，每个号都在同一相对位置）。
+    #: 摊开之后各号落在窗口内自己的哈希偏移上，跨天换位。算法与参考实现的
+    #: `scheduler/spread.go` 同构，见 `admin/keepalive_spread.py`。
+    #:
+    #: 注意窗口是**真的在调度线程里等**（本仓库的任务派发是单线程顺序执行），
+    #: 所以别设成几小时：那会把同轮其它定时任务一起拖住。20 分钟是
+    #: 「散得开」与「不堵住签到/余额」之间的折中；池子几千号就调到 60。
+    KEEPALIVE_SPREAD_MINUTES = int(os.getenv("ADMIN_KEEPALIVE_SPREAD_MINUTES", "20"))
+
+    #: 摊开时同批账号的最小间距（秒）。0 = 只做随机，不保证间距。
+    KEEPALIVE_SPREAD_MIN_GAP_SECONDS = int(
+        os.getenv("ADMIN_KEEPALIVE_SPREAD_MIN_GAP_SECONDS", "30"))
+
+    #: jar（登录 cookie）探活的最小间隔（小时）。0 = 每轮都探。
+    #:
+    #: jar 只有被用到才知道死没死。定期让授权链跑一遍，既验证「还能不能自动
+    #: 重登」，也把服务端滚动过的会话 cookie 回存 —— 这才是「jar 保活」的实际
+    #: 内容。不做这件事的后果是：jar 只在救火时被翻出来一次，而那时它已经死了。
+    JAR_PROBE_MIN_HOURS = float(os.getenv("ADMIN_JAR_PROBE_MIN_HOURS", "12"))
+
+    #: jar 重登任务的摊开窗口（分钟）。0 = 关闭。
+    #:
+    #: 同样是在调度线程里等，别设太大：jar 任务本身一轮可能要好几分钟
+    #: （每个号一次授权链），再叠几十分钟摊开会把同轮其它任务推后。
+    JAR_PROBE_SPREAD_MINUTES = int(os.getenv("ADMIN_JAR_PROBE_SPREAD_MINUTES", "15"))
     #: 续期窗口兜底刷新（秒）。0 表示关闭这个兜底。
     #:
     #: 存在理由：保活是「每天一个整点」的预设节奏，只要那一刻服务不在线
