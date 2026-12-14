@@ -241,4 +241,35 @@ describe('KeysPage 分组候选刷新', () => {
     expect(groupOption(addedGroup.id)?.disabled).toBe(false)
     expect(document.body.textContent).not.toContain('分组 / 平台 / 账号候选加载失败')
   })
+
+  /* issue #193：「模型分组」下拉只剩「不限制」，界面上没有任何出口 ——
+     用户只能猜「分组要先建」。这里锁两件事：空列表要有解释 + 入口，
+     有分组但全部失效时要说清原因，而不是静默给一个空下拉。 */
+  it('没有任何分组时给出原因与「去分组管理」入口', async () => {
+    listGroups.mockResolvedValue({ items: [] })
+    await mountPage()
+    await openDrawer('create')
+    expect(document.body.textContent).toContain('还没有模型分组')
+
+    const go = Array.from(document.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === '去分组管理')
+    expect(go).toBeTruthy()
+    go!.click()
+    await settle()
+    expect(router.currentRoute.value.path).toBe('/groups')
+  })
+
+  it('分组全部失效时说明原因，并允许重新加载候选', async () => {
+    listGroups.mockResolvedValue({ items: [{ ...originalGroup, effective_count: 0 }] })
+    await mountPage()
+    await openDrawer('create')
+    expect(document.body.textContent).toContain('现有分组里都没有「已启用的模型」')
+
+    const reload = Array.from(document.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === '重新加载')
+    expect(reload).toBeTruthy()
+    reload!.click()
+    await settle()
+    expect(listGroups).toHaveBeenCalledTimes(2)
+  })
 })

@@ -208,6 +208,20 @@ const groupOptions = computed(() => [
     }
   }),
 ])
+/**
+ * 一条分组都没有：这个下拉只剩「不限制」，用户不知道分组要先创建（issue #193）。
+ * 加载失败时不提示 —— 那时 ErrorBlock 已经给了「重新加载」，再叠一句是噪音。
+ */
+const groupsEmpty = computed(() => !auxFailures.value.groups && groups.value.length === 0)
+/** 有分组，但每个分组都没有「已启用的模型」：绑上去等于把 Key 变成不能用。 */
+const groupsAllEmpty = computed(
+  () => groups.value.length > 0 && groups.value.every((group) => group.effective_count === 0),
+)
+const groupFieldHint = computed(() => {
+  if (groupsEmpty.value) return t('page.keys.form.groupEmpty')
+  if (groupsAllEmpty.value) return t('page.keys.form.groupAllEmpty')
+  return t('page.keys.form.groupHint')
+})
 const platformOptionsForForm = computed(() => [
   { label: t('page.keys.platformOption.none'), value: '' },
   ...platforms.value.map((item) => ({ label: item.label, value: item.storage })),
@@ -383,6 +397,16 @@ async function reloadAux(): Promise<void> {
   if (auxLoading.value) return
   auxLoaded = false
   await Promise.all([loadGroups(), ensureAuxLoaded()])
+}
+
+/**
+ * 跳到「分组管理」建分组（issue #193）。
+ *
+ * 抽屉**不关**：分组建完回来点一下「重新加载」，或者重新打开抽屉，
+ * 就会重新取一次候选。留着抽屉，用户刚才填的名称 / 备注不会丢。
+ */
+function goGroups(): void {
+  void router.push('/groups')
 }
 
 /* ------------------------------ 筛选 / 排序 ------------------------------ */
@@ -717,8 +741,13 @@ onBeforeUnmount(() => {
           >
             <NInput v-model:value="draft.name" :placeholder="t('page.keys.form.namePlaceholder')" maxlength="120" clearable />
           </FormField>
-          <FormField :label="t('page.keys.form.group')" :hint="t('page.keys.form.groupHint')">
+          <FormField :label="t('page.keys.form.group')" :hint="groupFieldHint">
             <NSelect v-model:value="draft.groupId" :options="groupOptions" />
+            <!-- 没有可选项时给出**出口**：不许留下一片空白让人以为功能坏了（issue #193） -->
+            <div v-if="groupsEmpty || groupsAllEmpty" class="keys-form__inline">
+              <Btn variant="default" @click="goGroups">{{ t('page.keys.form.groupManage') }}</Btn>
+              <Btn variant="default" @click="reloadAux">{{ t('page.keys.form.reload') }}</Btn>
+            </div>
           </FormField>
           <FormField :label="t('page.keys.form.note')">
             <NInput
