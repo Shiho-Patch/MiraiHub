@@ -134,6 +134,11 @@ def _pick(db, request, key, model: str, realm: str, exclude: set[int]):
 
 
 def _cool_seconds(kind: str) -> int:
+    if kind == "restricted":
+        # 账号受限是 24 小时级别的窗口（实测 TEMP_RESTRICTED 到次日同一时刻）。
+        # 冷却 1 小时足够把它挪出候选集；真到期前再撞一次也只是白花一次请求，
+        # 不像 15 分钟那样每小时撞四回。
+        return 3600
     if kind in ("auth", "quota_exceeded"):
         return 900
     if kind == "rate_limit":

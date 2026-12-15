@@ -34,10 +34,43 @@ LobsterAI 是有道「龙虾」助手（DSH 二开，Electron 2026.12.11）。�
 
 有道侧按 `User-Agent` + `version` + `uuid` 做设备归因与风控分桶。缺 `version`
 不影响对话，但 `/api/models/available` 会少返回模型、账号面板口径会漂。
+
+## 官方客户端真正发出去的头（2026-12-15 从客户端反查，不是猜的）
+
+真实请求由 `app.asar` 里的 `OpenClawTokenProxy`（`dist-electron/main.js`）
+用 `net.fetch` 发出，头是这样拼的（`zJt()`）：
+
+    Authorization: Bearer <accessToken>
+    Content-Type: application/json
+    Accept: text/event-stream
+    X-LobsterAI-Client-Capabilities: virtual-models-v1,kimi-k3-agentic-v1,
+        thinking-level-control-v1,upstream-error-details-v1,
+        context-window-selection-v1
+    X-LobsterAI-Client-Version: 2026.12.11
+    traceparent: 00-<32hex traceId>-<16hex spanId>-01
+    x-lobster-session-id: <会话>
+    x-lobster-turn-id: <traceId>
+    x-lobster-user-message: <percent-encoded 用户首问，前 200 字>
+    x-lobster-model-preset: <虚拟模型预设，可选>
+
+`User-Agent` 是 **Electron 默认 UA**（`app.userAgentFallback`，客户端没有覆盖），
+不是 `LobsterAI/x (Windows NT …)` 这种自制串：
+
+    Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)
+    lobsterai/2026.12.11 Chrome/150.0.7871.250 Electron/43.5.0 Safari/537.36
+
+（模板出自 `LobsterAI.exe` 里的
+`Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) %s Chrome/%s Electron/%s
+Safari/537.36`，`%s/%s` = 包名/版本 = `lobsterai/2026.12.11`。）
+
+对话请求**不带 query**（`uuid/userId/version` 只挂在 `/api/models/*` 与
+`/api/user/*` 上）；带上反而是「非客户端」的标记。
 """
 from __future__ import annotations
 
 import os
+import secrets
+import urllib.parse
 
 PLATFORM = "lobsterai"
 
@@ -51,6 +84,25 @@ PROXY_PREFIX = "/api/proxy/v1"
 DEFAULT_CLIENT_VERSION = "2026.12.11"
 #: 来源归因参数（客户端默认走百度分发）
 DEFAULT_KEYFROM = "baidu"
+
+#: 客户端 Chromium 构建号（`LobsterAI.exe` 内 `Chrome/… Electron/…` 字面量）
+CHROME_VERSION = "150.0.7871.250"
+ELECTRON_VERSION = "43.5.0"
+
+#: `X-LobsterAI-Client-Capabilities` 的取值，客户端按构建写死（`JXe`）
+CLIENT_CAPABILITIES = ",".join((
+    "virtual-models-v1",
+    "kimi-k3-agentic-v1",
+    "thinking-level-control-v1",
+    "upstream-error-details-v1",
+    "context-window-selection-v1",
+))
+
+#: 请求体里的客户端选项信封（`applyLobsterAIRequestOptions`，v1）
+REQUEST_OPTIONS_FIELD = "lobsterai_options"
+REQUEST_OPTIONS_VERSION = 1
+#: 客户端认的思考档位（`zDt`）
+THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def client_version() -> str:
@@ -70,8 +122,38 @@ def client_version() -> str:
 
 
 def user_agent() -> str:
-    """客户端 UA。**必须伪装**：默认 `Python-urllib` 会被上游当脚本流量。"""
-    return "LobsterAI/%s (Windows NT 10.0; Win64; x64)" % client_version()
+    """客户端 UA —— **Electron 默认串，一个字都不能改**。
+
+    早期版本发的是 `LobsterAI/2026.12.11 (Windows NT 10.0; Win64; x64)`：那是
+    自己编的，官方客户端从来不发这种串（真实串是 Chromium UA 里嵌
+    `lobsterai/<version>`）。上游只要看 UA 是不是 Chromium 形态，一眼就能分出
+    「客户端」和「脚本」—— 这是最廉价的一条风控特征。
+    """
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) lobsterai/%s Chrome/%s Electron/%s Safari/537.36"
+            % (client_version(), CHROME_VERSION, ELECTRON_VERSION))
+
+
+def new_trace() -> tuple[str, str]:
+    """一次模型调用一组 `(traceId, spanId)`：32 hex / 16 hex。"""
+    return secrets.token_hex(16), secrets.token_hex(8)
+
+
+def traceparent(trace_id: str, span_id: str) -> str:
+    """W3C traceparent，版本位与 flag 位固定 `00` / `01`（同 `BWt`）。"""
+    return "00-%s-%s-01" % (trace_id, span_id)
+
+
+def session_id_of(identity: dict) -> str:
+    """`x-lobster-session-id`：客户端用「dsh:<dshSessionId>」，这里用设备号派生。
+
+    只要**同一个号每次都稳定**即可（它代表一条会话亲和链），不要每次随机 ——
+    每次随机会让上游看到「一台设备开出无数条会话」。
+    """
+    base = str(identity.get("installation_uuid") or "").strip()
+    if not base:
+        return ""
+    return ("dsh:%s" % base)[:128]
 
 
 # ---------------------------------------------------------------------------
@@ -119,22 +201,53 @@ def query_of(data: dict) -> dict:
     }
 
 
-def auth_headers(token: str, *, accept: str = "application/json") -> dict:
-    """统一鉴权头。
+def client_headers(token: str, *, accept: str = "application/json",
+                   trace_id: str = "", span_id: str = "",
+                   session_id: str = "", user_message: str = "",
+                   model_preset: str = "") -> dict:
+    """官方客户端在用的那一套头。
 
-    `Authorization: Bearer <accessToken>`（JWT，不是 `sk-…`）。
-    别加 `x-api-key`：这个上游只认 Bearer，多发的头会被风控当异常客户端。
+    `Authorization` 只认 Bearer（JWT，不是 `sk-…`），**别加 `x-api-key`**。
+
+    三个 `X-LobsterAI-*` / `x-lobster-*` 家族缺一个都不报错，但它们是客户端
+    身份的一部分：真实客户端每次调用都带，反向代理一般一个都不带 —— 这就是
+    「被识别成第三方转接」的主要依据之一。
     """
-    return {
+    headers = {
         "Authorization": "Bearer " + str(token or ""),
         "Accept": accept,
         "Content-Type": "application/json",
         "User-Agent": user_agent(),
+        "X-LobsterAI-Client-Capabilities": CLIENT_CAPABILITIES,
+        "X-LobsterAI-Client-Version": client_version(),
     }
+    if trace_id and span_id:
+        headers["traceparent"] = traceparent(trace_id, span_id)
+    if session_id:
+        headers["x-lobster-session-id"] = session_id
+    if trace_id:
+        headers["x-lobster-turn-id"] = trace_id
+    if user_message:
+        headers["x-lobster-user-message"] = urllib.parse.quote(
+            str(user_message)[:200], safe="")
+    if model_preset:
+        headers["x-lobster-model-preset"] = model_preset
+    return headers
 
 
-def stream_headers(token: str) -> dict:
-    headers = auth_headers(token, accept="text/event-stream")
+def auth_headers(token: str, *, accept: str = "application/json") -> dict:
+    """账号面（`/api/models/*`、`/api/user/*`）的鉴权头。"""
+    return client_headers(token, accept=accept)
+
+
+def stream_headers(token: str, *, trace_id: str = "", span_id: str = "",
+                   session_id: str = "", user_message: str = "",
+                   model_preset: str = "") -> dict:
+    """模型面（`/api/proxy/v1/chat/completions`）的头：多一条 trace 链。"""
+    headers = client_headers(token, accept="text/event-stream",
+                             trace_id=trace_id, span_id=span_id,
+                             session_id=session_id, user_message=user_message,
+                             model_preset=model_preset)
     headers["Accept"] = "text/event-stream"
     return headers
 

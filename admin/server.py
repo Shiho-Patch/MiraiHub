@@ -1428,6 +1428,13 @@ try:
 except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
     logger.exception("LobsterAI 管理接口挂载失败（其它功能不受影响）")
 try:
+    # 玻尔科学空间（SciX）：本机登录态 → 门户签 cpa_ Key → 模型网关三协议
+    # + 每日/每周/长期任务 + 保护
+    from admin.platform.bohrium.routers import accounts as bohrium_accounts_router
+    app.include_router(bohrium_accounts_router.router)
+except Exception:  # noqa: BLE001 - bohrium 目录被裁剪时降级为不挂载
+    logger.exception("Bohrium 管理接口挂载失败（其它功能不受影响）")
+try:
     # 有道龙虾 浏览器授权：/api/lobsterai/auth/{start,status,callback,exchange}
     from admin.platform.lobsterai.routers import oauth as lobsterai_oauth_router
     app.include_router(lobsterai_oauth_router.router)

@@ -76,3 +76,26 @@ def _install_module_aliases() -> None:
 
 
 _install_module_aliases()
+
+
+def _install_resource_guard() -> None:
+    """进程级资源守卫（幂等、无依赖、失败绝不影响导入）。
+
+    必须在这里而不是 `admin/server.py`：uvicorn 用 `admin.server:app` 启动，
+    导入 `admin.server` 之前一定先执行本文件 —— 这是进程里**最早**能设线程栈
+    的位置（`threading.stack_size()` 只对之后创建的线程生效）。
+
+    默认什么都不改（栈大小由 `MIRAIHUB_THREAD_STACK_KB` 控制，不设就不动）：
+    它的价值是把「资源守卫已就位」写进日志，让排障时能确认这一版确实生效了
+    —— 2026-12-15 那次 `MemoryError` 之所以绕了很远，一部分原因是日志里
+    看不出「哪一版在跑、有没有装上守卫」。
+    """
+    try:
+        from . import resource_guard
+
+        resource_guard.install()
+    except Exception:  # noqa: BLE001 - 守卫装不上不能挡住整个包
+        pass
+
+
+_install_resource_guard()

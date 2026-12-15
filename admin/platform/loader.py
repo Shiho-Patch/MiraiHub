@@ -31,6 +31,7 @@ BUILTIN = (
     "admin.platform.quwork",
     "admin.platform.xingchi",
     "admin.platform.lobsterai",
+    "admin.platform.bohrium",
 )
 
 _loaded: list[str] = []

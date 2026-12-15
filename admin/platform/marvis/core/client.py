@@ -192,7 +192,22 @@ def note_sentinel(realm: str, account_id: int, kind: str, *,
                               code=str(code or ""), status=int(status or 0),
                               detail=str(detail or "")[:200])
     except Exception:  # noqa: BLE001
-        logger.debug("哨兵上报失败 kind=%s", kind, exc_info=True)
+                logger.debug("哨兵上报失败 kind=%s", kind, exc_info=True)
+
+
+def _is_resource_exhausted(exc: BaseException) -> bool:
+    """这颗异常是不是「本进程内存 / 线程不够」（而不是网络或上游业务错误）。
+
+    延迟导入：`admin.resource_guard` 是纯 stdlib 模块，但 client 在
+    冷启动路径上，能在失败分支里再 import 就别把它挂到 import 期。
+    拿不到守卫时退回最小判据 —— 这个函数自己绝不能抛。
+    """
+    try:
+        from admin import resource_guard
+
+        return resource_guard.is_resource_error(exc)
+    except Exception:  # noqa: BLE001
+        return isinstance(exc, (MemoryError, RecursionError))
 
 
 def session_id_for(account_id: int, body: dict, *, prefix: str = "",
@@ -294,6 +309,8 @@ def _request(url: str, *, method: str = "GET", body: dict | None = None,
                             status=exc.code, code=str(exc.code), kind=kind,
                             detail=payload) from exc
     except Exception as exc:  # noqa: BLE001
+        if _is_resource_exhausted(exc):
+            raise
         note_sentinel(realm, account_id, "network", detail=str(exc)[:200])
         raise UpstreamError("网络失败", status=0, kind="network",
                             detail=str(exc)[:200]) from exc
@@ -384,19 +401,25 @@ def fetch_wallet(credential: dict, realm: str = "cn", *, account_id: int = 0) ->
 
 
 def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
-                            account_id: int = 0, _qimei_retry: bool = False):
+                            account_id: int = 0, _qimei_retry: bool = False,
+                            raw_body: bytes | None = None):
     """打开模型网关的 SSE 流，**原样**返回 `HTTPResponse` 交给上层转发。
 
     「不指定出口」的那一半实现：出口由 `open_chat_stream()` 绑好再进来，
     这里只管发请求。
-    
+
+    `raw_body` 是**已经序列化好的请求体**。上层（gateway）为了算体积、做预算
+    判断本来就要序列化一次，把它带下来能省掉这里重复的那一次 `json.dumps` ——
+    长对话（几 MB 起步）时这一步就是几倍的瞬时内存峰值，也是 2026-12-15
+    `MemoryError` 的直接来源之一。行为等价：不传就照旧自己序列化。
 
     ⚠ 不要在这里读流：读干了上层就没东西可转发（插件侧踩过的同一个坑）。
     上层负责 finally 调 `close_stream()`。
     """
     acct = _acct(credential)
     url = endpoints.chat_url(realm)
-    data = json.dumps(body, ensure_ascii=False).encode()
+    data = (raw_body if raw_body is not None
+            else json.dumps(body, ensure_ascii=False).encode())
     req = urllib.request.Request(url, data=data, method="POST")
     # ⚠ 必须把 body 里的 model 带进签名头。
     #
@@ -497,7 +520,8 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
                             account_id)
                 try:
                     return _open_chat_stream_direct(credential, realm, body,
-                                                    account_id=account_id, _qimei_retry=True)
+                                                    account_id=account_id, _qimei_retry=True,
+                                                    raw_body=raw_body)
                 except UpstreamError as retry_error:
                     # Preserve the retry budget if an egress network failure
                     # causes open_chat_stream to fall back to the platform.
@@ -510,6 +534,12 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
                             status=exc.code, code=str(exc.code), kind=kind,
                             detail=payload) from exc
     except Exception as exc:  # noqa: BLE001
+        # 资源耗尽**不是网络问题**：包成 network 会让上层「换号重试」，
+        # 而换个号去分配同一块内存只会再爆一次（2026-12-15：acc=542 →
+        # acc=591 连续两次 MemoryError）。原样上抛，交给 gateway 的资源
+        # 熔断统一处置。
+        if _is_resource_exhausted(exc):
+            raise
         note_sentinel(realm, account_id, "network", detail=str(exc)[:200])
         raise UpstreamError("模型网关网络失败", status=0, kind="network",
                             detail=str(exc)[:200]) from exc
@@ -517,12 +547,16 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
 
 
 def open_chat_stream(credential: dict, realm: str, body: dict, *,
-                     account_id: int = 0):
+                     account_id: int = 0, raw_body: bytes | None = None):
     """按账号固定出口打开 SSE 流；**出口不可用时回退平台出口**。
 
     出口由 `core/egress.py::pick(account_id)` 决定 —— 同一账号恒定同一出口。
     池没配（默认）时 `pick()` 返回 ""，这里直接走
     `_open_chat_stream_direct()`，行为与改动前一致。
+
+    `raw_body` 见 `_open_chat_stream_direct()`：上层已序列化过的请求体，
+    带下来省掉重复的 `json.dumps`。三条分支（直连 / 出口内 / 回退）共用同一份
+    字节，序列化结果与 `body` 完全一致，所以回退重发不会改变上游看到的请求。
 
     ## 回退的边界（只在**传输层**失败时回退）
 
@@ -533,11 +567,11 @@ def open_chat_stream(credential: dict, realm: str, body: dict, *,
     proxy = _egress_proxy(account_id)
     if not proxy:
         return _open_chat_stream_direct(credential, realm, body,
-                                        account_id=account_id)
+                                        account_id=account_id, raw_body=raw_body)
     try:
         with _egress_bound(proxy):
             return _open_chat_stream_direct(credential, realm, body,
-                                            account_id=account_id)
+                                            account_id=account_id, raw_body=raw_body)
     except UpstreamError as exc:
         if exc.kind != "network":
             raise
@@ -547,9 +581,10 @@ def open_chat_stream(credential: dict, realm: str, body: dict, *,
     with _egress_bound(""):
         if qimei_retried:
             return _open_chat_stream_direct(credential, realm, body,
-                                            account_id=account_id, _qimei_retry=True)
+                                            account_id=account_id, _qimei_retry=True,
+                                            raw_body=raw_body)
         return _open_chat_stream_direct(credential, realm, body,
-                                        account_id=account_id)
+                                        account_id=account_id, raw_body=raw_body)
 
 
 def _reject_json_body(resp, body: dict, realm: str, account_id: int):
@@ -757,9 +792,10 @@ def _classify(status: int, text: str) -> str:
 
 
 def chat_completions(credential: dict, realm: str, body: dict, *,
-                     account_id: int = 0) -> dict:
+                     account_id: int = 0, raw_body: bytes | None = None) -> dict:
     """非流式对话（上层通常走流式；这里给健康检查与单发用）。"""
-    stream = open_chat_stream(credential, realm, body, account_id=account_id)
+    stream = open_chat_stream(credential, realm, body, account_id=account_id,
+                              raw_body=raw_body)
     try:
         text = stream.read().decode("utf-8", "replace")
         return json.loads(text) if text.strip() else {}

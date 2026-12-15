@@ -424,7 +424,10 @@ def _parse_multiplier(model: dict) -> tuple[float, str]:
         # `sn-sensenova-*-flash` 标价 0.5、限免实扣 0 —— 取错一个就会把
         # 「现在免费」的模型标成收费，或者反过来。
         for key in ("price_factor", "priceFactor", "original_price_factor",
-                    "billing_effective_multiplier", "billing_multiplier"):
+                    "billing_effective_multiplier", "billing_multiplier",
+                    # 倍率型网关会把官方倍率放在这两个名字下（Bohrium 的
+                    # `presentation.usageMultiplier` / 目录接口的 snake_case）。
+                    "usageMultiplier", "usage_multiplier"):
             value = scope.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 factor = float(value)
@@ -1449,8 +1452,20 @@ def _sync_one_platform(db: Session, bundle: dict) -> dict:
                 ModelConfig.platform == target_platform,
                 func.lower(ModelConfig.model_id) == str(mid).lower()).first()
             if mc:
-                mc.credit_multiplier = multiplier
-                mc.credits_raw = str(raw_credits)
+                # **不许把已知倍率冲成「无倍率」**（2026-12-15）。
+                #
+                # 上游目录里没有倍率字段时 `_parse_multiplier` 返回 -1.0
+                # （约定：无倍率概念）。直接写回会把库里已有的真倍率覆盖掉 ——
+                # Bohrium 的官方倍率来自桌面端目录（0.11~2.48），模型网关
+                # 的 `/v1/models` 不带价格，于是每跑一次同步就被刷成 -1.0，
+                # `credits_for()` 随即恒返回 0：用户看到的就是
+                # 「用量日志的积分消耗突然全没了」。
+                #
+                # 规则：新值 > 0 → 照写；新值是「无倍率」(-1) 而旧值 > 0 →
+                # 保留旧值。想让某个模型真的变免费应当显式写 0。
+                if multiplier > 0 or float(mc.credit_multiplier or 0) <= 0:
+                    mc.credit_multiplier = multiplier
+                    mc.credits_raw = str(raw_credits)
                 mc.description = _description(
                     m, target_platform, _product_id_of(target_platform))
                 # **保留本站手调覆盖**：同步只刷新「上游原本是什么」，

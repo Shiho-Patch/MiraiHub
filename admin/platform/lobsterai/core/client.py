@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -38,7 +39,8 @@ CHAT_TIMEOUT = 900.0
 ADMIN_TIMEOUT = 30.0
 
 #: 哪些 kind 要上报风控哨兵（账号问题才上报，实现问题不上报）
-SENTINEL_KINDS = frozenset({"auth", "quota_exceeded", "network", "rate_limit"})
+SENTINEL_KINDS = frozenset({"auth", "quota_exceeded", "network", "rate_limit",
+                            "restricted"})
 
 
 class UpstreamError(Exception):
@@ -59,7 +61,7 @@ class UpstreamError(Exception):
         `auth` / `quota_exceeded` 是**这个号**的问题 → 换号有意义；
         `bad_request` 是请求体的问题 → 换号只会把同一个 400 复现 N 次。
         """
-        if self.kind in ("auth", "quota_exceeded", "rate_limit"):
+        if self.kind in ("auth", "quota_exceeded", "rate_limit", "restricted"):
             return True
         return self.status in (408, 429) or self.status >= 500
 
@@ -150,6 +152,14 @@ def _classify(status: int, payload: str) -> UpstreamError:
     if kind == "auth" and ("额度" in message or "积分" in message
                            or "quota" in lowered or "credit" in lowered):
         kind = "quota_exceeded"
+    # 账号受限（TEMP_RESTRICTED）可能被包在任意状态码里（实测见过 200 / 500），
+    # 认 `accountAccess` 比认状态码可靠；带上解禁时间，冷却才能贴着它走。
+    access = parse_account_access(data if isinstance(data, dict) else text)
+    state = str(access.get("state") or "")
+    if state and state != "ACTIVE":
+        kind = "restricted"
+        message = str(access.get("message") or message)
+        code = state
     return UpstreamError(message, status=status, code=code or str(status),
                          kind=kind, detail=text[:800])
 
@@ -431,7 +441,50 @@ def _force_stream(body: dict) -> dict:
     """
     payload = dict(body)
     payload["stream"] = True
+    _attach_request_options(payload)
     return payload
+
+
+def _truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _attach_request_options(payload: dict) -> None:
+    """带上客户端的 `lobsterai_options` 信封（v1）。
+
+    官方客户端对声明了 `requestOptionsVersion == 1` 的模型会塞：
+
+        "lobsterai_options": {"version": 1, "thinking": {"level": "high"}}
+
+    上游 `lobsterai-server` 负责翻译并剥掉它，所以**带对了不多花钱、带错了
+    可能被当成老客户端**。目前只能按 `reasoning_effort` 推档位，没有声明
+    就按客户端的默认值 `high`。
+
+    默认关闭：账号被封期间无法验证它对不同模型的影响，用
+    `LOBSTERAI_REQUEST_OPTIONS=1` 显式打开后先跑一轮再决定是否默认开。
+    """
+    if not _truthy("LOBSTERAI_REQUEST_OPTIONS"):
+        return
+    effort = str(payload.get("reasoning_effort") or "").strip().lower()
+    level = effort if effort in endpoints.THINKING_LEVELS else "high"
+    payload.setdefault(endpoints.REQUEST_OPTIONS_FIELD,
+                       {"version": endpoints.REQUEST_OPTIONS_VERSION,
+                        "thinking": {"level": level}})
+
+
+def _user_text_of(body: dict) -> str:
+    """`x-lobster-user-message`：用户这一轮的第一句（客户端取前 200 字）。"""
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content[:200]
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    return str(part.get("text") or "")[:200]
+    return ""
 
 
 def open_stream(token: str, identity: dict, body: dict, *,
@@ -444,13 +497,18 @@ def open_stream(token: str, identity: dict, body: dict, *,
     """
     payload = _force_stream(body)
     text = json.dumps(payload, ensure_ascii=False)
-    query = urllib.parse.urlencode(_identity_query(identity))
+    query = urllib.parse.urlencode(_chat_query(identity))
     url = endpoints.proxy_url(endpoints.CHAT_PATH)
     if query:
         url += "?" + query
+    trace_id, span_id = endpoints.new_trace()
+    headers = endpoints.stream_headers(
+        token, trace_id=trace_id, span_id=span_id,
+        session_id=endpoints.session_id_of(identity),
+        user_message=_user_text_of(body))
     request = urllib.request.Request(
-        url, data=text.encode("utf-8"),
-        headers=_wire_headers(endpoints.stream_headers(token)), method="POST")
+        url, data=text.encode("utf-8"), method="POST")
+    request.headers = _wire_headers(headers)
     started = time.perf_counter()
     try:
         response = _opener().open(request, timeout=CHAT_TIMEOUT)
@@ -498,6 +556,7 @@ def open_stream(token: str, identity: dict, body: dict, *,
                     continue
                 if isinstance(chunk, dict):
                     _merge_usage(usage_out, chunk)
+                    _note_stream_error(chunk, account_id, stats)
                     if requested_model:
                         _rewrite_model(chunk, requested_model)
                     _count_delta(counters, chunk)
@@ -554,7 +613,7 @@ class _ChunkStream:
 
 
 def _identity_query(identity: dict) -> dict:
-    """对话请求也带设备身份参数（上游按它做会话亲和与风控分桶）。"""
+    """账号面接口（`/api/models/*`、`/api/user/*`）要的设备身份参数。"""
     query = {}
     if identity.get("installation_uuid"):
         query["uuid"] = str(identity["installation_uuid"])
@@ -562,6 +621,72 @@ def _identity_query(identity: dict) -> dict:
         query["userId"] = str(identity["user_id"])
     query["version"] = str(identity.get("version") or endpoints.client_version())
     return query
+
+
+def _chat_query(identity: dict) -> dict:
+    """对话请求的 query —— 官方客户端是**空的**。
+
+    旧版把 `uuid/userId/version` 也挂在 `/chat/completions` 上，注释写的是
+    「上游按它做会话亲和与风控分桶」：那是推测，不是事实。反查客户端
+    （`app.asar` 的 `hR()`）里 provider 的 baseURL 就是
+    `<host>/api/proxy/v1`，一个参数都没有；带 query 的只有 `/api/models/*`
+    与 `/api/user/*`（日志里 `[Auth:getModels] requesting …?uuid=…` 也是那些）。
+
+    所以这里默认不拼，保持一致；要回滚成旧行为设
+    `LOBSTERAI_CHAT_QUERY=1`。
+    """
+    if _truthy("LOBSTERAI_CHAT_QUERY"):
+        return _identity_query(identity)
+    return {}
+
+
+def parse_account_access(payload) -> dict:
+    """抽出 `accountAccess` —— 它在**HTTP 200 的响应体里**，不在状态码上。
+
+    受限账号的响应长这样（实测 2026-12-15）：
+
+        {"code":0,"message":"success","data":{"accountAccess":{
+           "state":"TEMP_RESTRICTED",
+           "restrictedUntil":"2026-12-16T14:47:06.462Z",
+           "message":"账号暂时无法使用相关服务…请勿通过第三方反向代理…"}}}
+
+    模型面则是 SSE：`event: error` + `{"type":"error","error":{"code":40302,
+    "accountAccess":{…}}}`。两种情况都要认，否则「被封」会表现成
+    「200 空回」或「HTTP 500」，排查看不出根因。
+    """
+    data = payload
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    for holder in (data, data.get("data"), data.get("error")):
+        if isinstance(holder, dict) and isinstance(holder.get("accountAccess"),
+                                                   dict):
+            return dict(holder["accountAccess"])
+    return {}
+
+
+def _note_stream_error(chunk: dict, account_id: int,
+                       stats: dict | None) -> None:
+    """流内 `event: error` 可能是「账号受限」—— 认出来并上报哨兵。"""
+    access = parse_account_access(chunk)
+    if not access:
+        return
+    state = str(access.get("state") or "")
+    if state in ("", "ACTIVE"):
+        return
+    until = str(access.get("restrictedUntil") or "")
+    if stats is not None:
+        stats["account_access"] = state
+        stats["restricted_until"] = until
+    logger.warning("LobsterAI 账号受限 state=%s until=%s acc=%s msg=%s",
+                   state, until or "-", account_id,
+                   str(access.get("message") or "")[:160])
+    note_sentinel(account_id, "restricted", code=state,
+                  detail=("%s until=%s" % (state, until))[:200])
 
 
 def _count_delta(counters: dict, chunk: dict) -> None:
@@ -630,13 +755,18 @@ def aggregate_sse(token: str, identity: dict, body: dict, *,
     """
     payload = _force_stream(body)
     text = json.dumps(payload, ensure_ascii=False)
-    query = urllib.parse.urlencode(_identity_query(identity))
+    query = urllib.parse.urlencode(_chat_query(identity))
     url = endpoints.proxy_url(endpoints.CHAT_PATH)
     if query:
         url += "?" + query
+    trace_id, span_id = endpoints.new_trace()
+    headers = endpoints.stream_headers(
+        token, trace_id=trace_id, span_id=span_id,
+        session_id=endpoints.session_id_of(identity),
+        user_message=_user_text_of(body))
     request = urllib.request.Request(
-        url, data=text.encode("utf-8"),
-        headers=_wire_headers(endpoints.stream_headers(token)), method="POST")
+        url, data=text.encode("utf-8"), method="POST")
+    request.headers = _wire_headers(headers)
     started = time.perf_counter()
     try:
         response = _opener().open(request, timeout=CHAT_TIMEOUT)

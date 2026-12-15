@@ -720,7 +720,11 @@ async function onBeginAuth(): Promise<void> {
     // 手机端别指望 window.open：`await` 之后用户手势已经丢了，WebView 的
     // `onCreateWindow` 会直接拒掉（点了没反应）。壳里交给下面那个
     // `<a :href>` 的同窗口跳转 → `shouldOverrideUrlLoading` → 系统浏览器。
-    if (!androidShell && view.url && !view.qrImage) {
+    // 服务端已经起了独立浏览器（`opened`）或该平台明确声明 `autoOpenUrl: false`
+    // 时，前端不再开标签页：那只会多一个登录页 + 一条无关报错。
+    // 用户真正该操作的是那个独立窗口，界面上有链接可以点开。
+    const serverOpened = payload.opened === true || flowOf(props.spec)?.autoOpenUrl === false
+    if (!androidShell && view.url && !view.qrImage && !serverOpened) {
       try {
         window.open(view.url, '_blank', 'noopener,noreferrer')
       } catch {
@@ -883,6 +887,11 @@ watch(
       return
     }
     if (!wasShown || previousKind !== kind) prepare(kind)
+    // 浏览器授权：点开就直接起浏览器，不让人再找一次「开始授权」按钮。
+    // 只在这个入口自动发起一次（切回同一种方式不重复弹窗）。
+    if (kind === 'authorize' && (!wasShown || previousKind !== kind)) {
+      void onBeginAuth()
+    }
   },
   { immediate: true },
 )

@@ -522,8 +522,27 @@ async def _bridge(source, ping, interval):
                               daemon=True, name="sse-async-bridge")
     _bump("streams_started")
     _bump("streams_active")
+    # 建线程失败（内存打满时 `RuntimeError: can't start new thread`）**不能裸抛**：
+    # 裸抛会变成一条 500，客户端只看到「流式响应刚开始就断了」，日志里什么线索
+    # 都没有。这里先还原计数与资源，再抛一句能指导排障的话。
     try:
         thread.start()
+    except BaseException as exc:  # noqa: BLE001 - 含 RuntimeError / MemoryError
+        stop.set()
+        _close_quietly(source)
+        _bump("streams_active", -1)
+        try:
+            from admin import resource_guard
+
+            if resource_guard.is_resource_error(exc):
+                resource_guard.note_exhaustion("thread", "sse 桥接建线程失败")
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(
+            "网关线程资源不足，无法开始转发这次流式响应（%s）。"
+            "请在客户端重试；连续出现请稍等片刻或重启服务释放资源。"
+            % type(exc).__name__) from exc
+    try:
         while True:
             if ping is None:
                 item = await box.get()

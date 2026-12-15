@@ -1037,7 +1037,36 @@ class WorkerControlServer:
                 # 端点已经关了（进程正在退出）：这一代不再服务任何控制请求。
                 _close_quietly(connection)
                 continue
-            threading.Thread(target=self._handle, args=(connection,), daemon=True).start()
+            # 建线程**必须**兜住（2026-12-15 线上）：
+            #
+            # 内存打满时 `Thread.start()` 抛 `RuntimeError: can't start new thread`，
+            # 而这一行原来裸在外面 —— 异常从 `_accept_loop` 冒出去，accept 线程
+            # 直接终止，**控制端点从此永久失联**（重启 / 排空 / 退出指令全部收不到，
+            # 日志里只剩一段 "Exception in thread wb-lifecycle-control"）。
+            #
+            # 更隐蔽的是上面 `_slots.acquire()` 已经扣掉一个槽位，线程却没起来，
+            # 那个槽位永远不会 `release()` —— 8 个连接之后端点彻底假死，连
+            # `stop()` 都发不进来。所以失败时必须**就地补回槽位并关连接**，
+            # 然后继续 accept：内存回收后下一个连接还能正常服务。
+            worker = threading.Thread(target=self._handle, args=(connection,),
+                                      daemon=True)
+            try:
+                worker.start()
+            except BaseException:  # noqa: BLE001 - 含 RuntimeError / MemoryError
+                self._slots.release()
+                _close_quietly(connection)
+                logger.warning(
+                    "控制连接线程创建失败（已释放槽位，端点继续服务）", exc_info=True)
+                try:
+                    from admin import resource_guard
+
+                    resource_guard.note_exhaustion(
+                        "thread", "wb-lifecycle-control 建线程失败")
+                except Exception:  # noqa: BLE001 - 守卫不可用不影响端点存活
+                    pass
+                # 资源耗尽的瞬间别空转：给回收留一点时间，也避免 accept 忙循环。
+                time.sleep(0.05)
+                continue
 
     def _handle(self, connection) -> None:
         try:

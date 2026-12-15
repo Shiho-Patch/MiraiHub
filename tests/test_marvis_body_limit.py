@@ -73,15 +73,22 @@ def make_request(payload=b"{}", *, declared="auto", path="/v1/chat/completions")
 
 
 class DefaultLimitTests(unittest.TestCase):
-    """默认值：256 MiB，且真实长对话能过。"""
+    """默认值：16 MiB，且真实长对话能过。
+
+    2026-12-15 从 256 MiB 降下来：256 MiB 的请求在网关里会被序列化 6~8 遍
+    （`json.loads` 的 dict + 多处 `dumps`），峰值 1.5~2 GB，直接把进程打成
+    `MemoryError`；而上游 RPC 层实测 4.5 MiB 就装不下（`5104002`），本地允许
+    到 256 MiB 只是先把「上游必拒的请求」吃进内存。16 MiB 仍是实测长对话
+    上限（6.5 MB）的 2.4 倍，见 gateway 里「为什么最终是 16MiB」。
+    """
 
     def test_env_name_is_the_documented_one(self):
         self.assertEqual(gateway.MAX_BODY_ENV, "MIRAIHUB_MARVIS_MAX_BODY_BYTES")
 
-    def test_default_is_256_mib(self):
+    def test_default_is_16_mib(self):
         with body_env(None):
-            self.assertEqual(gateway.DEFAULT_MAX_BODY_BYTES, 256 * MIB)
-            self.assertEqual(gateway._max_body_bytes(), 256 * MIB)
+            self.assertEqual(gateway.DEFAULT_MAX_BODY_BYTES, 16 * MIB)
+            self.assertEqual(gateway._max_body_bytes(), 16 * MIB)
             # 旧名字保留为别名，外部脚本 / 历史代码引用不会炸
             self.assertEqual(gateway.MAX_BODY_DEFAULT_BYTES,
                              gateway.DEFAULT_MAX_BODY_BYTES)
@@ -89,7 +96,7 @@ class DefaultLimitTests(unittest.TestCase):
     def test_invalid_value_falls_back_to_default(self):
         for raw in ("", "   ", "abc", "12MB"):
             with body_env(raw):
-                self.assertEqual(gateway._max_body_bytes(), 256 * MIB, raw)
+                self.assertEqual(gateway._max_body_bytes(), 16 * MIB, raw)
 
     def test_real_long_conversation_passes(self):
         """6.5 MB 的真实长对话在默认配置下必须放行（旧的 4 MB 会 413）。"""

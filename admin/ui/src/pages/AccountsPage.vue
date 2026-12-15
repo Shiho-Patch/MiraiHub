@@ -1073,6 +1073,29 @@ useRevisit(async () => {
 watch(statusTab, () => {
   if (table.state.page !== 1) table.setPage(1)
 })
+
+/**
+ * 新增账号（扫描 / 导入 / 授权）之后：先把号刷出来，再补两次静默刷新。
+ *
+ * 为什么不是一条 `load()`：后端导入**只落库**，额度是并发后台刷的
+ * （几十个号串行打上游会把接口拖死）。加账号后立刻 load 拿到的必然是
+ * 「余额 0 / 零积分」，用户以为没生效，就去点「立即刷新」——
+ * 这就是「新增完额度不会自动刷新」的真正原因。
+ *
+ * 两次的间隔是覆盖快慢两种上游：快的 2.5 秒内回来，慢的 6 秒兜住。
+ * 都是静默刷新，不闪加载态。
+ */
+function onAccountAdded(): void {
+  void load()
+  for (const delay of [2500, 6000]) {
+    window.setTimeout(() => {
+      silentRefresh.value = true
+      void load().finally(() => {
+        silentRefresh.value = false
+      })
+    }, delay)
+  }
+}
 </script>
 
 <template>
@@ -1253,7 +1276,7 @@ watch(statusTab, () => {
       :platform-name="platformName"
       :local-scan-allowed="platformStore.localScanAllowed"
       :local-scan-reason="platformStore.localScanReason"
-      @added="load()"
+      @added="onAccountAdded"
       @job="(snapshot: AccountJobSnapshot) => startJob(snapshot)"
     />
     <DedupeDialog v-model:show="dedupeOpen" @done="onDeduped" />

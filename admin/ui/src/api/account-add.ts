@@ -211,6 +211,15 @@ export interface AuthFlowSpec {
    */
   authorizeLabelKey?: string
   /**
+   * 发起授权后，前端要不要自己 `window.open` 那个登录地址。
+   *
+   * 默认 `true`（历史行为）。**服务端已经起了独立浏览器窗口的平台必须设 `false`**：
+   * 再开一个标签页等于「同一个登录页开两遍」，而且 `window.open` 在
+   * 抽屉 `await` 之后已经丢了用户手势，会被拦或落在错误窗口里 —— 用户看到
+   * 一个多余的页面 + 一条无关报错，而他真正该去的是那个独立窗口。
+   */
+  autoOpenUrl?: boolean
+  /**
    * 这个平台的授权有几种登录方式（QQ / 微信…）。
    *
    * 声明了抽屉就渲染选择器，并把选中的 `value` 通过 `AuthOptions.loginType`
@@ -410,6 +419,30 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
       path: '/api/lobsterai/auth/exchange',
       body: (form) => ({ code: form.value.trim() }),
     },
+  },
+  // 玻尔科学空间（Bohrium / SciX）。
+  //
+  // 上游是模型网关 + 门户签 Key：只要拿到网页登录态 `brmToken`，网关会自己
+  // 去门户签 `cpa_` Key，所以「浏览器登录 → 自动入池」就是最短路径。
+  // begin 会起一个独立 profile 的 Edge/Chrome（带调试端口），poll 用 CDP
+  // 读 Cookie；登录成功后服务端直接写号池，回执里带 account_id → 前端判定
+  // authorized。关抽屉时 cancel 收掉浏览器进程（否则会攒一堆 msedge）。
+  bohrium: {
+    kind: 'browser',
+    begin: { path: '/api/bohrium/auth/start' },
+    poll: {
+      path: '/api/bohrium/auth/poll',
+      query: (session) => ({
+        session: String(session.session || session.auth_id || session.id || ''),
+      }),
+    },
+    cancel: {
+      path: '/api/bohrium/auth/cancel',
+      query: (session) => ({ session: String(session.session || '') }),
+    },
+    authorizeLabelKey: 'add.method.authorize',
+    // 服务端已经弹了独立浏览器窗口：前端不要再开标签页（见字段注释）。
+    autoOpenUrl: false,
   },
 }
 
