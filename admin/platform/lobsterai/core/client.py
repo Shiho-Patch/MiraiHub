@@ -374,9 +374,17 @@ def fetch_pricing(identity: dict, *, account_id: int = 0) -> dict:
             "cost_multiplier": _float(item.get("costMultiplier")),
             "input_price": _float(item.get("inputPrice")),
             "output_price": _float(item.get("outputPrice")),
+            # ★ 上游真正的计费单价：**积分 / 百万 token**，分三类。
+            # 这三个字段是核对账的唯一依据 —— 用「总 token × 倍率」折算
+            # 会和上游差一个数量级（缓存输入 2 分/百万 vs 输出 400 分/百万，
+            # 差 200 倍，压成一个均价必然错）。
+            "input_credits": _float(item.get("inputCredits")),
+            "output_credits": _float(item.get("outputCredits")),
+            "cache_input_credits": _float(item.get("cacheInputCredits")),
             "supports_image": bool(item.get("supportsImage")),
             "supports_thinking": bool(item.get("supportsThinking")),
             "limited_free": bool(item.get("limitedFree")),
+            "time_based_pricing": item.get("timeBasedPricing") or {},
         }
     return {"models": out, "credits_per_yuan": _int(data.get("creditsPerYuan"))
             or endpoints.CREDITS_PER_YUAN}

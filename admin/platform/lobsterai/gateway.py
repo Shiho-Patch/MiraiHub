@@ -41,7 +41,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from admin import http_shared
 from admin.platform import protocol_bridge as bridge
 from admin.platform import shared
-from admin.platform.lobsterai.core import client, endpoints
+from admin.platform.lobsterai.core import client, endpoints, pricing
 from admin.platform.lobsterai.services import accounts as la
 from admin.platform.lobsterai.services import scan as lb_scan
 
@@ -210,17 +210,48 @@ def _bill(key, account, model: str, usage: dict | None, *, request,
             ttfb = latency
         if ttfb and latency and ttfb > latency:
             ttfb = latency
+        # **积分按上游分项单价算，不用「总 token × 倍率」。**
+        #
+        # 上游 `pricing-catalog` 给的是三类单价（分 / 百万 token）：
+        # 未缓存输入 100、输出 400、缓存命中输入 2 —— 缓存比输出便宜 200 倍。
+        # 压成一个「总 token × 倍率」在缓存命中 99% 的场景下会算高一个数量级
+        # （实测 4.62 vs 0.25，用户一眼就能看出不对）。
+        #
+        # 算出来的值塞进 `usage["credits"]`，`record_usage` 会优先用它
+        # （那条路本来就是给「上游自带计费」准备的）。
+        priced = None
+        usage = dict(usage or {})
+        try:
+            data = la.credentials_of(account)
+            priced = pricing.estimate(
+                la.identity_of(data), model, usage,
+                account_id=int(getattr(account, "id", 0) or 0))
+            if priced:
+                usage["credits"] = priced["credits"]
+        except Exception:  # noqa: BLE001 - 定价失败退回框架默认估算
+            logger.info("LobsterAI 分项定价失败，退回默认估算", exc_info=True)
+        diagnostic = _diagnostic_of(usage, stats, error)
+        if priced:
+            diagnostic["pricing"] = {
+                "list": priced["list"],
+                "charged": priced["charged"],
+                "multiplier": priced["multiplier"],
+                "uncached_input": priced["uncached_input"],
+                "cache_read": priced["cache_read"],
+                "output": priced["output"],
+                "basis": "上游 pricing-catalog 分项单价",
+            }
         with SessionLocal() as db:
             shared.record_usage(
                 db, key_id=int(getattr(key, "id", 0) or 0),
                 account_id=int(getattr(account, "id", 0) or 0),
-                model=model, usage=usage or {},
+                model=model, usage=usage,
                 public_platform=PUBLIC, storage=PUBLIC,
                 error_kind=error, client_ip=_client_ip(request),
                 use_case="lobsterai-chat", seq=1,
                 ttfb_ms=ttfb or None, latency_ms=latency,
                 reasoning_effort=shared.reasoning_effort_of(body or {}),
-                diagnostic=_diagnostic_of(usage, stats, error))
+                diagnostic=diagnostic)
     except Exception:  # noqa: BLE001
         logger.exception("LobsterAI 记账失败")
 
