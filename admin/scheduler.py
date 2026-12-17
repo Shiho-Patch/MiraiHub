@@ -3181,17 +3181,6 @@ _TASK_SCHEDULE_META = {
     # 2026-12-09 那次「网关活着但 /v1/responses 全是 502」说明光看账号字段
     # 发现不了上游故障；这条任务负责尽早把它记进日志/熔断。
     "xingchi_health": ("上游健康检查", 5),
-    # 玻尔科学空间（SciX）：任务面分三档（每日/每周/长期），外加保护与保活。
-    # 每日 = club 每日 + 积分领取 + 新手任务，一天一轮；
-    # 每周/长期没有独立上游接口，按天兜住半途失败即可（跑空是幂等 no-op）。
-    "bohrium_checkin": ("每日任务（积分/club/新手）", 1440),
-    "bohrium_daily_tasks": ("每日任务", 1440),
-    "bohrium_weekly_tasks": ("每周任务", 1440),
-    "bohrium_longterm_tasks": ("长期任务", 720),
-    "bohrium_keepalive": ("续签保活", 360),
-    "bohrium_protect": ("账号保护检查", 720),
-    "bohrium_refresh_quota": ("刷新额度", 60),
-    "bohrium_sync_models": ("同步模型与倍率", 360),
 }
 
 #: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。

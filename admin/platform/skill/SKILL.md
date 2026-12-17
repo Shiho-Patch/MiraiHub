@@ -68,7 +68,6 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 | **接 KroWork**（Keycloak 30 分钟 id_token / 分 provider 端点前缀 / 槽位两层目录 / 管道取票） | [CASE-KROWORK.md](CASE-KROWORK.md) |
 | **接 QuWork**（DSH 二开 / 模型与账号双后端 / 每日签到 / 美元与分两种单位 / UA 被 WAF 回 405） | [CASE-QUWORK.md](CASE-QUWORK.md) |
 | **接 LobsterAI 有道龙虾**（DSH 二开 / 凭证在 SQLite / 上游恒流式 / 无领取式签到） | [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md) |
-| **接玻尔·科学空间 Bohrium（桌面端 brmToken → 门户签 cpa_ Key → 模型网关三协议 / 每日+长期任务）** | [CASE-BOHRIUM.md](CASE-BOHRIUM.md) |
 | 追凭证存哪 | [NO-CREDENTIAL.md](NO-CREDENTIAL.md) — 追凭证四跳 |
 | 新平台接入 | [ONBOARDING.md](ONBOARDING.md) |
 | 任务/签到/保活 | [ACTIONS-AND-TASKS.md](ACTIONS-AND-TASKS.md) |

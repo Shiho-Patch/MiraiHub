@@ -420,30 +420,6 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
       body: (form) => ({ code: form.value.trim() }),
     },
   },
-  // 玻尔科学空间（Bohrium / SciX）。
-  //
-  // 上游是模型网关 + 门户签 Key：只要拿到网页登录态 `brmToken`，网关会自己
-  // 去门户签 `cpa_` Key，所以「浏览器登录 → 自动入池」就是最短路径。
-  // begin 会起一个独立 profile 的 Edge/Chrome（带调试端口），poll 用 CDP
-  // 读 Cookie；登录成功后服务端直接写号池，回执里带 account_id → 前端判定
-  // authorized。关抽屉时 cancel 收掉浏览器进程（否则会攒一堆 msedge）。
-  bohrium: {
-    kind: 'browser',
-    begin: { path: '/api/bohrium/auth/start' },
-    poll: {
-      path: '/api/bohrium/auth/poll',
-      query: (session) => ({
-        session: String(session.session || session.auth_id || session.id || ''),
-      }),
-    },
-    cancel: {
-      path: '/api/bohrium/auth/cancel',
-      query: (session) => ({ session: String(session.session || '') }),
-    },
-    authorizeLabelKey: 'add.method.authorize',
-    // 服务端已经弹了独立浏览器窗口：前端不要再开标签页（见字段注释）。
-    autoOpenUrl: false,
-  },
 }
 
 /** 平台 id 归一：trae-cn → trae（授权流程按落库平台登记）。 */

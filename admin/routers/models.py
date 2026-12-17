@@ -425,8 +425,8 @@ def _parse_multiplier(model: dict) -> tuple[float, str]:
         # 「现在免费」的模型标成收费，或者反过来。
         for key in ("price_factor", "priceFactor", "original_price_factor",
                     "billing_effective_multiplier", "billing_multiplier",
-                    # 倍率型网关会把官方倍率放在这两个名字下（Bohrium 的
-                    # `presentation.usageMultiplier` / 目录接口的 snake_case）。
+                    # 倍率型网关会把官方倍率放在这两个名字下（camelCase 与
+                    # 目录接口的 snake_case 两种写法都收）。
                     "usageMultiplier", "usage_multiplier"):
             value = scope.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -1456,8 +1456,8 @@ def _sync_one_platform(db: Session, bundle: dict) -> dict:
                 #
                 # 上游目录里没有倍率字段时 `_parse_multiplier` 返回 -1.0
                 # （约定：无倍率概念）。直接写回会把库里已有的真倍率覆盖掉 ——
-                # Bohrium 的官方倍率来自桌面端目录（0.11~2.48），模型网关
-                # 的 `/v1/models` 不带价格，于是每跑一次同步就被刷成 -1.0，
+                # 有的平台官方倍率来自另一个目录接口，模型网关的
+                # `/v1/models` 不带价格，于是每跑一次同步就被刷成 -1.0，
                 # `credits_for()` 随即恒返回 0：用户看到的就是
                 # 「用量日志的积分消耗突然全没了」。
                 #
