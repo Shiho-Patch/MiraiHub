@@ -4,7 +4,7 @@ import TitleTip from '@/components/base/TitleTip.vue'
 /**
  * API Keys 列表（10-visual-refresh §1.5）。
  *
- * 列：名称（账号范围副标题）· Key（打码 + 复制 + 查看，单行不折）· 限额 / 已用（中性色进度条）·
+ * 列：名称（账号范围副标题）· Key（打码 + 复制 + 查看，单行不折）· 已用 / 限额（中性色进度条）·
  *     限制（「并发不限 · 频率随全局」）· 来源 IP（中性色 IP 徽章）· 分组 · 状态 · 操作。
  * 第 1 轮审查：Key 列太窄、复制图标掉到下一行；IP 用品牌色 chip；「不限不限频率」漏分隔符 —— 都在这里改。
  * 「到期」列去掉：后端没有 Key 有效期，整列都是「—」（常态不显示，见创建抽屉里的说明）。
@@ -191,7 +191,8 @@ function renderActions(row: TableRow): VNodeChild {
       },
       { key: 'delete', label: t('common.delete'), danger: true },
     ],
-    max: 2,
+    // 固定操作列只直接显示编辑，其余收进菜单，避免复制按钮将「更多操作」挤出单元格。
+    max: 1,
     onSelect: (key: string) => emit('action', item, key),
   })
 }

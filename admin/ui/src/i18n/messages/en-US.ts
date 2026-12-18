@@ -2487,7 +2487,7 @@ export const enUS: Record<MessageKey, string> = {
   'page.keys.ipc.blocked': 'Blocked',
   'page.keys.ipc.ok': 'OK',
   'page.keys.col.name': 'Name',
-  'page.keys.col.quota': 'Quota / used',
+  'page.keys.col.quota': 'Used / quota',
   'page.keys.col.concurrency': 'Concurrency',
   'page.keys.col.ips': 'Source IPs',
   'page.keys.col.group': 'Group',

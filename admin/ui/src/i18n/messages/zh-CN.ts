@@ -2501,7 +2501,7 @@ export const zhCN = {
   'page.keys.ipc.blocked': '已封禁',
   'page.keys.ipc.ok': '正常',
   'page.keys.col.name': '名称',
-  'page.keys.col.quota': '限额 / 已用',
+  'page.keys.col.quota': '已用 / 限额',
   'page.keys.col.concurrency': '并发',
   'page.keys.col.ips': '来源 IP',
   'page.keys.col.group': '分组',
