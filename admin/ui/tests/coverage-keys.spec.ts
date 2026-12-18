@@ -568,8 +568,11 @@ describe('KeysPage 首屏与对接信息', () => {
     expect(first).toContain('便宜模型组')
     // 有限额 → Meter；不缺额 → 提示「不限额」
     expect(list[0].querySelector('.mh-meter')).toBeTruthy()
+    // 150px 固定操作列只直接放「编辑」，其余动作（含「复制 Key」）收进「⋯」菜单，
+    // 否则复制按钮会把「更多操作」挤出单元格并裁切。
     expect(first).toContain('编辑')
-    expect(first).toContain('复制 Key')
+    expect(first).not.toContain('复制 Key')
+    expect(list[0].querySelector('button[aria-label="更多操作"]')).toBeTruthy()
 
     const second = list[1].textContent || ''
     expect(second).toContain('旧测试 Key')
@@ -856,17 +859,20 @@ describe('KeysPage 行操作（复制 / 启停 / 重置 / 删除）', () => {
   it('复制完整 Key：成功、剪贴板被拒、读取失败三种提示', async () => {
     await mountPage()
 
-    await clickButton(cards()[0], '复制 Key')
+    await openRowMenu(0)
+    await clickRowMenu('复制 Key')
     expect(viewKey).toHaveBeenCalledWith(7)
     expect(copyText).toHaveBeenCalledWith('sk-7-full-visible')
     expect(bodyText()).toContain('已复制完整 Key')
 
     copyText.mockResolvedValue(false)
-    await clickButton(cards()[0], '复制 Key')
+    await openRowMenu(0)
+    await clickRowMenu('复制 Key')
     expect(bodyText()).toContain('复制失败：浏览器拒绝了剪贴板访问，请手动选中复制')
 
     viewKey.mockRejectedValue(new ApiError(410, '该 Key 创建于查看功能上线前'))
-    await clickButton(cards()[0], '复制 Key')
+    await openRowMenu(0)
+    await clickRowMenu('复制 Key')
     expect(bodyText()).toContain('读取 Key失败：该 Key 创建于查看功能上线前')
   })
 
@@ -1134,7 +1140,8 @@ describe('KeysPage v2.1：查看完整 Key 先提示审计、限制文案带分�
 
   it('复制 Key 的成功提示写明本次读取已记入审计', async () => {
     await mountPage()
-    await clickButton(cards()[0], '复制 Key')
+    await openRowMenu(0)
+    await clickRowMenu('复制 Key')
     expect(bodyText()).toContain('本次读取已记入审计')
   })
 
