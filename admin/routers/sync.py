@@ -119,6 +119,15 @@ def _url_change_requires_password() -> bool:
     return _env_flag("SYNC_URL_CHANGE_REQUIRE_PASSWORD")
 
 
+def _is_desktop_client() -> bool:
+    """桌面端的 ADMIN_PASSWORD 是壳自动生成的，用户无法用于二次确认。
+
+    桌面端仍由 require_admin 校验已登录会话，因此修改同步目标继续受管理员
+    鉴权保护，不再要求用户输入不可见的随机密码。
+    """
+    return _env_flag("WORKBUDDY_DESKTOP")
+
+
 def _generate_device_secret() -> str:
     """生成同步密钥：`secrets.token_hex(32)` = 256 bit 密码学安全随机。
 
@@ -329,6 +338,7 @@ def get_config(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
         "secret_revealable": True,
         "is_auto_generated": is_auto,  # 本次是否为自动生成
         "https_only": not _allow_http(),
+        "desktop_client": _is_desktop_client(),
     }
 
 
@@ -354,7 +364,8 @@ def save_config(body: SyncConfigIn, _: bool = Depends(require_admin),
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         # 修改**已有**的同步地址 = 改变「全部凭证发往哪里」：可选二次确认。
-        if current_url and (_url_change_requires_password() or body.admin_password):
+        if (current_url and not _is_desktop_client()
+                and (_url_change_requires_password() or body.admin_password)):
             if not _verify_admin_password(db, body.admin_password):
                 raise HTTPException(status_code=403,
                                     detail="修改同步地址需要输入当前后台登录密码")
