@@ -27,6 +27,12 @@ services:
       ADMIN_PORT: 8790
       ADMIN_JWT_EXPIRE_HOURS: "8"
       ADMIN_DATABASE_URL: sqlite:////data/workbuddy.db
+      # 首次启动时复制默认配置到 admin_data 持久化卷，后续启动不会覆盖。
+      QIMEI_PYTHON_GENERATOR_ENABLED: ${QIMEI_PYTHON_GENERATOR_ENABLED:-1}
+      QIMEI_GEN_INPROCESS: ${QIMEI_GEN_INPROCESS:-1}
+      QIMEI_PYTHON_GENERATOR_CONFIG: ${QIMEI_PYTHON_GENERATOR_CONFIG:-/data/marvis/qimei-config.json}
+      QIMEI_STATE_DIR: ${QIMEI_STATE_DIR:-/data/marvis-qimei}
+      QIMEI_AUTO_ASSIGN: ${QIMEI_AUTO_ASSIGN:-1}
       ADMIN_REDIS_URL: ""
       ADMIN_GATEWAY_LIMIT_BACKEND: memory
       ADMIN_POOL_RETRY_WINDOW: "60"
@@ -53,6 +59,7 @@ services:
       MIRAIHUB_MARVIS_MAX_BODY_BYTES: ${MIRAIHUB_MARVIS_MAX_BODY_BYTES:-6291456}
       MIRAIHUB_DISPATCH_PEEK_MAX_BYTES: ${MIRAIHUB_DISPATCH_PEEK_MAX_BYTES:-33554432}
     command: ["python3", "-m", "uvicorn", "admin.server:app", "--host", "0.0.0.0", "--port", "8790"]
+    entrypoint: ["python3", "-m", "admin.docker_entrypoint"]
     restart: unless-stopped
     init: true
     # 停机预算：这是部署停机时长的主要来源。实测 compose up -d 的重建缺口
