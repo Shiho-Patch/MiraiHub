@@ -51,6 +51,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from admin import client_profile as cprofile
+from admin import env_guard
 from admin.db import SessionLocal, get_db
 from admin.models import Account, ModelConfig, SystemSetting
 from admin.security import (audit_secret_access, clean_display_name, require_admin,
@@ -119,13 +120,22 @@ def _url_change_requires_password() -> bool:
     return _env_flag("SYNC_URL_CHANGE_REQUIRE_PASSWORD")
 
 
-def _is_desktop_client() -> bool:
-    """桌面端的 ADMIN_PASSWORD 是壳自动生成的，用户无法用于二次确认。
+def _is_local_client() -> bool:
+    """本机客户端（桌面 EXE / 安卓 WebView）的 ADMIN_PASSWORD 是壳随机生成的。
 
-    桌面端仍由 require_admin 校验已登录会话，因此修改同步目标继续受管理员
-    鉴权保护，不再要求用户输入不可见的随机密码。
+    `desktop/app.py` 与 `android/python/android_runtime.py` 都用
+    `secrets.token_urlsafe(32)` 现生成口令并直接写进进程环境，用户既看不到也
+    改不了 —— 让他在「改同步地址」时输入这个口令，等于把功能彻底锁死（#197
+    报的就是这个）。
+
+    但**不能**因此把鉴权一起放掉：
+      * 路由仍然挂在 `require_admin` 上，改地址照样要有有效会话；
+      * 判定走 `env_guard.local_runtime()` 而不是裸读环境变量 —— 它内部已经
+        做了 `IS_PROD → False` 的硬断言（2026-11-02 事故：生产 `.env` 误带
+        `WORKBUDDY_DESKTOP=1` 会绕过 /admin 全部鉴权），线上永远拿不到这个
+        豁免；顺带把同样随机口令的安卓端一起覆盖。
     """
-    return _env_flag("WORKBUDDY_DESKTOP")
+    return env_guard.local_runtime()
 
 
 def _generate_device_secret() -> str:
@@ -338,7 +348,8 @@ def get_config(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
         "secret_revealable": True,
         "is_auto_generated": is_auto,  # 本次是否为自动生成
         "https_only": not _allow_http(),
-        "desktop_client": _is_desktop_client(),
+        # 字段名沿用 `desktop_client`（前端已在用），实际含义是「本机客户端」。
+        "desktop_client": _is_local_client(),
     }
 
 
@@ -364,7 +375,8 @@ def save_config(body: SyncConfigIn, _: bool = Depends(require_admin),
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         # 修改**已有**的同步地址 = 改变「全部凭证发往哪里」：可选二次确认。
-        if (current_url and not _is_desktop_client()
+        # 本机客户端跳过（口令是壳随机的、用户不知道），鉴权仍由 require_admin 承担。
+        if (current_url and not _is_local_client()
                 and (_url_change_requires_password() or body.admin_password)):
             if not _verify_admin_password(db, body.admin_password):
                 raise HTTPException(status_code=403,

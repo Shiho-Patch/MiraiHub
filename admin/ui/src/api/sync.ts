@@ -66,7 +66,7 @@ export interface SyncConfigPayload {
   secret_revealable?: boolean
   /** 新后端：线上地址只接受 https（SYNC_ALLOW_HTTP 未开）。 */
   https_only?: boolean
-  /** 桌面端使用随机本机口令；已登录会话负责管理员鉴权。 */
+  /** 本机客户端（桌面 EXE / 安卓）用壳随机生成的后台口令，用户不可知；鉴权由已登录会话承担。 */
   desktop_client?: boolean
   is_auto_generated: boolean
   last_push_at?: number | string | null
