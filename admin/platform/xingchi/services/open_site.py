@@ -124,6 +124,35 @@ def _visible_desktop_available() -> bool:
     return platform.system() != "Linux" or bool(os.environ.get("DISPLAY"))
 
 
+def capability() -> dict:
+    """登录类入口依赖的浏览器能力，供控制台提前禁用并给出原因。
+
+    返回三件事：`browser`（Chromium 可执行文件）、`desktop`（可见桌面 / DISPLAY）、
+    `login_in_browser`（人工登录抓取、预填登录页是否可用）。`batch_register` 只要求
+    `browser`：它可以在 Xvfb 虚拟显示里自动过 Turnstile，不需要用户看到窗口。
+    """
+    binary = ""
+    try:
+        binary = _BrowserHost().binary
+    except Exception:  # noqa: BLE001 - 能力探测失败按不可用上报
+        binary = ""
+    desktop = _visible_desktop_available()
+    reason = ""
+    if not desktop:
+        reason = ("当前是没有可见桌面的 Linux 服务端（VPS / 容器常见），"
+                  "无法打开人工登录窗口；请在本机浏览器登录后导入凭据 JSON")
+    elif not binary:
+        reason = ("服务器未找到 Chromium / Chrome，无法打开登录窗口；"
+                  "请安装 chromium 并设置 XINGCHI_BROWSER，或改用导入凭据")
+    return {
+        "browser": binary,
+        "desktop": desktop,
+        "login_in_browser": bool(binary and desktop),
+        "batch_register": bool(binary),
+        "reason": reason,
+    }
+
+
 def _form_script(email: str | None, password: str | None) -> str:
     # Run only in a CDP-created isolated world after trusted frame validation.
     # Its native globals are separate from the page's main-world globals.

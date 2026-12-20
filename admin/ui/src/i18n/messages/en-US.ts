@@ -1170,6 +1170,7 @@ export const enUS: Record<MessageKey, string> = {
   'page.accounts.batchRegisterStarted': 'Batch registering {count} account(s)',
   'page.accounts.batchRegisterDone': 'Batch register done: {ok} ok, {failed} failed',
   'add.method.scanBlocked': 'This deployment has local scanning disabled (APP_ENV=prod). Set ADMIN_ALLOW_LOCAL_SCAN=1 in .env and restart if you need it',
+  'add.method.browserLoginBlocked': 'The server cannot open a manual browser login window (a headless VPS / container has no visible desktop, or Chromium is not installed). Use "Import account" with the Xingchi credential JSON, or run on a local desktop.',
   'add.scan.noDir': 'No client sign-in directory found: {dir}',
   'add.scan.unknownPath': 'unknown path',
   'add.scan.found': 'Found {count} client accounts',
@@ -1179,6 +1180,9 @@ export const enUS: Record<MessageKey, string> = {
     'Paste the authorized JSON after auth (the .info file in the client data directory). The server validates the structure and verifies it against upstream.',
   'add.manual.hintOther':
     'Paste this platform\'s credential JSON (token / cookie / account password; fields vary). The server validates the structure and verifies it against upstream.',
+  'add.manual.hintXingchi':
+    'Paste the Xingchi credential JSON: {"email":"...","password":"...","refresh_token":"...","access_token":"...","key":"sk-..."}. '
+    + 'email is required; refresh_token / access_token can be exported from a browser login, and key is optional.',
   'add.result.duplicated': 'This account already exists (#{id}); updated with the new credentials',
   'add.result.added': 'Added {name} ({platform})',
   'add.result.account': 'account',

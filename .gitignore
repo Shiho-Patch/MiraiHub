@@ -226,6 +226,8 @@ tests/*
 !tests/test_xingchi_import.py
 # issue #196：jar 续期 / 自动重登链路缺口与可观测性
 !tests/test_issue196_jar_relogin_visibility.py
+# issue #200：星驰浏览器登录入口在无头 VPS / 容器里的能力校验
+!tests/test_issue200_xingchi_login_capability.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 

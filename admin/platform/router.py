@@ -213,9 +213,32 @@ def list_platforms(_: bool = Depends(require_admin), db: Session = Depends(get_d
             "fs_ops": {
                 "allowed": env_guard.fs_ops_allowed(),
             },
+            "xingchi_login": _xingchi_login_capability(),
             "app_env": env_guard.APP_ENV,
         },
     }
+
+
+def _xingchi_login_capability() -> dict:
+    """星驰人工登录入口（需要服务端有可见桌面 + Chromium）是否可用。
+
+    探测失败按不可用上报：控制台禁用「浏览器登录抓取 / 随机注册」并说明原因，
+    与 /api/xingchi/login-capture 的预检同一套判定（services/open_site.capability）。
+    """
+    try:
+        from admin.platform.xingchi.services import open_site
+
+        cap = open_site.capability()
+        return {
+            "available": bool(cap.get("login_in_browser")),
+            "browser": bool(cap.get("browser")),
+            "desktop": bool(cap.get("desktop")),
+            "reason": str(cap.get("reason") or ""),
+        }
+    except Exception:  # noqa: BLE001 - 能力探测不能拖垮平台列表
+        logger.debug("xingchi 登录能力探测失败", exc_info=True)
+        return {"available": False, "browser": False, "desktop": False,
+                "reason": "服务端登录能力探测失败"}
 
 
 @router.get("/current")

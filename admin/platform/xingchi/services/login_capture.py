@@ -546,6 +546,22 @@ def capture(job=None, *, email_hint: str = "", account_id: int | None = None,
             stored_password = str(password_hint or auto_password)
         else:
             email_hint = stored_email or email_hint
+        # VPS / 容器部署的硬边界：登录抓取与单号随机注册都是「人在浏览器窗口里
+        # 手动点登录/注册并过 Turnstile」。没有可见桌面时，BrowserHost 会起一个
+        # Xvfb 把窗口藏在虚拟屏里 —— 用户看不到，任务白等 5 分钟才超时。这里先
+        # 判能力再建临时目录，直接给出可执行的替代路径（导入账号 / 批量注册）。
+        if not xbrowser.find_browser():
+            raise CaptureError(
+                "browser_unavailable",
+                "服务器上未找到 Chromium / Chrome，无法打开登录窗口。"
+                "VPS / 容器部署请安装 chromium 与 xvfb（或设置 XINGCHI_BROWSER），"
+                "也可以在本机浏览器登录星驰后，把凭据 JSON 导入「添加账号 → 导入账号」")
+        if not xbrowser.has_visible_desktop():
+            raise CaptureError(
+                "desktop_required",
+                "当前是没有可见桌面的 Linux 服务端（VPS / 容器常见），"
+                "人工浏览器登录窗口无法操作。请在本机浏览器登录星驰后，"
+                "把凭据 JSON 导入「添加账号 → 导入账号」；批量自动注册可用「批量注册」")
         # Keep profile creation inside the lock's cleanup scope: mkdtemp and all
         # later setup steps may fail before the browser is fully initialized.
         profile = tempfile.mkdtemp(prefix="miraihub-login-")

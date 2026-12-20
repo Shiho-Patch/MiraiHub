@@ -90,6 +90,16 @@ def find_browser() -> str:
     return ""
 
 
+def has_visible_desktop() -> bool:
+    """Linux 上没有 DISPLAY 就是无头环境。
+
+    `BrowserHost._start_display()` 会自动拉起 Xvfb，但那块屏幕只存在于服务端
+    进程里、用户看不到也点不到 —— 自动化建号能用，人工登录窗口不能用。
+    Windows / macOS 默认有桌面，返回 True。
+    """
+    return platform.system() != "Linux" or bool(os.environ.get("DISPLAY"))
+
+
 def _port_open(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.create_connection((host, port), timeout=0.6):
@@ -161,7 +171,7 @@ class BrowserHost:
                 return self.status()
             if not self.binary:
                 raise RuntimeError(
-                    "找不到 Chromium 系浏览器。安装 chromium / google-chrome，"
+                    "找不到 Chromium 系浏览器。VPS / 容器部署请安装 chromium 与 xvfb，"
                     "或设置环境变量 XINGCHI_BROWSER 指向可执行文件。")
 
             self._start_display()

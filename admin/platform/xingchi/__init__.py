@@ -86,6 +86,8 @@ def install() -> None:
             # 交互式浏览器登录 / 单次随机注册 / 批量注册（程序化建号）
             "actions": ["browser-login", "random-register", "batch-register",
                         "checkin", "refresh-quota", "import", "export"],
+            # 登录类入口（browser-login / random-register）是否可用，运行时按
+            # 服务端能力覆盖；见 platform/router.py 的 login_capability 注入。
             "quota_unit": "round",
             "quota_unit_label": "轮次",
             "batch_register": True,

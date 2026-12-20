@@ -1184,6 +1184,7 @@ export const zhCN = {
   'page.accounts.batchRegisterStarted': '已开始批量注册 {count} 个账号，进度见提示',
   'page.accounts.batchRegisterDone': '批量注册完成：成功 {ok}，失败 {failed}',
   'add.method.scanBlocked': '当前部署关闭了本机扫描（APP_ENV=prod）。需要时在 .env 设 ADMIN_ALLOW_LOCAL_SCAN=1 并重启服务',
+  'add.method.browserLoginBlocked': '当前服务端无法打开人工浏览器登录窗口（纯 VPS / 容器没有可见桌面，或未安装 Chromium）。请改用「导入账号」粘贴星驰凭据 JSON，或在本机部署运行。',
   'add.scan.noDir': '没有找到客户端登录目录：{dir}',
   'add.scan.unknownPath': '未知路径',
   'add.scan.found': '发现 {count} 个客户端账号',
@@ -1193,6 +1194,9 @@ export const zhCN = {
     '粘贴 auth 之后的授权 JSON（客户端 data 目录里的 .info 内容）。服务端会做结构校验并真调上游验证。',
   'add.manual.hintOther':
     '粘贴该平台的凭证 JSON（token / cookie / 账号密码等，字段以平台为准）。服务端会做结构校验并真调上游验证。',
+  'add.manual.hintXingchi':
+    '粘贴星驰的凭据 JSON：{"email":"...","password":"...","refresh_token":"...","access_token":"...","key":"sk-..."}。'
+    + 'email 必填；refresh_token / access_token 可来自本机浏览器登录后的导出，key 可选（没有 key 会跳过调度，需补建）。',
   'add.result.duplicated': '该账号已存在（#{id}），已用新凭证覆盖更新',
   'add.result.added': '已添加 {name}（{platform}）',
   'add.result.account': '账号',

@@ -260,6 +260,14 @@ export const usePlatformStore = defineStore('platform', () => {
   const localScanAllowed = computed<boolean>(() => capabilities.value.local_scan?.allowed !== false)
   const localScanReason = computed<string>(() => String(capabilities.value.local_scan?.reason || ''))
 
+  /** 服务端能不能开人工浏览器登录窗口（星驰登录抓取 / 随机注册）。 */
+  const browserLoginAllowed = computed<boolean>(() =>
+    capabilities.value.xingchi_login?.available !== false,
+  )
+  const browserLoginReason = computed<string>(() =>
+    String(capabilities.value.xingchi_login?.reason || ''),
+  )
+
   /**
    * 「客户端参数」页在这个部署里可用吗（`/api/client-profile*`）。
    *
@@ -397,6 +405,8 @@ export const usePlatformStore = defineStore('platform', () => {
     capabilities,
     localScanAllowed,
     localScanReason,
+    browserLoginAllowed,
+    browserLoginReason,
     clientProfileAllowed,
     clientProfileReason,
     loaded,

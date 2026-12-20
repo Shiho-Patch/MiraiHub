@@ -180,6 +180,7 @@ def status(_=Depends(require_admin)):
             "usable": len(xaccounts.usable(db)),
             "sticky_sessions": xaccounts.sticky_count(),
             "browser": xbrowser.BrowserHost().status(),
+            "login_capability": xopen.capability(),
         }
     finally:
         db.close()
@@ -323,6 +324,10 @@ def browser_start(_=Depends(require_admin)):
     """预热浏览器（第一次批量建号前点一下，省掉首号 30 秒冷启动）。"""
     try:
         return {"ok": True, **xbrowser.BrowserHost().ensure()}
+    except RuntimeError as exc:
+        # 缺 Chromium / Xvfb / 图形库是部署环境问题，不是 500 内部错误；
+        # 把可执行的原因回给前端，而不是只留 traceback。
+        raise HTTPException(503, f"浏览器启动失败：{exc}") from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"浏览器启动失败：{exc}") from exc
 
@@ -845,6 +850,15 @@ def login_capture(body: LoginCaptureBody | None = None, _=Depends(require_admin)
         return xlogin.capture(job, account_id=body.account_id,
                               email_hint=body.email or "",
                               mode=body.mode, password_hint=body.password or "")
+
+    # 无头服务端预检：人工登录/单号随机注册要在可见窗口里操作，缺浏览器或没有
+    # 可见桌面时当场拒收，不建一个必失败、要等 5 分钟超时的后台任务。
+    cap = xopen.capability()
+    # 两条都是单号流程：登录抓取让人在窗口里登录；随机注册只预填，要人点「注册」
+    # 并手动过 CF。都离不开可见窗口，不能拿 batch_register 的 Xvfb 能力放行。
+    if not cap["login_in_browser"]:
+        return {"ok": False, "error": cap["reason"],
+                "code": "desktop_required" if cap["desktop"] is False else "browser_unavailable"}
 
     title = "浏览器随机注册（星驰）" if body.mode == "register" else "浏览器登录抓取（星驰）"
     job = jobrunner.RUNNER.start(key, 1, worker, title=title)

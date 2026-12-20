@@ -593,6 +593,8 @@ const addOptions = computed<DropdownOption[]>(() =>
 const addMethodContext = computed(() => ({
   localScanAllowed: platformStore.localScanAllowed,
   localScanReason: platformStore.localScanReason,
+  browserLoginAllowed: platformStore.browserLoginAllowed,
+  browserLoginReason: platformStore.browserLoginReason,
 }))
 
 const addOpen = ref(false)
@@ -747,7 +749,10 @@ function onAddMode(key: string): void {
   else openAddDrawer(mode as AddDrawerKind)
 }
 
-const browserLoginAllowed = computed(() => Boolean(methodOf(platformSpec.value, 'browser-login', addMethodContext.value, t)))
+const browserLoginAllowed = computed(() => {
+  const method = methodOf(platformSpec.value, 'browser-login', addMethodContext.value, t)
+  return Boolean(method) && !method?.disabledReason
+})
 
 // 已打开表单也不能跨越平台切换/能力撤回继续提交。
 watch(() => methodOf(platformSpec.value, 'batch-register', addMethodContext.value, t), (method) => {
@@ -1210,6 +1215,10 @@ function onAccountAdded(): void {
       <p v-if="isXingchi && rewardFailed" class="acc-reward-note" role="status">
         {{ t('page.accounts.rewardStatusLoadFailed') }}
         <Btn variant="quiet" size="sm" :loading="rewardLoading" @click="rewards.load()">{{ t('page.accounts.rewardLogRetry') }}</Btn>
+      </p>
+      <p v-if="isXingchi && !platformStore.browserLoginAllowed && platformStore.browserLoginReason"
+         class="acc-reward-note" role="status" data-test="xingchi-login-unavailable">
+        {{ platformStore.browserLoginReason }}
       </p>
 
       <!-- 骨架按表格节奏排：工具栏 34px + 表头 + 10 行 × --row-h（44px），数据到来不跳动（11 §4-1）。 -->

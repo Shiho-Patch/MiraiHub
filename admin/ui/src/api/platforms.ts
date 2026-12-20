@@ -120,6 +120,19 @@ export interface PlatformCapabilities {
     allowed?: boolean
   }
   app_env?: string
+  /**
+   * 服务端本机能不能开「人在窗口里操作」的登录入口。
+   *
+   * 星驰的浏览器登录抓取 / 单号随机注册 / 预填登录页都要服务端拉起带界面的
+   * Chromium；纯 VPS / 容器没有桌面时窗口看不到，点下去只会在后台空等。
+   * 老后端没有这个字段 → `undefined`，按可用处理（保持旧行为）。
+   */
+  xingchi_login?: {
+    available?: boolean
+    browser?: boolean
+    desktop?: boolean
+    reason?: string
+  }
 }
 
 export interface PlatformListPayload {

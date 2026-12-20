@@ -458,6 +458,9 @@ export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec |
 export interface AddMethodContext {
   localScanAllowed?: boolean
   localScanReason?: string
+  /** 服务端能不能开人工浏览器登录窗口（星驰登录抓取 / 随机注册）。false 时禁用并给原因。 */
+  browserLoginAllowed?: boolean
+  browserLoginReason?: string
 }
 
 export function addMethodsFor(
@@ -488,10 +491,22 @@ export function addMethodsFor(
     ? ((spec as unknown as { actions: string[] }).actions)
     : []
   if (declaredActions.includes('browser-login')) {
-    methods.push({ key: 'browser-login', label: tr('add.method.browserLogin') })
+    methods.push({
+      key: 'browser-login',
+      label: tr('add.method.browserLogin'),
+      disabledReason: context?.browserLoginAllowed === false
+        ? (context.browserLoginReason || tr('add.method.browserLoginBlocked'))
+        : undefined,
+    })
   }
   if (declaredActions.includes('random-register')) {
-    methods.push({ key: 'random-register', label: tr('add.method.randomRegister') })
+    methods.push({
+      key: 'random-register',
+      label: tr('add.method.randomRegister'),
+      disabledReason: context?.browserLoginAllowed === false
+        ? (context.browserLoginReason || tr('add.method.browserLoginBlocked'))
+        : undefined,
+    })
   }
   if (declaredActions.includes('batch-register') && !importOnly) {
     methods.push({ key: 'batch-register', label: tr('add.method.batchRegister') })
@@ -1098,6 +1113,7 @@ export function manualHint(
   const tr = translate ?? defaultTranslate
   const storage = storageOf(spec)
   if (storage === 'workbuddy' || storage === 'codebuddy') return tr('add.manual.hintWorkbuddy')
+  if (storage === 'xingchi') return tr('add.manual.hintXingchi')
   return tr('add.manual.hintOther')
 }
 

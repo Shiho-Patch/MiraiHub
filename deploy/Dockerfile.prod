@@ -50,6 +50,12 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY requirements.txt ./
 RUN pip install -i ${PIP_INDEX_URL} -r requirements.txt
 
+# 无人值守 VPS / 容器里的浏览器侧：星驰批量建号需要 Chromium + Xvfb
+# （BrowserHost 在 Linux 无 DISPLAY 时会自动拉起 Xvfb）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium xvfb fonts-liberation ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # ---- 服务端代码（白名单）----
 COPY admin ./admin
 COPY --from=ui-build /ui/dist ./admin/ui/dist
