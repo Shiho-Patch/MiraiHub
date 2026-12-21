@@ -111,6 +111,10 @@ def begin() -> dict:
     qr_value = "%s%s?code=%s&appname=%s&source=platform" % (
         SITE_ORIGIN, scan_path, qrcode_code, urllib_parse_quote(BRAND))
     auth_id = "raccoon-auth-%d-%s" % (int(time.time() * 1000), qrcode_code[-8:])
+    # 同源 SVG 地址：管理台抽屉用 <img src> 渲染二维码，前端 `authStateOf`
+    # 只认 qr_image 这类图片字段，不认原始内容 `qr_value`；缺这个字段时
+    # 抽屉永远停在「正在生成二维码…」（2026-12-19 实测）。
+    qr_image = "/api/raccoon/auth/qr.svg?auth_id=%s" % urllib_parse_quote(auth_id)
     now = time.time()
     with _lock:
         _cleanup_locked(now)
@@ -118,6 +122,7 @@ def begin() -> dict:
             "auth_id": auth_id,
             "qrcode_code": qrcode_code,
             "qr_value": qr_value,
+            "qr_image": qr_image,
             "created_at": now,
             "expires_at": now + expires_in,
             "poll_interval": poll_interval,
@@ -127,6 +132,8 @@ def begin() -> dict:
     return {
         "auth_id": auth_id,
         "qr_value": qr_value,
+        "qr_image": qr_image,
+        "ready": True,
         "expires_in": expires_in,
         "poll_interval": poll_interval,
         "status": "pending",
@@ -366,6 +373,10 @@ def _public(sess: dict) -> dict:
         "done": status == "done",
         "account": sess.get("account"),
         "error": sess.get("error"),
+        # 图片地址每次轮询都带上：前端把 poll 结果 merge 进 session，缺了它
+        # 会被空值覆盖（本次修复前 begin 本来就没给，抽屉占位出不来二维码）。
+        "qr_image": sess.get("qr_image") or "",
+        "ready": bool(sess.get("qr_image")),
         # 扫码会话缺 IAM 确认时单独标出来：前端据此提示
         # 「去客户端登录一次 / 改用扫描入库」，而不是笼统地说「授权失败」。
         "confirm_required": bool(sess.get("confirm_required")),

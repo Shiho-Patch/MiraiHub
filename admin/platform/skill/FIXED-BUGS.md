@@ -2196,6 +2196,64 @@ usage 37/30 tok + `[DONE]`）；故意用非法 role → 明确 error 帧 + 终�
 
 ---
 
+## 五·补53 ★★★ Loomy：流中断没有终止帧 + 堵塞退避只有 518ms
+
+**现象**（2026-12-19 线上原话）：
+
+```
+重试延迟：518 毫秒
+失败原因：Stream ended without finish_reason
+```
+
+平台 loomy，上游在堵。同一条请求反复重试，每次都在半秒后再撞一次；
+网关侧看着像「一直在换号」，用户侧只看到一直失败。
+
+**根因**（两个，必须一起修）：
+
+1. **流中间断掉时没有终止帧**。堵塞期上游最典型的死法是读到一半连接被
+   重置 / 读超时。原异常链是：
+   `client.chat_stream` 的读循环 → 抛原生 `OSError` / `IncompleteRead` →
+   穿过 `_sse_from_chunks` 的 `for chunk in chunks:` → 一路抛到 ASGI 层。
+   响应头早已发出、收不回来，`StreamingResponse` 的迭代器中断 —— 客户端只
+   看到「流结束了却没有 finish_reason」，然后按自己的退避重试。
+   `client.chat_stream` 里「流里也可能夹着整段 JSON 错误体」那段注释说的是
+   同一类死法，但只覆盖「能解析成错误体」的情形，**传输层断流没覆盖**。
+   慢路径「上游建连失败」那一支同样只发 error + `[DONE]`，缺 finish_reason。
+
+2. **退避没区分「边缘抖动」和「平台堵塞」**。`network` / `bad_response` 与
+   `upstream_error`(502/503/504) 共用 `_backoff_seconds`：第一次失败只睡
+   500ms（日志里的 518ms = 500ms + 开销）。边缘抖动几百毫秒就恢复，够了；
+   平台堵塞不是 —— 0.5 秒后重试只会再堵一次，8 次重试预算在 4 秒内打光，
+   最后回 503。
+
+**修法**：
+
+| 位置 | 改动 |
+|---|---|
+| `loomy/core/client.py` | 新增 `_guarded()`：读流期间的传输层异常 → `UpstreamError(kind="network")`，顺带上报哨兵 |
+| `loomy/gateway.py::_sse_from_chunks` | chunk 循环改用 `_guarded_source()` 包住，异常收成 `interrupted` 不再外抛；随后补 error 帧 + `finish_reason=stop` + usage + `[DONE]` |
+| `loomy/gateway.py::_terminal_frames` | 新增：合成合法收尾（error 帧可选 + stop + usage + `[DONE]`） |
+| `loomy/gateway.py::_StreamLease.read` | 兜底网：异常一律翻成终止帧；`terminated` 标记避免再读已死生成器；不再抛给 ASGI |
+| `loomy/gateway.py`（慢路径建连失败） | 改走 `_terminal_frames`（原来缺 finish_reason） |
+| `loomy/gateway.py::_retry_backoff_seconds` | 新增：按 kind 分档 —— 边缘抖动 0.5/1/2/3s，平台堵塞 **1.5/3/6/6s**，±15% 抖动 |
+| `loomy/gateway.py`（两处 `note_failure`） | 堵塞类 `count_error=False`：不是这个号的错，别把整池好号刷成坏号（`err_count` 会进选号权重与熔断） |
+
+**验证**：
+
+```powershell
+python -m pytest tests/test_loomy_congestion_terminal.py tests/test_loomy_stream_ownership.py -q
+```
+
+断言点：三种中断（`UpstreamError/network`、`bad_response`、裸 `OSError`）产出的
+SSE 都以 `finish_reason: "stop"` + `[DONE]` 收尾，且 `holder["error"]` 非空
+（不会记成绿勾）；`_retry_backoff_seconds(1, "network") == 1.5`。
+
+**同类风险**：`admin/routers/proxy.py` 的截断分支仍用
+`pool.rotate_backoff_async(min(rotate_idx, 1))`（500ms ±25%，也会出现 518ms 这种
+数）。那是默认平台链路，本次未动；若 workbuddy 侧出现同样现象，照这个口径一起改。
+
+---
+
 ## 六、运维
 
 ### 6.1 改完代码没真正重启

@@ -276,13 +276,52 @@ async def _join_gate_middleware(request: Request, call_next):
 #:
 #: 抽成常量的另一个原因：新版路由在响应上**显式**带上它，这样即使以后有人
 #: 改了中间件的路径分支，新版页面也不会静默丢掉 CSP。
+#: 后台页面的 CSP。
+#:
+#: ## 为什么给极验开了口子（2026-12-19）
+#
+# 控制台里嵌了「获取验证码」的极验滑块（`admin/ui/src/components/SmsCaptchaButton.vue`），
+# 用途只有一个：AStudio 发码前的挑战必须由人在浏览器里拖一次 —— 把它嵌进来之后，
+# 授权就彻底不依赖本机浏览器（云上部署也能用）。
+#
+# 极验 v3 的 SDK 只能从它自己的域加载，挑战图片/接口也在那几个域上，所以：
+#
+#   script-src   +static.geetest.com / dn-staticdown.qbox.me   （SDK，按挑战类型再加载子脚本）
+#   connect-src  +api.geetest.com / static.geetest.com         （ajax.php / get.php 校验）
+#   img-src      +static.geetest.com / dn-staticdown.qbox.me   （滑块底图）
+#   frame-src    +static.geetest.com                            （部分形态用 iframe 承载）
+#
+# **只放这几个域，不放 'unsafe-inline' / 'unsafe-eval'**：极验自己的脚本是外链，
+# 内联脚本仍然一律不执行，控制台自身的 XSS 面没有变大（2026-11-28 收紧的那两条
+# 依然生效）。真要更严，可以把滑块放进同源 sandbox iframe 再 postMessage 回传，
+# 但那是另一笔改造；这里先按「最小必要域」放行。
+#: 极验那几个域。**http 与 https 都要列**：v3 SDK 按当前页面的 scheme 拼请求，
+#: 控制台走 http（回环部署）时它请求的是 `http://api.geetest.com/gettype.php`，
+#: 只放 https 会被 CSP 拦下，表现是极验内部报 508、滑块永远不出来。
+_GT_HOSTS = ("static.geetest.com", "api.geetest.com",
+             "dn-staticdown.qbox.me", "monitor.geetest.com",
+             # 极验的备用域：主域抖动时 SDK 会自己回落到 geevisit
+             "static.geevisit.com", "api.geevisit.com")
+_GT_SCRIPT = " ".join("http://%s https://%s" % (host, host) for host in _GT_HOSTS)
+_GT_CONNECT = " ".join("http://%s https://%s" % (host, host)
+                       for host in ("api.geetest.com", "static.geetest.com",
+                                    "monitor.geetest.com", "api.geevisit.com",
+                                    "static.geevisit.com"))
+_GT_IMG = " ".join("http://%s https://%s" % (host, host)
+                   for host in ("static.geetest.com", "dn-staticdown.qbox.me",
+                                "static.geevisit.com"))
+
 _ADMIN_CSP = (
     "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self'; "
+    "script-src 'self' " + _GT_SCRIPT + "; "
+    # style-src 也要放行：极验的「皮肤」是一张外链 CSS
+    # （`static.geetest.com/static/wind/style.*.css`）。只放 script 的话，
+    # SDK 会报「皮肤加载失败」，滑块容器高度为 0 —— 这条踩过。
+    "style-src 'self' 'unsafe-inline' " + _GT_SCRIPT + "; "
+    "img-src 'self' data: blob: " + _GT_IMG + "; "
+    "font-src 'self' data: " + _GT_SCRIPT + "; "
+    "connect-src 'self' " + _GT_CONNECT + "; "
+    "frame-src http://static.geetest.com https://static.geetest.com; "
     "media-src 'self' blob:; "
     "object-src 'none'; base-uri 'self'; "
     "frame-ancestors 'none'; form-action 'self'"

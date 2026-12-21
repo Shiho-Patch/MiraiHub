@@ -24,6 +24,7 @@ import urllib.request
 from admin.db import SessionLocal
 from admin.models import Account
 from admin.platform.gateway import AccountOps, ClientProbe, Gateway
+from admin.platform.xingchi import switch as xswitch
 from admin.platform.xingchi.services import accounts as xaccounts
 
 logger = logging.getLogger("admin.platform.xingchi.platform_gateway")
@@ -152,6 +153,10 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None = None,
          timeout: float = 45.0) -> tuple[int, dict]:
+    # 平台总闸（见 switch.py）：关闭后一个上游请求都不发。这条是**所有**控制面
+    # 请求的唯一出口，放在最前面，签到 / 余额 / 健康 / 建号一律本地短路。
+    if xswitch.disabled():
+        return 0, {"skipped": "platform_disabled"}
     # 站点正在限流时，后台任务（签到 / 余额 / 建号）不要跟着一起撞：
     # 一次都不打，等退避窗口过去。返回 (0, skipped) 而不是抛错 —— 调用方
     # 一律按「这轮没做成」处理，不会把号标坏。
@@ -368,7 +373,7 @@ def _create_key(access_token: str, *, name: str = "miraihub-auto",
 #: 这类 `status == 0` **不是失败**：一次上游都没打。重试只会白等 0.6 秒，
 #: 再记一条「重试 N 次仍失败」，把日志刷成每秒两条 —— 2026-12-09 13:51
 #: 控制面熔断那 10 分钟里，47 个号 × 2 次尝试堆出来的就是这堆噪音。
-_GATE_SKIPS = ("rate_limited", "control_api_paused")
+_GATE_SKIPS = ("rate_limited", "control_api_paused", "platform_disabled")
 
 
 def _gate_skipped(payload) -> str:
@@ -1004,6 +1009,9 @@ class XingchiGateway(Gateway):
         一次流程要发十几到几十个上游请求、可能跑几十秒，复用调用方的事务会
         把一个长事务压在号池上，反而拖慢选号。
         """
+        if xswitch.disabled():
+            return {"ok": True, "skipped": "platform_disabled",
+                    "summary": "星驰平台已关闭，未执行"}
         from admin.platform.xingchi.services import rewards as xrewards
 
         if account_id:
@@ -1096,6 +1104,9 @@ def _run_refresh_balance() -> dict:
     定时余额刷新由 services/balance.py 统一承载（每账号刷新预留、账号锁内的
     轮换凭据落盘、取消与就绪代次门闩）。这里只做委托，不再保留第二套轮询。
     """
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮余额刷新跳过"}
     from admin.lifecycle import get_lifecycle
     from admin.platform.xingchi.services import balance
 
@@ -1125,6 +1136,9 @@ def _run_reset_rounds() -> dict:
 
 
 def _run_checkin_all() -> dict:
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮签到跳过"}
     db = SessionLocal()
     try:
         return XingchiGateway().account_ops().checkin(db)
@@ -1138,6 +1152,9 @@ def _run_rewards_all() -> dict:
     结果会被调度器整段写进 `schedules.last_result`，所以这里只交出
     **脱敏后的摘要**：逐号只留 账号/签到状态/金额/抽了几次/开了几个/余额/错误。
     """
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮签到与转盘跳过"}
     from admin.platform.xingchi.services import rewards as xrewards
 
     paused = _site_paused()

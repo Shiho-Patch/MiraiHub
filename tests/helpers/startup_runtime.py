@@ -95,6 +95,11 @@ class Runtime:
         self.module = module
         for name in ('admin', 'admin.platform', 'admin.platform.xingchi', 'admin.platform.xingchi.services'):
             module(name)
+        # 平台总闸（`admin/platform/xingchi/switch.py`）：`start_startup_catchup` 的
+        # 函数体里有 `from admin.platform.xingchi import switch`，那是**运行期**
+        # import。合成包 `__path__` 是空的，不在这里补一个合成子模块就会
+        # `ImportError: cannot import name 'switch'`。沙箱语义 = 平台启用。
+        module('admin.platform.xingchi.switch', disabled=lambda: False, enabled=lambda: True)
         logger = logging.getLogger('synthetic.startup-hook')
         logger.addHandler(logging.NullHandler())
         self.lifecycle_module = selected(module('admin.lifecycle'), self.tree, 'admin/lifecycle.py', {

@@ -202,6 +202,13 @@ def canonical_key(model_id: str, display: str = "") -> str:
         if not text:
             keys.append("")
             continue
+        # 小浣熊的上游 id 带平台前缀 `sn-`（`sn-deepseek-v4-1-flash-1214`），
+        # 与别家同款（`deepseek-v4.1-flash-1214`）只差这个前缀；不剥掉会被
+        # 拆成两组：聚合视图多出一条孤立的 sn-…，非聚合视图也拿不到
+        # `-raccoon` 后缀（2026-12-19 实测：`/v1/models` 里找不到
+        # `sn-deepseek-v4-1-flash-1214-raccoon`）。
+        if text.lower().startswith("sn-"):
+            text = text[3:]
         lowered = _strip_noise(text)
         # 别名表在 import 时就摊平成一张 dict（见 `_ALIAS_INDEX`）：
         # 原来这里是「for key, names in KNOWN_ALIASES / for name in names」的

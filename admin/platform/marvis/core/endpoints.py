@@ -209,12 +209,63 @@ MODEL_TABLE = (
      # 颜色」，答「红色，蓝色」；反向配色答反、无图时明确回「没有收到截图」
      # —— 这个模型本来就是多模态的。
      {"reasoning": True, "tools": True, "vision": True}),
-    ("deepseek-v4-pro-external", "deepseek-v4-pro-202606", 1_000_000,
+    # ⚠ 2026-12-18 实测：**槽位名还是老的，后端已经不是 Pro 了**。
+    # 拿这个槽位打一发，上游回报 `model=deepseek-v4.1-flash-external`
+    # （且带 `venusMarker`）。名字里的 `pro` 现在只说明「这个槽位曾经绑
+    # Pro」——对外再写 Pro 就是在骗选模型的人。
+    #
+    # 槽位名不能跟着改（改了就是 400 无效模型 id），所以：显示名按实测
+    # 改成真实后端 + 槽位标注，可读名仍是 `deepseek-v4-pro`，存量客户端
+    # 配置照旧能打通。
+    ("deepseek-v4-pro-external", "deepseek-v4.1-flash-external（pro 槽位）",
+     1_000_000, {"reasoning": True, "tools": True}),
+    # 同上：上游回报 `model=deepseek-v4-flash-volcengine`（火山引擎通道）。
+    ("hy3-preview-agent", "deepseek-v4-flash-volcengine", 1_000_000,
      {"reasoning": True, "tools": True}),
-    ("hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000,
-     {"reasoning": True, "tools": True}),
+    # ── 2026-12-18 上游新增，真实账号逐个实测（均 200 出字）──
+    #
+    # 为什么必须手抄：Marvis 的模型网关**没有** `/v1/models`（见
+    # `client.list_models`），目录只能人工维护。上游加了槽位不会通知任何
+    # 人，缺一条的现场表现就是「目录里查不到、但直接发 model 能出字」。
+    # 这一批是 2026-12-18 冒出来的三个（外加 `hy4-flash`，见下）。
+    #
+    # `deepseek-v4.1-flash-external` 是 DeepSeek 官方通道（回报带
+    # `venusMarker`，实测 0.9s 出字，显著快于 main-auto）。
+    # vision 实测过，与 main-auto 同一套判据：64×64 左红右蓝图答
+    # 「红色，蓝色」。
+    ("deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 128_000,
+     {"reasoning": True, "tools": True, "vision": True}),
+    # 混元系（上游回报 `model=hy4`）。上下文按 128_000 保守登记 ——
+    # **未实测上限**，宁小不大：标大只会让网关放过去、然后在生成中途被
+    # 上游截断，比本地先拒更难查。
+    #
+    # vision 同样实测过：两次独立请求都答对「红色 蓝色」。模型**自述**
+    # 「不具备图像识别能力」是元认知错误，判能力看实际出图结果。
+    ("hy4", "hy4", 128_000,
+     {"reasoning": True, "tools": True, "vision": True}),
+    # `hy4-preview` 上游回报 `model=hy4` —— 预览版与正式版同一后端。
+    # 仍保留独立条目：客户端会按这个名字调，且实测响应更快。
+    #
+    # ⚠ 显示名**不能**写成 `hy4`：`SLOT_BY_DISPLAY` 是 {显示名: 槽位}，
+    # 两条同显示名会让后写的那条盖掉先写的，发 `hy4` 反而落到 preview。
+    #
+    # ⚠ 聚合视图（不带 `X-Platform` 的 `/v1/models`）里看不到
+    # `hy4-preview-marvis`：`model_alias.canonical_key()` 会把 `-preview`
+    # 当噪声后缀剥掉，于是 hy4 与 hy4-preview 归成同一组，而聚合对
+    # 「同平台同组」只保留第一条（`by_platform.setdefault`），marvis 的
+    # preview 被同平台的 `hy4` 顶掉。这是聚合策略的既有行为，不是这里配错；
+    # 要拿 preview 就带 `X-Platform: marvis`，那个视图是完整的。
+    ("hy4-preview", "hy4-preview", 128_000,
+     {"reasoning": True, "tools": True, "vision": True}),
+    # 上游回报 `model=hy4-flash`。下面 `hy3-preview-agent-real` 现在也
+    # 路由到这个后端。
+    ("hy4-flash", "hy4-flash", 128_000,
+     {"reasoning": True, "tools": True, "vision": True}),
     # ── 其他厂商 ──
-    ("hy3-preview-agent-real", "hy3", 1_000_000,
+    # 2026-12-18 实测：这个槽位回报 `model=hy4-flash`（不再是 hy3）。
+    # 可读名保留 `hy3` 给存量配置；显示名带槽位标注，避免和上面
+    # `hy4-flash` 撞成同一个键。
+    ("hy3-preview-agent-real", "hy4-flash（hy3 槽位）", 1_000_000,
      {"reasoning": True, "tools": True}),
     ("hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000,
      {"vision": True}),
@@ -257,10 +308,19 @@ SLOT_BY_DISPLAY = {name: slot for slot, name, _ctx, _cap in MODEL_TABLE}
 #:     会把它换回槽位名再打上游（与 Qoder 的 `dfmodel` 同一套机制）。
 READABLE_BY_SLOT = {
     "main-auto": "deepseek-v4.1-flash",        # deepseek-v4-1-flash-261017
-    "deepseek-v4-pro-external": "deepseek-v4-pro",   # deepseek-v4-pro-202606
-    "hy3-preview-agent": "deepseek-v4-flash",  # deepseek-v4-flash-ga-260731
+    # 这两个可读名**故意不改**：存量客户端配置里写的就是它们，改了等于
+    # 让老配置 404。它们背后的真实后端已在 MODEL_TABLE 的显示名里标清。
+    "deepseek-v4-pro-external": "deepseek-v4-pro",   # 后端实为 v4.1-flash-external
+    "hy3-preview-agent": "deepseek-v4-flash",  # 后端实为 v4-flash-volcengine
     "hy3-preview-agent-real": "hy3",
     "hunyuan-turbos-vision": "hunyuan-vision-2.0",   # HY-Vision-2.0-instruct
+    # 2026-12-18 新增：名字本身就是可读形态，恒等映射 —— 显式写出来是为了
+    # 让 `readable_model_id()` 不依赖 fallback，也让「两张表必须一致」这条
+    # 约束有东西可查（见 tests/test_marvis_catalog_consistency.py）。
+    "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
+    "hy4": "hy4",
+    "hy4-preview": "hy4-preview",
+    "hy4-flash": "hy4-flash",
 }
 #: 可读名 → 槽位名（反查；大小写不敏感）
 SLOT_BY_READABLE = {name.lower(): slot for slot, name in READABLE_BY_SLOT.items()}

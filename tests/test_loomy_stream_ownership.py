@@ -144,13 +144,14 @@ def test_failures_preserve_observed_usage_and_never_mark_success(setup, mode):
 
     async def run():
         result = await gateway._forward_stream({"model": "m", "stream": True}, request())
-        try:
-            return b"".join([piece async for piece in result.body_iterator])
-        except OSError:
-            assert mode == "transport"
-            return b""
+        return b"".join([piece async for piece in result.body_iterator])
 
-    asyncio.run(run())
+    body = asyncio.run(run())
+    # 2026-12-19：**任何**一种失败都不许把异常穿到 ASGI 层。响应头一旦发出
+    # 就收不回来，穿出去的结果就是客户端「Stream ended without finish_reason」
+    # 加自动重试（Loomy 平台堵塞时正是这样）。流必须收成合法终止帧。
+    assert b'"finish_reason": "stop"' in body
+    assert body.endswith(b"data: [DONE]\n\n")
     assert setup.chunks.closed == setup.db.closed == 1
     assert not setup.success and len(setup.release) == 1
     assert setup.bills[0][1]["error"]

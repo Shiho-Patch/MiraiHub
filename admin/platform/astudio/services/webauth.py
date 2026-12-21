@@ -1,4 +1,15 @@
-"""AStudio「授权登录」：引导浏览器登录 + 本机登录态自动导入。
+"""AStudio 授权登录的两条**兜底**路径：本机登录态文件 / 粘贴 Cookie。
+
+> 首选路径是 `services/browser_auth.py`（本地授权网关 + 本机浏览器，用户
+> 不用碰 Cookie）。本模块保留它原本的两件事，供「本机没有图形浏览器」或
+> 「用户更习惯桌面端」的场景使用：
+>
+>   * `begin/poll/cancel` —— 盯 `<DataRoot>/userdata/astron-session.json` 的
+>     mtime/大小，桌面端一登录就把新凭据收进来；
+>   * `cookie_login` —— 粘贴网页 Cookie → 换发模型凭据。
+>
+> 路由层（`routers/accounts.py` 的 `auth_begin`）按可用性自动降级：
+> browser_auth 起不来才落到这里。
 
 ## 为什么这里没有「换票」
 
@@ -177,6 +188,10 @@ def parse_cookie_header(text: str) -> dict:
 
     只认 `token` / `account_id` / `ssoSessionId`，其它 cookie 原样忽略 ——
     换票只需要这三样，多的字段带过去只是多一分泄露面。
+
+    **`token` 不是必需的**：AStudio 网页上登录后只有 `ssoSessionId` +
+    `account_id`（实测这两条就够换票），所以只看 `account_id` 与
+    `token`/`ssoSessionId` 有其一。
     """
     raw = str(text or "")
     # DevTools 里复制出来的往往是多行 `name=value`；正常 Cookie 头是 `a=b; c=d`
@@ -196,9 +211,12 @@ def parse_cookie_header(text: str) -> dict:
             if pairs.get(alias):
                 found[target] = pairs[alias]
                 break
-    if not found.get("token") or not found.get("account_id"):
-        raise CookieError("这段 Cookie 里缺 token 或 account_id："
+    if not found.get("account_id"):
+        raise CookieError("这段 Cookie 里缺 account_id："
                           "请在已登录的 AStudio 网页端复制**完整**的 Cookie 头")
+    if not (found.get("token") or found.get("sso_session_id")):
+        raise CookieError("这段 Cookie 里既没有 ssoSessionId 也没有 token："
+                          "要复制 agent.xfyun.cn 下的**完整** Cookie 头")
     return found
 
 

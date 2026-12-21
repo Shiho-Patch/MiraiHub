@@ -1,12 +1,27 @@
 """AStudio 管理接口（/api/astudio/*）。
 
 能力：扫描本机登录态 / 导入 / 导出 / 刷新额度 / 签到 / 用量。
-没有设备授权（不做手机号/密码/扫码那套，范围外）。
+授权面三层（按可用性自动降级）：
+
+    1. 「本地授权网关」——本机起浏览器打开登录页，CDP 自动取回会话（推荐）；
+    2. 「扫描本机」—— 本机装过并登录过 AStudio 桌面端就直接读数；
+    3. 「粘贴 Cookie / modelBearerToken」—— 上面两条都不可用时的兜底。
+
+## 授权接口
+
+    POST /api/astudio/auth/begin        发起（自动挑上面第 1 条，不可用则回落第 2 条）
+    GET  /api/astudio/auth/poll         轮询（按 auth_id 归属分派到对应实现）
+    POST /api/astudio/auth/cancel       取消
+    POST /api/astudio/auth/cookie       粘贴网页 Cookie → 换发模型凭据
+    GET  /api/astudio/auth/local-gateway 本地网关可用性 + 在跑的会话（诊断用）
 """
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
 from admin.platform.astudio.core import client, paths
 from admin.platform.astudio.core.endpoints import PUBLIC
@@ -14,6 +29,8 @@ from admin.platform.astudio.services import accounts as astudio_accounts
 from admin.platform.astudio.services import checkin as astudio_checkin
 from admin.security import require_admin
 from admin.db import get_db
+
+logger = logging.getLogger("admin.platform.astudio.routers")
 
 router = APIRouter(prefix="/api/astudio", tags=["astudio"])
 
@@ -40,14 +57,17 @@ def meta(_: bool = Depends(require_admin)):
         "platform": PUBLIC,
         "label": "AStudio",
         "regions": [{"key": "cn", "label": "中国版", "default": True}],
-        "auth": {"mode": "local-scan",
-                 "explain": "读取本机 AStudio 桌面端登录态（或粘贴 modelBearerToken）"},
+        "auth": {"mode": "browser",
+                 "explain": "本地授权网关：本机起浏览器打开 AStudio 登录页，"
+                            "登录完成后自动取回会话，不用复制 Cookie"},
         "quota_kind": "credits",
         "note": "AStudio（讯飞 Astron Studio）：模型凭据为 3 年 JWT；"
                 "网页会话 Cookie 用于积分余额与每日签到",
-        "auth_mode": "local-scan",
-        "auth_explain": "本机装有并登录过 AStudio 桌面端即可扫描；"
-                        "也可以直接粘贴 astron-session.json 的 modelBearerToken",
+        "auth_mode": "browser",
+        "auth_explain": "推荐「浏览器授权登录」：本机 127.0.0.1 起一个一次性"
+                        "授权网关（动态端口/令牌）+ 独立浏览器，登录后自动导入；"
+                        "本机装过 AStudio 桌面端也可以直接扫描；"
+                        "两样都不行时再粘贴网页 Cookie 或 modelBearerToken",
         "auth_home": paths.FALLBACK_DATA_ROOT,
         "capabilities": {"scan": True, "import": True, "checkin": True,
                          "refresh_quota": True, "credits": True,
@@ -234,7 +254,17 @@ def overview(_: bool = Depends(require_admin), db=Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
-# 授权登录（引导本机桌面端登录，登录完成自动导入）
+# 授权登录
+#
+# 三层按可用性自动挑：
+#   1. 本地授权网关（`browser_auth`）—— 127.0.0.1 + 动态端口/令牌 + 本机浏览器，
+#      登录完自动取回会话，用户不碰 Cookie；
+#   2. 本机桌面端登录态（`webauth`，盯 `astron-session.json` 变化）；
+#   3. 粘贴网页 Cookie（`/auth/cookie`）。
+#
+# 为什么 1 不可用时不报错而是回落 2：服务器/容器部署根本没有图形浏览器，
+# 「授权登录」按钮点了就 400 等于把入口封死 —— 而本机扫描那条路在服务器上
+# 一样能跑（只要桌面端登录态目录被挂进来）。
 # ---------------------------------------------------------------------------
 class AuthIdIn(BaseModel):
     auth_id: str = ""
@@ -242,26 +272,149 @@ class AuthIdIn(BaseModel):
 
 @router.post("/auth/begin")
 def auth_begin(_: bool = Depends(require_admin)):
-    from admin.platform.astudio.services import webauth
+    """默认入口：**手机号 + 验证码**，不启动任何浏览器。
 
-    return {"ok": True, **webauth.begin()}
+    为什么改默认：浏览器那条要一台「能看见窗口」的机器，云上根本用不了，
+    而且点一下「授权登录」就莫名多一个窗口，体验很差。它现在退居
+    `/auth/browser/start`（抽屉里的「改用浏览器授权」），给收不到短信的号兜底。
+    """
+    from admin.platform.astudio.services import sms_auth
+
+    session = sms_auth.begin_session()
+    return {
+        "ok": True,
+        "mode": "sms",
+        "status": "pending",
+        "url": "",
+        "auth_id": session["auth_id"],
+        "expires_in": sms_auth.SESSION_TTL_S,
+        "poll_interval": 2,
+        "hint": ("不用开浏览器：把手机号填在下面 → 点「获取验证码」拖一下滑块 → "
+                 "收到短信验证码后提交，账号直接入池"),
+    }
+
+
+@router.post("/auth/browser/start")
+def auth_browser_start(_: bool = Depends(require_admin)):
+    """改用浏览器授权（本机网关 + 本机浏览器）。云上部署一般用不上。"""
+    from admin.platform.astudio.services import browser_auth
+
+    try:
+        return browser_auth.begin()
+    except browser_auth.BrowserAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
 
 @router.get("/auth/poll")
 def auth_poll(auth_id: str = "", _: bool = Depends(require_admin),
               db: Session = Depends(get_db)):
+    from admin.platform.astudio.services import browser_auth
+    from admin.platform.astudio.services import sms_auth
     from admin.platform.astudio.services import webauth
 
     if not (auth_id or "").strip():
         raise HTTPException(400, detail="缺少 auth_id")
-    return webauth.poll(db, auth_id.strip())
+    key = auth_id.strip()
+    if sms_auth.owns(key):
+        return sms_auth.poll(key)
+    if browser_auth.owns(key):
+        return browser_auth.poll(key)
+    return webauth.poll(db, key)
 
 
 @router.post("/auth/cancel")
 def auth_cancel(body: AuthIdIn, _: bool = Depends(require_admin)):
+    from admin.platform.astudio.services import browser_auth
+    from admin.platform.astudio.services import sms_auth
     from admin.platform.astudio.services import webauth
 
-    return webauth.cancel((body.auth_id or "").strip())
+    key = (body.auth_id or "").strip()
+    if sms_auth.owns(key):
+        return sms_auth.cancel_session(key)
+    if browser_auth.owns(key):
+        return browser_auth.cancel(key)
+    return webauth.cancel(key)
+
+
+@router.get("/auth/local-gateway")
+def auth_local_gateway(_: bool = Depends(require_admin)):
+    """本地授权网关诊断：能不能起、现在还开着几个。
+
+    「点了授权登录没反应」时先看这条：`available.ok=false` 说明本机没有
+    Chromium 系浏览器（服务器部署就是这样），该走扫描或粘贴那条路。
+    """
+    from admin.platform.astudio.services import browser_auth
+
+    return {"available": browser_auth.available(),
+            "active": browser_auth.active(),
+            "login_url": browser_auth.LOGIN_URL,
+            "ttl_s": browser_auth.TTL_S}
+
+
+# ---------------------------------------------------------------------------
+# 免浏览器的授权：手机号 + 验证码（服务器全程驱动）
+# ---------------------------------------------------------------------------
+class SmsSendIn(BaseModel):
+    mobile: str = ""
+    #: `captcha` 领到的挑战 id 与极验三件套（用户在控制台里拖完滑块拿到的）
+    sid: str = ""
+    geetest_challenge: str = ""
+    geetest_validate: str = ""
+    geetest_seccode: str = ""
+
+
+class SmsLoginIn(BaseModel):
+    mobile: str = ""
+    code: str = ""
+    auth_id: str = ""
+
+
+@router.post("/auth/sms/captcha")
+def auth_sms_captcha(_: bool = Depends(require_admin)):
+    """领一次极验挑战（控制台里嵌滑块用）。
+
+    返回 `{sid, gt, challenge, new_captcha, success}`；前端用官方 v3 SDK
+    （`initGeetest`）把这个挑战渲染成滑块按钮，成功后把三件套交给
+    `/auth/sms/send`。**发码仍然在服务端做**，浏览器只负责「人过一次滑块」。
+    """
+    from admin.platform.astudio.services import sms_auth
+
+    try:
+        return sms_auth.start_captcha()
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.post("/auth/sms/send")
+def auth_sms_send(body: SmsSendIn, _: bool = Depends(require_admin)):
+    """替用户向官方发一次验证码。
+
+    带齐 `sid` + 极验三件套就能发出去；没带时上游回「请完成人机验证」，
+    这里如实把 `need_captcha` 带回去，前端据此去领挑战、渲染滑块。
+    """
+    from admin.platform.astudio.services import sms_auth
+
+    try:
+        return sms_auth.send_code(
+            body.mobile, sid=body.sid,
+            challenge=body.geetest_challenge,
+            validate=body.geetest_validate,
+            seccode=body.geetest_seccode)
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.post("/auth/sms/login")
+def auth_sms_login(body: SmsLoginIn, _: bool = Depends(require_admin),
+                   db: Session = Depends(get_db)):
+    """验证码登录 → 取会话 → 换票 → 入库（不开任何浏览器）。"""
+    from admin.platform.astudio.services import sms_auth
+
+    try:
+        return {"ok": True, **sms_auth.login(db, body.mobile, body.code,
+                                             auth_id=body.auth_id)}
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
 
 class CookieIn(BaseModel):

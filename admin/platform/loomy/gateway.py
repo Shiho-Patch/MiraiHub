@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -136,10 +137,53 @@ def _backoff_seconds(step: int) -> float:
 
     **按失败序号算，不做累加**：0.5 → 1.0 → 2.0 → …，封顶
     `BACKOFF_MAX_SECONDS`。只对 5xx / 网络类生效（`BACKOFF_KINDS`）。
+
+    这是**边缘抖动**那一档的旧口径（无抖动）。实际换号退避请用
+    `_retry_backoff_seconds(step, kind)` —— 它还会看失败类型，堵塞档起点更高。
     """
     if step < 1:
         step = 1
     return min(BACKOFF_BASE_SECONDS * (2 ** (step - 1)), BACKOFF_MAX_SECONDS)
+
+
+#: 「平台侧堵塞」的失败类型：跟账号无关，是上游 / 传输层的问题。
+#:
+#: `network`      —— 连接被重置、读超时、TLS 断掉（`client._guarded` 归类）；
+#: `bad_response` —— SSE 头都给了却一帧不出，或干脆回空体。
+#: 两者都说明**上游此刻在堵**，不是这个号坏了。
+CONGESTION_KINDS = ("network", "bad_response")
+
+#: 堵塞退避基数（秒）。0.5 秒只够边缘节点换口气 —— 堵塞期一次重试就是白撞。
+CONGESTION_BACKOFF_BASE_SECONDS = 1.5
+#: 堵塞退避上限（秒）。
+CONGESTION_BACKOFF_MAX_SECONDS = 6.0
+#: 退避抖动比例（±15%）：同一波堵塞会同时打回多个请求，齐步重试只会再次聚团。
+_RETRY_JITTER = 0.15
+
+
+def _retry_backoff_seconds(step: int, kind: str = "") -> float:
+    """换号前的退避秒数，**按失败类型分两档**（带抖动）。
+
+    ## 为什么不能再用同一个 0.5s（2026-12-19：Loomy 平台堵塞）
+
+    原来所有 `BACKOFF_KINDS` 共用 `_backoff_seconds`：第一次失败后只等
+    500ms（日志里那条「重试延迟：518 毫秒」就是它 + 开销）。对边缘节点
+    抖动（502/503/504，实测几百毫秒就恢复）够用；但对**平台堵塞**完全不
+    够 —— 上游是真的在堵，0.5 秒后重试只会再堵一次，把重试预算在几秒内
+    打光，客户端看到的是「反复重试、反复失败」。
+
+      * 边缘抖动（`upstream_error`）：0.5s 起，封顶 3s（行为不变）；
+      * 平台堵塞（`network` / `bad_response`）：1.5s 起，封顶 6s。
+
+    抖动是必需的：堵塞期多个请求在同一时刻被打回，齐步退避会以固定周期
+    再次聚团，把上游打得更堵。
+    """
+    if kind in CONGESTION_KINDS:
+        base, cap = CONGESTION_BACKOFF_BASE_SECONDS, CONGESTION_BACKOFF_MAX_SECONDS
+    else:
+        base, cap = BACKOFF_BASE_SECONDS, BACKOFF_MAX_SECONDS
+    delay = min(base * (2 ** (max(1, step) - 1)), cap)
+    return delay * (1.0 + random.uniform(-_RETRY_JITTER, _RETRY_JITTER))
 
 
 #: 上游上下文窗口（token）。`LOOMY_CONTEXT_TOKENS` 可覆盖。
@@ -426,8 +470,8 @@ def _prefilter_by_model(db, realm: str, model: str, exclude: set[int]) -> None:
                     "换模型也建议先确认号的状态" % degraded) if degraded else ""
             raise shared.PlatformRejected(
                 404,
-                "Loomy 上游当前没有账号提供模型 %s。可用模型：%s%s"
-                % (model, available, hint),
+                "Loomy 上游当前没有账号提供模型 %s。可用模型：%s%s%s"
+                % (model, available, hint, _catalog_mismatch_hint(db, model)),
                 kind="invalid_request_error", code="model_not_found")
         # 还有号没同步过：不能断言「没有」，让请求继续试
         return
@@ -444,6 +488,48 @@ def _prefilter_by_model(db, realm: str, model: str, exclude: set[int]) -> None:
         for row in others:
             if loomy_accounts.model_ids_of(row):
                 exclude.add(int(row.id or 0))
+
+
+def _catalog_mismatch_hint(db, model: str) -> str:
+    """「模型配置里有、号的能力快照里没有」时说清原因与下一步。
+
+    ## 为什么需要这句话（2026-12-19 线上）
+
+    用户点了「同步模型」，控制台的模型配置里确实出现了
+    `deepseek-v4.1-flash-1214`，可一调用还是 404。原因是两条数据源不同：
+
+      * `POST /api/models/sync` 写的是 `model_configs`（**控制台列表**）；
+      * 选号用的是每个号自己的 `/models` 快照（`credits_snapshot.model_ids`）。
+
+    两者不一致时，404 只说「没有账号提供这个模型」+ 一串可用模型，
+    用户会以为「同步没生效」或「模型被吞了」，完全看不出该做什么。
+    这里补一句，把「配置里有 / 号里没有」这个事实直接讲出来。
+
+    `db` 可能是测试里的假对象（只有 query().filter().all()），
+    所以全程按「查不到就返回空串」处理，绝不因为提示失败影响 404 本身。
+    """
+    from admin.model_alias import canonical_key, model_display
+    from admin.models import ModelConfig
+
+    target = canonical_key(model)
+    if not target:
+        return ""
+    try:
+        rows = (db.query(ModelConfig)
+                .filter(ModelConfig.platform == loomy_accounts.PLATFORM,
+                        ModelConfig.enabled == 1).all())
+    except Exception:  # noqa: BLE001 - 提示拿不到就不提示
+        return ""
+    for row in rows:
+        mid = str(getattr(row, "model_id", "") or "")
+        if not mid:
+            continue
+        meta = getattr(row, "upstream_metadata", None)
+        if canonical_key(mid, model_display(meta)) == target:
+            return ("；该模型在「模型配置」里有，但池里没有任何号的 /models 快照声明它 ——"
+                    "多半是这个号没开通或被上游降级，先「同步模型目录」并确认号状态，"
+                    "仍不行就换一个有该模型的号")
+    return ""
 
 
 def _maybe_disable(db, account, exc: "client.UpstreamError") -> bool:
@@ -1157,7 +1243,11 @@ def _attempt(db, request, key, body: dict, realm: str):
                 status=exc.status, model=model, public_platform=PUBLIC,
                 cool_seconds=cool_seconds,
                 zero_balance=zero_balance,
-                code=str(exc.code or ""))
+                code=str(exc.code or ""),
+                # 平台侧堵塞（连接重置 / 读超时 / 空流）不是这个号的问题：
+                # 计数会进 `err_count`，进而影响选号权重与熔断 —— 让堵塞期
+                # 的一波失败把整池好号记成坏号，正是「越堵越排不上」的成因。
+                count_error=exc.kind not in CONGESTION_KINDS)
             # 上游明确说「账号已被停用」（`100003`）：这不是冷却能好的事，
             # 直接落 disabled，别让每个新请求都去撞一次（2026-11-13 实测
             # 21 个 active 号里 13 个是这种状态）。
@@ -1178,13 +1268,16 @@ def _attempt(db, request, key, body: dict, realm: str):
                 continue
             # **上游 5xx / 网络类：换下一个号之前先指数退避**。
             # 上游抖动期每个号都会失败，立刻连撞等于把重试预算在几百毫秒内
-            # 打光，客户端只看到 503。退避按失败序号算：0.5 → 1.0 → 2.0（封顶 3s）。
+            # 打光，客户端只看到 503。退避按失败序号算，**按失败类型分两档**
+            # （见 `_retry_backoff_seconds`）：
+            #   · 边缘抖动 502/503/504：0.5 → 1.0 → 2.0（封顶 3s）；
+            #   · 平台堵塞 network/bad_response：1.5 → 3.0 → 6.0（封顶 6s）。
             # auth / quota_exceeded 已在上面的 note_failure 里冷却，不在这里等。
             if exc.kind in BACKOFF_KINDS:
                 fail_step += 1
                 # 末次失败后循环即结束，此时退避是纯延迟（客户端白等到 503）。
                 if attempt_idx < MAX_ATTEMPTS - 1:
-                    time.sleep(_backoff_seconds(fail_step))
+                    time.sleep(_retry_backoff_seconds(fail_step, getattr(exc, "kind", "") or "network"))
             shared.exclude_identity(db, exclude, account)
         except Exception as exc:  # noqa: BLE001
             shared.release(account)
@@ -1193,7 +1286,7 @@ def _attempt(db, request, key, body: dict, realm: str):
             fail_step += 1
             # 末次失败后循环即结束，此时退避是纯延迟（客户端白等到 503）。
             if attempt_idx < MAX_ATTEMPTS - 1:
-                time.sleep(_backoff_seconds(fail_step))
+                time.sleep(_retry_backoff_seconds(fail_step, getattr(exc, "kind", "") or "network"))
             shared.exclude_identity(db, exclude, account)
             continue
     if substituted is not None:
@@ -1658,7 +1751,9 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
                 status=exc.status, model=model, public_platform=PUBLIC,
                 cool_seconds=cool_seconds,
                 zero_balance=zero_balance,
-                code=str(exc.code or ""))
+                code=str(exc.code or ""),
+                # 同 `_attempt`：堵塞类失败不记在该账号头上。
+                count_error=exc.kind not in CONGESTION_KINDS)
             _maybe_disable(db, account, exc)
             last_error = exc
             shared.exclude_identity(db, exclude, account)
@@ -1673,7 +1768,7 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
                 fail_step += 1
                 # 末次失败后循环即结束，此时退避是纯延迟（客户端白等到 503）。
                 if attempt_idx < MAX_ATTEMPTS - 1:
-                    time.sleep(_backoff_seconds(fail_step))
+                    time.sleep(_retry_backoff_seconds(fail_step, getattr(exc, "kind", "") or "network"))
         except Exception as exc:  # noqa: BLE001
             _close_chunks(chunks)
             chunks = None
@@ -1683,9 +1778,48 @@ def _open_stream(db, request, key, body: dict, realm: str, stats: dict,
             fail_step += 1
             # 末次失败后循环即结束，此时退避是纯延迟（客户端白等到 503）。
             if attempt_idx < MAX_ATTEMPTS - 1:
-                time.sleep(_backoff_seconds(fail_step))
+                time.sleep(_retry_backoff_seconds(fail_step, getattr(exc, "kind", "") or "network"))
             shared.exclude_identity(db, exclude, account)
     return chunks, account, last_error, started, served_model
+
+
+def _terminal_frames(model: str, *, message: str = "", kind: str = "",
+                     usage: dict | None = None) -> bytes:
+    """合成一段**合法收尾**：可选 error 帧 + `finish_reason=stop` + usage + `[DONE]`。
+
+    ## 为什么必须有它（2026-12-19：Loomy 平台堵塞）
+
+    严格解析的客户端（DSH / Codex / Claude Code / Cherry Studio）判定「本轮
+    正常结束」的唯一依据是**非空的 `finish_reason`**。流因为上游堵塞、连接
+    重置、读超时而中断时，响应头已经发出去了 —— 既改不了状态码，也换不了号，
+    唯一还能做的就是**把流收干净**。
+
+    只发 `[DONE]` 是不够的：不少客户端把它当成「服务器提前中止」，照样报
+    `Stream ended without finish_reason` 并自动重试。所以这里三样一起补齐：
+
+      * error 帧（带真实原因，客户端能显示「上游流中断」而不是莫名结束）；
+      * `finish_reason=stop` 的空 delta 帧；
+      * usage 帧（`choices: []`，与官方末尾 usage 帧同形）与 `[DONE]`。
+    """
+    out: list[bytes] = []
+    if message or kind:
+        out.append(("data: %s\n\n" % json.dumps(
+            {"error": {"message": message or kind,
+                       "type": kind or "upstream_error"}},
+            ensure_ascii=False)).encode())
+    out.append(("data: %s\n\n" % json.dumps(
+        {"id": "chatcmpl-loomy", "object": "chat.completion.chunk",
+         "created": int(time.time()), "model": model or "",
+         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ensure_ascii=False)).encode())
+    if usage:
+        out.append(("data: %s\n\n" % json.dumps(
+            {"id": "chatcmpl-loomy", "object": "chat.completion.chunk",
+             "created": int(time.time()), "model": model or "",
+             "choices": [], "usage": usage},
+            ensure_ascii=False)).encode())
+    out.append(b"data: [DONE]\n\n")
+    return b"".join(out)
 
 
 class _StreamLease:
@@ -1706,6 +1840,8 @@ class _StreamLease:
         self.served_model = ""
         self.stats, self.holder = {}, {}
         self.finished = False
+        #: 已经发过终止帧：后续 read() 直接返回 end，不再碰已死亡的生成器。
+        self.terminated = False
         self.closing = False
         self.close_future = None
         self.end = object()
@@ -1738,15 +1874,29 @@ class _StreamLease:
         return None
 
     def read(self):
-        if self.closing:
+        if self.closing or self.terminated:
             return self.end
         try:
             piece = next(self.frames, self.end)
         except client.UpstreamError as exc:
             self.holder["error"] = exc.kind or "upstream_error"
-            return ("data: %s\n\n" % json.dumps(
-                {"error": {"message": exc.message, "type": exc.kind}},
-                ensure_ascii=False)).encode()
+            self.terminated = True
+            self.finished = True
+            return _terminal_frames(self.model, message=exc.message,
+                                    kind=exc.kind, usage=self.holder.get("usage"))
+        except Exception as exc:  # noqa: BLE001 - 只兜普通异常，取消/退出照常上抛
+            # 兜底网：`_sse_from_chunks` 已经会自己收尾（见那里的说明），
+            # 走到这里说明异常出在更外层（DB、计费、工具调用合并…）。
+            # 同样不能让它穿到 ASGI 层 —— 那正是「Stream ended without
+            # finish_reason」的另一条来路。
+            self.holder["error"] = "stream_interrupted"
+            self.terminated = True
+            self.finished = True
+            logger.warning("Loomy 流式生成器异常 model=%s %s: %s",
+                           self.model, type(exc).__name__, exc)
+            return _terminal_frames(self.model, message="上游流中断",
+                                    kind="stream_interrupted",
+                                    usage=self.holder.get("usage"))
         except BaseException:
             self.holder["error"] = "stream_interrupted"
             raise
@@ -1871,11 +2021,12 @@ async def _forward_stream(body: dict, request):
                 logger.info("Loomy 慢路径建连完成（建连期发了 %d 帧心跳）", beats)
             failure = pending.result()
             if failure is not None:
-                # 响应头已经发出去了，只能表达成流内错误帧。
-                payload = {"error": {"message": "上游建连失败",
-                                     "type": "upstream_error"}}
-                yield ("data: %s\n\n" % json.dumps(payload, ensure_ascii=False)).encode()
-                yield b"data: [DONE]\n\n"
+                # 响应头已经发出去了，只能表达成流内错误帧 —— 而且必须
+                # **带 finish_reason**：只发 error + [DONE] 的时候，客户端
+                # 照样报 `Stream ended without finish_reason` 并自动重试。
+                yield _terminal_frames(owner.model or "",
+                                       message="上游建连失败",
+                                       kind="upstream_error")
                 await owner.aclose()
                 return
             if owner.served_model and _model_mismatch(owner.model, owner.served_model):
@@ -1947,7 +2098,29 @@ def _sse_from_chunks(chunks, model: str, holder: dict):
     saw_tool_call = False
     finish_out = None
 
-    for chunk in chunks:
+    interrupted: BaseException | None = None
+
+    def _guarded_source():
+        """把「读上游 chunk 时的任何异常」收成 `interrupted`，不再向外抛。
+
+        ## 为什么（2026-12-19 线上：Loomy 平台堵塞）
+
+        堵塞期上游会在流中间直接断掉（连接重置 / 读超时 / 空流）。原来这里
+        让异常直接穿出生成器，一路抛到 ASGI 层：响应体迭代器中断，响应头早已
+        发出、收不回来，客户端只看到 `Stream ended without finish_reason`，
+        然后自己按退避重试 —— 又撞上同一波堵塞，看起来就是「一直重试」。
+
+        流式一旦开始就无法换号重试，这里唯一正确的处置是**把流合法收尾**：
+        错误帧（客户端能显示原因）+ `finish_reason=stop` + usage + `[DONE]`。
+        """
+        nonlocal interrupted
+        try:
+            for chunk in chunks:
+                yield chunk
+        except Exception as exc:  # noqa: BLE001 - 传输层什么都可能抛
+            interrupted = exc
+
+    for chunk in _guarded_source():
         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             usage_acc.update(chunk["usage"])
             holder["usage"] = dict(usage_acc)
@@ -2011,7 +2184,21 @@ def _sse_from_chunks(chunks, model: str, holder: dict):
             if out:
                 yield frame(out)
 
-    if saw_tool_call:
+    if interrupted is not None:
+        kind = str(getattr(interrupted, "kind", "") or "stream_interrupted")
+        message = str(getattr(interrupted, "message", "") or interrupted)
+        holder["error"] = kind
+        holder["error_message"] = message
+        if not isinstance(interrupted, client.UpstreamError):
+            logger.warning("Loomy 流式读中断 model=%s %s: %s",
+                           model, type(interrupted).__name__, interrupted)
+        yield ("data: %s\n\n" % json.dumps(
+            {"error": {"message": message, "type": kind}},
+            ensure_ascii=False)).encode()
+        # 此时 tool_calls 可能只收到半截参数：宁可发 `stop` 让客户端收尾，
+        # 也不要让它去执行一个不完整的调用。
+        yield frame({}, "stop")
+    elif saw_tool_call:
         # index 归一成 0..n-1，保证连续（客户端按它顺序建数组）
         merged = []
         for new_idx, idx in enumerate(sorted(pending_calls)):

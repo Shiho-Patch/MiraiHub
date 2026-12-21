@@ -447,6 +447,8 @@ meoo/
 /admin/ui/_preview/
 !tests/test_experience_optimization.py
 !tests/test_ui_hot_update.py
+# Loomy 平台堵塞：流中断必须收成终止帧 + 退避分档（见 FIXED-BUGS 五·补53）
+!tests/test_loomy_congestion_terminal.py
 !scripts/build_ui_update.py
 
 # 本机排障与验证产物（含测试库、截图、临时脚本，绝不入库）

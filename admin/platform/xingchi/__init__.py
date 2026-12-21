@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 
 from admin.platform.registry import PlatformSpec
+from admin.platform.xingchi import switch as xswitch
 
 logger = logging.getLogger("admin.platform.xingchi")
 
@@ -58,7 +59,9 @@ def install() -> None:
         id=PLATFORM,
         label="星驰公益站",
         realms=(),
-        enabled=True,
+        # 总闸（`XINGCHI_ENABLED=0` 或 `data/xingchi.disabled`）：关闭后平台从
+        # 控制台切换条消失，但账号数据、schedules 行一律保留。
+        enabled=xswitch.enabled(),
         # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
         supports_local_scan=False,
         # 用 device-auth 而不是 import-only：前端按 `auth_mode === 'import-only'`

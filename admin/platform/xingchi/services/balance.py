@@ -15,6 +15,7 @@ import time
 
 from admin.db import SessionLocal
 from admin.models import Account, XingchiRewardState
+from admin.platform.xingchi import switch as xswitch
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import rewards
 
@@ -487,6 +488,10 @@ def start() -> bool:
     """Start or queue the latest generation without overlapping worker batches."""
     from admin.lifecycle import get_lifecycle
 
+    if xswitch.disabled():
+        # 总闸关着就别起线程：否则它会先把 61 个号摸一遍再逐个撞 45 秒超时。
+        logger.info("星驰余额维护未启动：平台已关闭（switch）")
+        return False
     lifecycle = get_lifecycle()
     token = lifecycle._readiness_token()
 

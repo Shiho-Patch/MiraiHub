@@ -53,7 +53,10 @@ describe('issue #122 account auth flows', () => {
 
   it.each([
     ['trae', '/api/trae/device/callback', { nonce: 'n-1', callback_url: 'callback' }],
-    ['astudio', '/api/astudio/auth/cookie', { cookie: 'callback' }],
+    // AStudio 的兜底从「粘贴 Cookie」换成「手机号 + 验证码」：
+    // 服务器拿验证码换会话，完全不开浏览器（2026-12-19 起）。
+    ['astudio', '/api/astudio/auth/sms/login',
+      { mobile: 'account', code: 'secret', auth_id: '' }],
     ['codar', '/api/codar/auth/password', { username: 'account', password: 'secret' }],
   ] as const)('submits %s fallback using the backend contract', async (id, path, body) => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))

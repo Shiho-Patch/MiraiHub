@@ -10,6 +10,9 @@
       core/client.py         上游 HTTP（模型网关 + 账号面 Cookie 会话）
       core/paths.py          本机登录态扫描（astron-session.json / config.toml）
       services/accounts.py   账号池 / 导入 / 额度同步
+      services/browser_auth.py  浏览器授权：本地网关 + 本机浏览器（CDP 取会话）
+      services/local_gateway.py 本地授权网关（127.0.0.1 动态端口/令牌 + 进度页）
+      services/webauth.py    授权回退：盯本机登录态文件 / 粘贴 Cookie
       services/checkin.py    每日登录积分签到（流水实证）
       routes/accounts.py    /api/astudio/*
       services/billing.py   回合计费（积分结算 / 用量查询）
@@ -43,11 +46,18 @@
 
 ## 凭证从哪来
 
-AStudio 桌面端把登录态写成明文 JSON：
-`<DataRoot>/userdata/astron-session.json`（modelBearerToken + 网页会话
-token/ssoSessionId/accountId/uid），其次 `<DataRoot>/runtime/acode-home/
-config.toml`（只有模型凭据，无网页会话 → 积分/签到不可用）。DataRoot
-按 ASTUDIO_HOME/SYNARA_HOME → Windows 注册表 → `~/.acode/acode/` 顺序找。
+三条路，按可用性自动挑（路由层 `auth_begin` 负责降级）：
+
+1. **本地授权网关**（默认）：本机 `127.0.0.1` 起一个一次性网关（动态端口 +
+   令牌）和一台独立 profile 的浏览器，用户在**自己看得见的那扇窗口**里登录，
+   服务端通过 CDP 把 `agent.xfyun.cn` 的会话 Cookie 直接读回来换票 ——
+   全程不用复制 Cookie。服务器/容器没有图形浏览器时这条路自动不可用。
+2. **本机登录态扫描**：AStudio 桌面端把登录态写成明文 JSON
+   `<DataRoot>/userdata/astron-session.json`（modelBearerToken + 网页会话
+   token/ssoSessionId/accountId/uid），其次 `<DataRoot>/runtime/acode-home/
+   config.toml`（只有模型凭据，无网页会话 → 积分/签到不可用）。DataRoot
+   按 ASTUDIO_HOME/SYNARA_HOME → Windows 注册表 → `~/.acode/acode/` 顺序找。
+3. **粘贴**：网页 Cookie（换票用）或 modelBearerToken（只有模型面）。
 """
 from __future__ import annotations
 
@@ -91,9 +101,10 @@ def install() -> None:
             storage_platform=PLATFORM,
             realm=realm,
             icon="astudio",
-            notes="AStudio（讯飞 Astron Studio）：OpenAI Responses 协议上游，"
-                  "Bearer JWT（约 3 年）；每日登录积分签到（流水实证）；"
-                  "支持本机扫描 + 导入",
+            notes="AStudio（讯飞 Astron Studio）：本地授权网关（127.0.0.1，"
+                  "动态端口/令牌）优先，本机登录态扫描与粘贴兜底；"
+                  "OpenAI Responses 协议上游，Bearer JWT（约 3 年）；"
+                  "每日登录积分签到（流水实证）",
             rating={
                 "tier": "npc",
                 "reason": "模型以编码为主，含限免档；积分制且有每日签到，"
@@ -101,9 +112,11 @@ def install() -> None:
             },
             extra={
                 "task_runners": list(_task_runners().keys()),
-                # begin-auth = 授权登录引导：打开官网 → 桌面端登录 → 自动导入
+                # begin-auth = 授权登录：本地起网关 + 浏览器，登录完自动导入
+                # （本机没有 Chromium 时后端自动回落到「扫描本机登录态」）
                 "actions": ["begin-auth", "scan", "import", "export",
                             "refresh-quota", "checkin"],
+                "auth_local_gateway": True,
             },
         ))
         logger.debug("AStudio 平台已登记：%s", platform_id)

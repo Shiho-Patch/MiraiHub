@@ -1791,6 +1791,16 @@ def _reroute_target(db, model: str, key, disabled: set[str] | None = None) -> tu
         return None
     candidates = _candidates_for_model(db, text, _KeyView(key) if key is not None else None)
     if candidates:
+        # 模型名**精确登记**在某平台时，优先留在那些平台：用户写的就是它认的
+        # 名字，不该被只靠归一别名匹配到、倍率排前面的别家抢走。
+        # 反例：小浣熊原生名 `sn-deepseek-v4-1-flash-1214` 精确登记在
+        # raccoon，归一后与 loomy 的 `deepseek-v4.1-flash-1214`
+        # 同组；不优先精确登记者时会被改道到 loomy，响应里的 model 也
+        # 变成别家的拼法（2026-12-19 实测）。
+        exact = _exact_declarers(db, text)
+        if exact:
+            preferred = [c for c in candidates if _storage_of(c[0]) in exact]
+            candidates = preferred + [c for c in candidates if c not in preferred]
         if any(_storage_of(pid) == want for pid, _realm, _mapped in candidates):
             return None
         for pid, realm, _mapped in candidates:

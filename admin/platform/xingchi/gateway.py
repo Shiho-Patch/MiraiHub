@@ -55,6 +55,7 @@ from admin.platform.xingchi.response_stream import (
 )
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.core import model_alias
+from admin.platform.xingchi import switch as xswitch
 from admin.platform.xingchi.services import accounts as xaccounts
 
 logger = logging.getLogger("admin.platform.xingchi.gateway")
@@ -4106,6 +4107,18 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
 
 async def dispatch(request, path: str):
     """Use the existing authentication interface before entering account selection."""
+    if xswitch.disabled():
+        # 平台总闸（见 switch.py）：不鉴权、不选号、不打上游，立刻给客户端
+        # 一个可退避的答复 —— 而不是让它陪着等 45 秒的 TLS 握手超时。
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "600"},
+            content={"error": {
+                "message": "星驰平台已关闭，请改用其它平台",
+                "type": "platform_disabled",
+                "code": "PLATFORM_DISABLED",
+            }},
+        )
     try:
         key = await _thread_result(_session_call, shared.authenticate, request, platform=PLATFORM)
     except shared.PlatformRejected as exc:

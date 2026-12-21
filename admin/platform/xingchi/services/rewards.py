@@ -1653,7 +1653,13 @@ def start_startup_catchup(delay_seconds: float = STARTUP_DELAY_SECONDS) -> bool:
     * 补跑接 `cancel`：服务一开始排空就当场收手，不再占着 job 租约。
     """
     from admin.lifecycle import get_lifecycle
+    # 平台总闸走**函数内** import：`tests/helpers/startup_runtime.py` 会把本函数
+    # 源码编译进一套合成命名空间（只给少量显式名称），模块级名字在那里不存在。
+    from admin.platform.xingchi import switch as xswitch
 
+    if xswitch.disabled():
+        logger.info("星驰奖励启动补跑跳过：平台已关闭（switch）")
+        return False
     if _recent_round_within(_startup_skip_seconds()):
         logger.info("星驰奖励启动补跑跳过：最近 %.0f 秒内已经跑过一轮",
                     _startup_skip_seconds())

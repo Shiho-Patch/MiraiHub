@@ -592,6 +592,36 @@ class _OwnedChatStream:
                 self._close_response()
 
 
+def _guarded(lines, realm: str, account_id: int):
+    """把「读流期间的传输层异常」翻译成 `UpstreamError(kind="network")`。
+
+    ## 为什么必须翻译（2026-12-19 线上：Loomy 平台堵塞）
+
+    上游堵塞时最典型的死法是**读到一半连接被重置 / 读超时**，抛的是
+    `IncompleteRead` / `ConnectionResetError` / `socket.timeout` 这类原生异常：
+
+      * 它们不是 `UpstreamError`，网关的重试分支（`BACKOFF_KINDS`）认不出来，
+        于是既不按「平台侧故障」退避，也不记哨兵；
+      * 更糟的是在**已经提交过字节**之后抛出来 —— 它会一路穿到 ASGI 层，
+        响应体迭代器中断，客户端只看到 `Stream ended without finish_reason`
+        并自行重试，又撞上同一波堵塞，形成「一直重试」。
+
+    翻译之后：建连阶段能走既有的「退避 + 换号」，流中阶段也能被
+    `gateway._sse_from_chunks` / `gateway._StreamLease.read` 收成终止帧
+    （见 gateway 里同名注释）。
+    """
+    try:
+        for line in lines:
+            yield line
+    except UpstreamError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 传输层什么都可能抛
+        detail = "%s: %s" % (type(exc).__name__, str(exc)[:180])
+        note_sentinel(realm, account_id, "network", detail=detail)
+        raise UpstreamError("上游流中断（连接被重置或读超时）", status=0,
+                            kind="network", detail=detail) from exc
+
+
 def chat_stream(token: str, realm: str, body: dict, *,
                 account_id: int = 0, timeout: float = DEFAULT_TIMEOUT,
                 stats: dict | None = None):
@@ -683,7 +713,7 @@ def chat_stream(token: str, realm: str, body: dict, *,
                                         kind="bad_response",
                                         detail="content-type=%s" % ctype)
                 # 认不出来的 JSON：交给下面按 SSE 行解析（有些网关会混着发）
-            for raw_line in resp:
+            for raw_line in _guarded(resp, realm, account_id):
                 line = raw_line.decode("utf-8", "replace").strip()
                 if not line:
                     continue

@@ -394,13 +394,13 @@ client = anthropic.Anthropic(base_url="http://127.0.0.1:8790", api_key="sk-你�
 | Trae | `trae-cn` / `trae-intl` | 国内版与国际版独立凭证 / 目录；设备码授权 |
 | Qoder | `qoder` / `qoder-intl` | 设备轮询授权，任意设备可授权 |
 | Loomy | `loomy` | 按 token 计量；手机号登录 + 邀请码 |
-| 小浣熊 | `raccoon` | 按 token 计量；扫码授权 |
+| 小浣熊 | `raccoon` | 按 token 计量；小程序扫码授权（服务端领码，不开浏览器） |
 | CodeArts | `codearts` | 华为云 CodeArts，每日签到领权益 |
 | MiniMax Code | `minimax` | Anthropic Messages 上游；设备授权 |
-| WPS 灵犀 | `wps-lingxi` | Cookie 登录 + 桌面 agent-runtime 通路 |
+| WPS 灵犀 | `wps-lingxi` | 服务端领码 + 手机 WPS 扫码（不开浏览器）；桌面 agent-runtime 通路 |
 | 腾讯 Marvis | `marvis` | 扫码授权 + 回调贴回；qimei 设备指纹 |
 | KroWork | `krowork` | 手机号验证码登录 |
-| AStudio | `astudio` | 讯飞 Astron Studio，OpenAI Responses 网关 |
+| AStudio | `astudio` | 讯飞 Astron Studio，OpenAI Responses 网关；手机号 + 短信验证码授权（极验滑块嵌在面板里，不开浏览器），浏览器授权作为兜底 |
 | 科搭 Codar | `codar` | SpeedAI 科搭，OpenAI + Claude 双协议 |
 
 接入新平台请读 [admin/platform/skill/SKILL.md](admin/platform/skill/SKILL.md)，

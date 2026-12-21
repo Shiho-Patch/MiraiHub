@@ -35,6 +35,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -43,6 +44,7 @@ from admin.platform import protocol_bridge as bridge
 from admin.platform import shared
 from admin.platform.lobsterai.core import client, endpoints, pricing
 from admin.platform.lobsterai.services import accounts as la
+from admin.platform.lobsterai.services import limits
 from admin.platform.lobsterai.services import scan as lb_scan
 
 logger = logging.getLogger("admin.platform.lobsterai.gateway")
@@ -133,17 +135,81 @@ def _pick(db, request, key, model: str, realm: str, exclude: set[int]):
         min_balance=0)
 
 
-def _cool_seconds(kind: str) -> int:
+def _seconds_until(stamp: str) -> int:
+    """`restrictedUntil`（UTC ISO，带 Z / 带小数）→ 剩余秒数。"""
+    text = str(stamp or "").strip()
+    if not text:
+        return 0
+    try:
+        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    delta = (value - datetime.now(timezone.utc)).total_seconds()
+    return max(0, int(delta))
+
+
+def _cool_seconds(kind: str, access_until: str = "") -> int:
+    """冷却秒数。`disabled` 不靠冷却 —— 它走 `_mark_disabled()` 直接停用。"""
+    if kind == "disabled":
+        return 0
     if kind == "restricted":
-        # 账号受限是 24 小时级别的窗口（实测 TEMP_RESTRICTED 到次日同一时刻）。
-        # 冷却 1 小时足够把它挪出候选集；真到期前再撞一次也只是白花一次请求，
-        # 不像 15 分钟那样每小时撞四回。
-        return 3600
+        # 贴着上游给的解禁时刻冷却，别用固定值：固定 1 小时会在 24 小时里
+        # 白撞 24 次，每次都是新的可疑请求。
+        return _seconds_until(access_until) or 3600
     if kind in ("auth", "quota_exceeded"):
         return 900
     if kind == "rate_limit":
         return 60
     return 0
+
+
+def _mark_disabled(db, account, reason: str) -> None:
+    """`DISABLED` = 上游永久停用。落库停用，别让它再被选号。
+
+    2026-12-18 实测：解禁后再次过量，上游直接给
+    `{"accountAccess":{"state":"DISABLED"}}`（没有 `restrictedUntil`）。
+    这种号**冷却没有意义**：到期只会再撞一次，把「重复违规」这条也坐实。
+    """
+    try:
+        account.status = "disabled"
+        account.ban_kind = "disabled"
+        account.ban_at = datetime.utcnow()
+        account.ban_reason = (reason or "")[:255]
+        account.cool_until = None
+        account.degrade_until = None
+        db.commit()
+        logger.warning("LobsterAI 账号永久停用 acc=%s reason=%s",
+                       getattr(account, "id", 0), (reason or "")[:200])
+    except Exception:  # noqa: BLE001 - 状态写回失败不能挡住回错
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _probe_account_state(db, account) -> str:
+    """对话面 403 不带 body 时，用账号面反查真实状态。
+
+    实测 2026-12-18：`/api/proxy/v1/chat/completions` 对被停用的号只回
+    `403` 空体，封禁原因（`accountAccess`）只挂在 `/api/user/profile-summary`。
+    不反查的话，上层只能看到 `auth`，于是号被「冷却 15 分钟 → 再撞 → 再冷却」
+    无限循环，而风控那边每一次都是新的可疑请求。
+    """
+    try:
+        data = la.credentials_of(account)
+        payload = client.fetch_balance(
+            la.identity_of(data), account_id=int(getattr(account, "id", 0) or 0))
+        return str(payload.get("account_access") or "")
+    except client.UpstreamError as exc:
+        # 停用状态下余额接口本身也回 403 —— 状态就在错误体里，别当反查失败。
+        access = client.parse_account_access(exc.detail)
+        return str(access.get("state") or "")
+    except Exception:  # noqa: BLE001 - 反查失败就按原判定走
+        logger.debug("LobsterAI 账号状态反查失败 acc=%s",
+                     getattr(account, "id", 0), exc_info=True)
+        return ""
 
 
 def _attempt(db, request, key, body: dict, realm: str):
@@ -160,6 +226,9 @@ def _attempt(db, request, key, body: dict, realm: str):
         account = _pick(db, request, key, model, realm, exclude)
         if account is None:
             break
+        if not limits.allow(db, account):
+            exclude.add(int(account.id or 0))
+            continue
         if not shared.lease(account):
             exclude.add(int(account.id or 0))
             continue
@@ -183,7 +252,12 @@ def _attempt(db, request, key, body: dict, realm: str):
             shared.note_failure(
                 db, account, kind=exc.kind, detail=exc.detail or exc.message,
                 status=exc.status, model=model, public_platform=PUBLIC,
-                cool_seconds=_cool_seconds(exc.kind))
+                cool_seconds=_cool_seconds(exc.kind, exc.access_until))
+            if exc.kind == "disabled":
+                _mark_disabled(db, account, exc.message)
+            elif exc.kind == "auth" and exc.status in (0, 401, 403):
+                if _probe_account_state(db, account) == "DISABLED":
+                    _mark_disabled(db, account, exc.message or "上游返回 DISABLED")
             last_error = exc
             if not exc.retryable():
                 break
@@ -257,6 +331,9 @@ def _bill(key, account, model: str, usage: dict | None, *, request,
                 ttfb_ms=ttfb or None, latency_ms=latency,
                 reasoning_effort=shared.reasoning_effort_of(body or {}),
                 diagnostic=diagnostic)
+        # 量级闸的计数：成功一次记一次，闸门按天比对上限
+        limits.record(int(getattr(account, "id", 0) or 0),
+                      int(usage.get("total_tokens") or 0))
     except Exception:  # noqa: BLE001
         logger.exception("LobsterAI 记账失败")
 
@@ -366,6 +443,9 @@ async def _forward_stream(body: dict, request):
             _pick, db, request, key, model, realm, exclude)
         if account is None:
             break
+        if not await asyncio.to_thread(limits.allow, db, account):
+            exclude.add(int(account.id or 0))
+            continue
         if not shared.lease(account):
             exclude.add(int(account.id or 0))
             await asyncio.sleep(0.2)
@@ -382,7 +462,15 @@ async def _forward_stream(body: dict, request):
             await asyncio.to_thread(shared.note_failure,
                 db, account, kind=exc.kind, detail=exc.detail or exc.message,
                 status=exc.status, model=model, public_platform=PUBLIC,
-                cool_seconds=_cool_seconds(exc.kind))
+                cool_seconds=_cool_seconds(exc.kind, exc.access_until))
+            if exc.kind == "disabled":
+                await asyncio.to_thread(_mark_disabled, db, account, exc.message)
+            elif exc.kind == "auth" and exc.status in (0, 401, 403):
+                state = await asyncio.to_thread(_probe_account_state, db, account)
+                if state == "DISABLED":
+                    await asyncio.to_thread(
+                        _mark_disabled, db, account,
+                        exc.message or "上游返回 DISABLED")
             last_error = exc
             exclude.add(int(account.id or 0))
             if not exc.retryable():

@@ -145,6 +145,19 @@ export interface ScanPreviewRow extends Record<string, unknown> {
 
 export interface AuthFlowSpec {
   kind: 'phone' | 'browser'
+  /**
+   * 这个平台的授权会产出二维码。
+   *
+   * 只给**真的扫码**的平台打开（codar / raccoon / marvis）：抽屉在二维码还没
+   * 出来时用它决定要不要占一块「正在生成二维码…」的位置。像 AStudio 这种
+   * 「手机号 + 验证码」的流程，占位框只会误导（截图见过：用户以为要扫码）。
+   */
+  qr?: boolean
+  /**
+   * 步骤条文案（三个 i18n key）。缺省用通用三步「打开授权地址 / 等待确认 / 入池」；
+   * 免浏览器流程要换成自己的说法，否则第一步就写着「打开授权地址」而根本没有地址。
+   */
+  steps?: [string, string, string]
   /** 手机号登录：先准备会话（krowork 需要先 begin 拿 auth_id）。 */
   prepare?: { path: string; body?: (form: PhoneForm) => Record<string, unknown> }
   /** 发送验证码。 */
@@ -174,7 +187,11 @@ export interface AuthFlowSpec {
     query?: (session: Record<string, unknown>) => Query
   }
   fallback?: {
-    kind: 'callback' | 'cookie' | 'password'
+    /**
+     * `sms` = 手机号 + 短信验证码（服务器直接换会话，不开浏览器）。
+     * 与 `password` 共用抽屉里的两组输入框，只是标签换成手机号 / 验证码。
+     */
+    kind: 'callback' | 'cookie' | 'password' | 'sms'
     path: string
     body: (form: AuthFallbackForm, session: Record<string, unknown>) => Record<string, unknown>
     /** 兜底入口的说明文案 key（缺省按 kind 取 i18n 里的通用文案）。 */
@@ -327,6 +344,7 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
   // 二维码 / 设备授权（打开授权地址 → 轮询 → 入池）
   marvis: {
     kind: 'browser',
+    qr: true,
     // QQ 与微信**都能登**，而且两条都走服务端无头浏览器扫码：
     // 页面里的二维码直接从 DOM 读出来（见 services/webauth.py），
     // 用户不用复制任何地址。早期这里只有 QQ，微信被挡在门外。
@@ -361,13 +379,25 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
   },
   raccoon: {
     kind: 'browser',
+    qr: true,
     begin: { path: '/api/raccoon/auth/begin' },
     poll: { path: '/api/raccoon/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
   },
   'wps-lingxi': {
     kind: 'browser',
+    qr: true,
     begin: { path: '/api/wps-lingxi/auth/start' },
     poll: { path: '/api/wps-lingxi/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
+    cancel: {
+      path: '/api/wps-lingxi/auth/cancel',
+      body: (session) => ({ auth_id: String(session.auth_id || session.id || '') }),
+    },
+    // 服务端领码 → 手机 WPS 扫 → 确认入池（全程不开浏览器）
+    steps: [
+      'page.accounts.authStepQrScan',
+      'page.accounts.authStepQrConfirm',
+      'page.accounts.authStepPool',
+    ],
   },
   trae: {
     kind: 'browser',
@@ -383,14 +413,49 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     begin: { path: '/api/minimax/device/start', query: (id) => ({ realm: id.endsWith('-intl') ? 'intl' : 'cn' }) },
     poll: { path: '/api/minimax/device/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
   },
+  // AStudio：**默认不开浏览器** —— 手机号 + 短信验证码，滑块就嵌在面板里，
+  // 发码与登录都由服务端完成（云上部署也能用）。
+  //
+  // `begin` 只开一条会话（`mode=sms`），不给跳转地址，所以不会自动打开标签页。
+  // 浏览器那条（本地网关 + 本机浏览器）退到 `manual`：「改用浏览器授权」，
+  // 给收不到短信的号兜底。
   astudio: {
     kind: 'browser',
     begin: { path: '/api/astudio/auth/begin' },
     poll: { path: '/api/astudio/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    fallback: { kind: 'cookie', path: '/api/astudio/auth/cookie', body: (form) => ({ cookie: form.value.trim() }) },
+    cancel: {
+      path: '/api/astudio/auth/cancel',
+      body: (session) => ({ auth_id: String(session.auth_id || session.id || '') }),
+    },
+    manual: { path: '/api/astudio/auth/browser/start' },
+    // 没有二维码、也没有授权地址：三步换成短信流程的说法
+    steps: [
+      'page.accounts.authStepSmsPhone',
+      'page.accounts.authStepSmsCode',
+      'page.accounts.authStepSmsSubmit',
+    ],
+    // 免浏览器那条：手机号 + 短信验证码。服务器拿验证码换 `ssoSessionId` /
+    // `account_id` 再换模型凭据，全程只要一个 HTTP 调用，云上部署也能用。
+    //
+    // 为什么验证码要用户自己去官网拿：官方发码前面挂着极验滑块
+    // （`chat/gee-captcha` + 四件套），机器人过不去；用户在官方登录框点一下
+    // 「获取验证码」、把 6 位码填回来，这条路才是通的。
+    fallback: {
+      kind: 'sms',
+      path: '/api/astudio/auth/sms/login',
+      body: (form, session) => ({
+        // 不做清洗：后端 `normalize_mobile` 会处理空格 / +86，验证码也只取数字。
+        mobile: String(form.username || '').trim(),
+        code: String(form.password || '').trim(),
+        // 让服务端把「这条授权会话」标成 done（抽屉下一轮轮询就能收尾）
+        auth_id: String(session?.auth_id || ''),
+      }),
+      hintKey: 'page.accounts.authFallback.sms',
+    },
   },
   codar: {
     kind: 'browser',
+    qr: true,
     begin: { path: '/api/codar/auth/begin' },
     poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
     fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },

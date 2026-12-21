@@ -13,6 +13,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NCheckbox, NInput, NModal, NSelect } from 'naive-ui'
 import { Btn, ErrorBlock, FormDrawer, FormField } from '@/components'
+import SmsCaptchaButton from '@/components/SmsCaptchaButton.vue'
 import { useToast } from '@/composables'
 import { copyText } from '@/composables/useCopy'
 import { failureText } from '@/utils/error'
@@ -103,11 +104,20 @@ const localScanReason = computed(
 )
 
 const countryOptions = computed(() => countryCodes(t))
-const authSteps = computed(() => [
-  t('page.accounts.authStepOpen'),
-  t('page.accounts.authStepWait'),
-  t('page.accounts.authStepPool'),
-])
+/**
+ * 步骤条：平台可以在流程里声明自己的三步（`flow.steps`）。
+ *
+ * 免浏览器流程（AStudio 手机号 + 验证码）没有「授权地址」这一步，
+ * 用通用文案会让第一步就写着「打开授权地址」而页面上根本没有地址。
+ */
+const authSteps = computed(() => {
+  const keys = flowOf(props.spec)?.steps
+  const list = keys && keys.length === 3
+    ? keys
+    : ['page.accounts.authStepOpen', 'page.accounts.authStepWait',
+       'page.accounts.authStepPool']
+  return list.map((key) => t(key as Parameters<Translate>[0]))
+})
 
 const TITLE_KEY = {
   manual: 'page.accounts.addModeManual',
@@ -527,8 +537,9 @@ const fallbackValue = ref('')
 const fallbackUsername = ref('')
 const fallbackPassword = ref('')
 const authFallback = computed(() => flowOf(props.spec)?.fallback)
-const fallbackReady = computed(() => authFallback.value?.kind === 'password'
-  ? Boolean(fallbackUsername.value.trim() && fallbackPassword.value)
+const fallbackReady = computed(() => (
+  authFallback.value?.kind === 'password' || authFallback.value?.kind === 'sms'
+) ? Boolean(fallbackUsername.value.trim() && fallbackPassword.value)
   : Boolean(fallbackValue.value.trim()))
 
 /**
@@ -568,7 +579,10 @@ const qrSrc = computed(() => {
 })
 /** 二维码还没出来时占的地方（不能留白，否则用户以为卡死了）。 */
 const showQrPlaceholder = computed(() => (
-  !authView.value.qrImage
+  // 只有**声明了二维码**的平台才占位：AStudio 这种手机号 + 验证码的流程
+  // 永远不会有二维码，占个「正在生成二维码…」的框纯属误导。
+  Boolean(flowOf(props.spec)?.qr)
+  && !authView.value.qrImage
   // 已经有「打开授权页」地址的（WorkBuddy 官方页接力那种）根本不是扫码流程，
   // 给它挂个「正在生成二维码」是纯误导。
   && !authView.value.url
@@ -672,6 +686,16 @@ function cancelAuthSession(): void {
   void cancelBrowserAuth(props.spec, { ...session }).catch(() => undefined)
 }
 
+/** 短信验证码已由服务端发出（滑块那一步在 SmsCaptchaButton 里）。 */
+function onSmsSent(): void {
+  toast.success(t('page.accounts.phoneSent', { phone: maskPhone(fallbackUsername.value) }))
+}
+
+/** 滑块 / 发码出错：如实显示上游或 SDK 的话，不吞掉。 */
+function onSmsError(message: string): void {
+  toast.error(message)
+}
+
 async function onSubmitAuthFallback(): Promise<void> {
   if (authBusy.value || !fallbackReady.value) return
   const generation = authGeneration
@@ -713,6 +737,11 @@ async function onBeginAuth(): Promise<void> {
     if (generation !== authGeneration || !props.show) return
     if (storageOf(props.spec) === 'codar' && payload.auth_id) {
       payload.qr_image = '/api/codar/auth/qr.png?auth_id=' + encodeURIComponent(String(payload.auth_id))
+    }
+    // 小浣熊：后端 begin 回执可能只有原始内容 `qr_value`（没带图片地址）。
+    // 抽屉只渲染 `qr_image`，缺了它就会一直停在「正在生成二维码…」。
+    if (storageOf(props.spec) === 'raccoon' && payload.auth_id && !payload.qr_image) {
+      payload.qr_image = '/api/raccoon/auth/qr.svg?auth_id=' + encodeURIComponent(String(payload.auth_id))
     }
     authSession.value = { ...payload }
     const view = authStateOf(payload)
@@ -1214,7 +1243,20 @@ function submit(): void {
       <p class="acc-hint">{{ t('page.accounts.authNotice') }}</p>
       <section v-if="authFallbackVisible" class="acc-auth-fallback">
         <p class="acc-hint">{{ t(authFallbackHint) }}</p>
-        <template v-if="authFallbackKind === 'password'">
+        <template v-if="authFallbackKind === 'sms'">
+          <FormField :label="t('page.accounts.authSmsPhone')" required>
+            <n-input v-model:value="fallbackUsername" inputmode="numeric"
+                     :maxlength="11" autocomplete="tel-national" />
+          </FormField>
+          <FormField :label="t('page.accounts.authSmsCode')" required>
+            <n-input v-model:value="fallbackPassword" inputmode="numeric"
+                     :maxlength="8" autocomplete="one-time-code" />
+          </FormField>
+          <!-- 极验滑块就嵌在这里：点一下由服务端领挑战、浏览器里拖完、服务端发码。
+               整条链不需要任何本机浏览器窗口。 -->
+          <SmsCaptchaButton :mobile="fallbackUsername" @sent="onSmsSent" @error="onSmsError" />
+        </template>
+        <template v-else-if="authFallbackKind === 'password'">
           <FormField :label="t('page.accounts.authUsername')" required><n-input v-model:value="fallbackUsername" autocomplete="username" /></FormField>
           <FormField :label="t('page.accounts.authPassword')" required><n-input v-model:value="fallbackPassword" type="password" show-password-on="click" autocomplete="current-password" /></FormField>
         </template>

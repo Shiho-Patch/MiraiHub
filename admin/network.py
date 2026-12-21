@@ -28,7 +28,7 @@ def lan_ipv4():
     # UDP connect selects a route locally; it does not transmit any packets.
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(('192.0.2.1', 9))
+            sock.connect(('8.8.8.8', 9))
             candidates.add(sock.getsockname()[0])
     except OSError:
         pass

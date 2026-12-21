@@ -156,11 +156,44 @@ def import_batch(body: BatchIn, _: bool = Depends(require_admin),
 
 @router.post("/auth/start")
 def auth_start(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
-    """授权登录：拉起一个独立 profile 的浏览器打开灵犀登录页。
+    """授权登录：**服务端领一张二维码**，手机 WPS 扫一下即可（不开浏览器）。
 
-    登录完成后由 `/auth/poll` 从该 profile 的 Cookies 库里读 `wps_sid` 并入库
-    —— 不用手抄 Cookie，也不碰用户正在用的浏览器资料。
+    为什么不是浏览器：灵犀的登录在 `account.wps.cn`，它的口令登录要过金山自家
+    滑块 + ECDSA 请求签名；扫码那条是纯 JSONP，服务端能直接驱动 ——
+    二维码由金山画好返回，我们只负责换票入库。云上部署同样可用。
+
+    起浏览器那条仍然保留在 `services/auth.py`（`/auth/browser/start`），
+    给「扫码不方便」的场景兜底。
     """
+    from admin.platform.wps_lingxi.services import qr_auth
+
+    try:
+        return {"ok": True, **qr_auth.begin()}
+    except qr_auth.QrAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.get("/auth/qr.png")
+def auth_qr_png(auth_id: str = "", _: bool = Depends(require_admin)):
+    """二维码图片（转发金山的 PNG，避免跨域与混合内容）。"""
+    from fastapi.responses import Response
+
+    from admin.platform.wps_lingxi.services import qr_auth
+
+    if not (auth_id or "").strip():
+        raise HTTPException(400, detail="缺少 auth_id")
+    try:
+        content = qr_auth.qr_png(auth_id.strip())
+    except qr_auth.QrAuthError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+    return Response(content=content, media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+@router.post("/auth/browser/start")
+def auth_browser_start(_: bool = Depends(require_admin),
+                       db: Session = Depends(get_db)):
+    """改用浏览器授权（独立 profile + CDP 读 Cookie）。云上一般用不上。"""
     from admin.platform.wps_lingxi.services import auth as lingxi_auth
 
     return lingxi_auth.start(db)
@@ -170,17 +203,37 @@ def auth_start(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
 def auth_poll(auth_id: str = "", _: bool = Depends(require_admin),
               db: Session = Depends(get_db)):
     from admin.platform.wps_lingxi.services import auth as lingxi_auth
+    from admin.platform.wps_lingxi.services import qr_auth
 
     if not auth_id:
         raise HTTPException(400, detail="缺少 auth_id")
+    if qr_auth.owns(auth_id):
+        try:
+            return qr_auth.poll(db, auth_id)
+        except qr_auth.QrAuthError as exc:
+            return {"status": "failed", "auth_id": auth_id,
+                    "message": str(exc)[:200]}
     return lingxi_auth.poll(db, auth_id)
 
 
 @router.delete("/auth/{auth_id}")
 def auth_cancel(auth_id: str, _: bool = Depends(require_admin)):
     from admin.platform.wps_lingxi.services import auth as lingxi_auth
+    from admin.platform.wps_lingxi.services import qr_auth
 
+    if qr_auth.owns(auth_id):
+        return qr_auth.cancel(auth_id)
     return lingxi_auth.cancel(auth_id)
+
+
+class AuthIdIn(BaseModel):
+    auth_id: str = ""
+
+
+@router.post("/auth/cancel")
+def auth_cancel_post(body: AuthIdIn, _: bool = Depends(require_admin)):
+    """控制台用的取消入口（前端统一发 POST，`DELETE /auth/{id}` 仍然保留）。"""
+    return auth_cancel(body.auth_id, True)
 
 
 @router.get("/auth/url")

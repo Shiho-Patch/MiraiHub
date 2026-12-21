@@ -64,6 +64,14 @@ DEFAULT_TIMEOUT = 2.0
 DISPATCH_TIMEOUT = 1.5
 #: 同时处理的控制连接上限（正常只有 1~2 条）。
 MAX_CONTROL_CONNECTIONS = 8
+#: 控制端点的固定线程池大小。**启动期一次拉满，运行期不再新建线程。**
+#:
+#: 2026-12-18 11:27 线上：`RuntimeError: can't start new thread`，
+#: `rss=210.6MB thread=18 剩余可提交=2.9MB`。那一刻是系统 commit 打到硬
+#: 上限（pagefile 固定 6144MB，commit limit 21.8GB 见底），跟线程数毫无关系 ——
+#: 按连接新建线程的做法在内存最紧的时刻必然失败。改成固定池之后，建线程
+#: 只发生在端点 `start()` 时（内存最富裕的时刻），运行期零 `CreateThread`。
+CONTROL_POOL_WORKERS = 4
 
 #: 升级预排空（upgrade_hold）的租期上限：与升级标记的 180 秒硬约束一致。
 #: 到期仍未被提交时，worker 核实自己还是"同一未提交 hold"就自动恢复准入，
@@ -954,6 +962,32 @@ def clear_local_control(control: LocalControl | None = None) -> None:
 # worker 侧：控制端点
 # ---------------------------------------------------------------------------
 
+def _warm_pool(pool: concurrent.futures.ThreadPoolExecutor, workers: int) -> int:
+    """把池里的 worker 全部提前拉起来，返回真正拉起的个数。
+
+    `ThreadPoolExecutor` 是**懒建线程**的：第一次 `submit` 才起一个，而且起过
+    一个之后，后续 `submit` 只要还有空闲 worker 就复用、不再建。所以预热必须
+    让每个任务先**卡住**——不卡住的话十个 `submit` 也只有一个线程。
+    """
+    gate = threading.Event()
+    futures: list[concurrent.futures.Future] = []
+    try:
+        for _ in range(max(1, workers)):
+            futures.append(pool.submit(gate.wait))
+    except Exception as exc:  # noqa: BLE001 - 拉不满就少几个 worker
+        logger.warning("控制线程池预热中断（已拉起 %d 个）：%s", len(futures), exc)
+    finally:
+        gate.set()
+    alive = 0
+    for future in futures:
+        try:
+            future.result(timeout=2.0)
+            alive += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return alive
+
+
 class WorkerControlServer:
     """每代一个的仅本机端点；I/O 全部在控制线程，不占事件循环。"""
 
@@ -968,11 +1002,13 @@ class WorkerControlServer:
         self._dispatch = dispatch
         self._read_timeout = read_timeout
         self._max_message_bytes = max_message_bytes
-        self._slots = threading.BoundedSemaphore(max_connections)
+        self._max_slots = max(1, int(max_connections))
+        self._slots = threading.BoundedSemaphore(self._max_slots)
         self._stopping = threading.Event()
         self._listener: Listener | None = None
         self._thread: threading.Thread | None = None
         self._address: str | None = None
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
 
     @property
     def address(self) -> str:
@@ -991,9 +1027,49 @@ class WorkerControlServer:
                                   authkey=self.authkey)
         if os.name != "nt":
             _secure_socket(self.control_dir / SOCKET_NAME)
-        self._thread = threading.Thread(target=self._accept_loop,
-                                        name="wb-lifecycle-control", daemon=True)
-        self._thread.start()
+        self._start_pool()
+        self._thread = self._start_acceptor()
+
+    def _start_pool(self) -> None:
+        """在建 acceptor 之前把控制线程池拉满。
+
+        控制面是低频 RPC（重启 / 排空 / 退出），突发并发不超过个位数，4 个固定
+        worker 足够；收益是运行期不再新建线程 —— 内存最紧那一刻不会有
+        `CreateThread`。拉不起来就退回「按连接建线程」的老路径，端点照样能服务。
+        """
+        workers = max(1, min(int(self._max_slots), CONTROL_POOL_WORKERS))
+        try:
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="wb-ctl")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("控制线程池创建失败，退回按连接建线程：%s", exc)
+            return
+        alive = _warm_pool(pool, workers)
+        if alive <= 0:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning("控制线程池一个 worker 都没起来，退回按连接建线程")
+            return
+        self._pool = pool
+        logger.info("控制端点线程池就绪 workers=%d", alive)
+
+    def _start_acceptor(self) -> threading.Thread:
+        """起 accept 线程：优先走 `resource_guard.start_daemon`（失败会降栈重试）。"""
+        try:
+            from admin import resource_guard
+
+            thread = resource_guard.start_daemon(
+                self._accept_loop, name="wb-lifecycle-control")
+            if thread is not None:
+                return thread
+        except Exception:  # noqa: BLE001 - 守卫不可用就当普通路径
+            logger.debug("资源守卫不可用，按普通路径起 accept 线程", exc_info=True)
+        thread = threading.Thread(target=self._accept_loop,
+                                  name="wb-lifecycle-control", daemon=True)
+        thread.start()
+        return thread
 
     def stop(self) -> None:
         self._stopping.set()
@@ -1008,6 +1084,12 @@ class WorkerControlServer:
             thread.join(timeout=1.0)
         self._thread = None
         self._listener = None
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:  # noqa: BLE001 - 关池失败不影响退出
+                pass
         if os.name != "nt":
             try:
                 (self.control_dir / SOCKET_NAME).unlink()
@@ -1048,11 +1130,7 @@ class WorkerControlServer:
             # 那个槽位永远不会 `release()` —— 8 个连接之后端点彻底假死，连
             # `stop()` 都发不进来。所以失败时必须**就地补回槽位并关连接**，
             # 然后继续 accept：内存回收后下一个连接还能正常服务。
-            worker = threading.Thread(target=self._handle, args=(connection,),
-                                      daemon=True)
-            try:
-                worker.start()
-            except BaseException:  # noqa: BLE001 - 含 RuntimeError / MemoryError
+            if not self._submit(connection):
                 self._slots.release()
                 _close_quietly(connection)
                 logger.warning(
@@ -1067,6 +1145,39 @@ class WorkerControlServer:
                 # 资源耗尽的瞬间别空转：给回收留一点时间，也避免 accept 忙循环。
                 time.sleep(0.05)
                 continue
+
+    def _submit(self, connection) -> bool:
+        """把连接交给处理线程；**能起来返回 True，起不来返回 False。**
+
+        正常路径：投递给 `start()` 时就拉满的固定池 —— 这一步只是入队，
+        不会再 `CreateThread`，所以内存再紧也不会失败。
+
+        兜底路径（池没建起来）：退回按连接建线程，并让 `resource_guard`
+        去兜异常 + 降栈重试。槽位的补回由调用方负责。
+        """
+        pool = self._pool
+        if pool is not None:
+            try:
+                pool.submit(self._handle, connection)
+                return True
+            except Exception:  # noqa: BLE001 - 池被关了 / 极端情况
+                logger.warning("控制连接投递线程池失败", exc_info=True)
+                return False
+        try:
+            from admin import resource_guard
+
+            return resource_guard.start_daemon(
+                self._handle, name="wb-ctl-conn",
+                args=(connection,)) is not None
+        except Exception:  # noqa: BLE001 - 守卫不可用就自己起
+            logger.debug("资源守卫不可用，按普通路径起处理线程", exc_info=True)
+        thread = threading.Thread(target=self._handle, args=(connection,),
+                                  daemon=True)
+        try:
+            thread.start()
+            return True
+        except BaseException:  # noqa: BLE001 - 含 RuntimeError / MemoryError
+            return False
 
     def _handle(self, connection) -> None:
         try:

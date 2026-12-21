@@ -59,6 +59,40 @@ describe('添加方式的能力声明', () => {
     expect(PLATFORM_AUTH_FLOWS.krowork.prepare?.path).toBe('/api/krowork/auth/begin')
     expect(PLATFORM_AUTH_FLOWS.marvis.poll?.path).toBe('/api/marvis/auth/poll')
   })
+
+  it('AStudio 本地授权网关：begin/poll/cancel 齐备（关抽屉要收掉浏览器与回环端口）', () => {
+    const flow = PLATFORM_AUTH_FLOWS.astudio
+    expect(flow.kind).toBe('browser')
+    expect(flow.begin?.path).toBe('/api/astudio/auth/begin')
+    expect(flow.poll?.query?.({ auth_id: 'a-9' })).toEqual({ auth_id: 'a-9' })
+    // `cancel` 不能少：服务端那边是一台真浏览器进程 + 一个本地监听
+    expect(flow.cancel?.path).toBe('/api/astudio/auth/cancel')
+    expect(flow.cancel?.body?.({ auth_id: 'a-9' })).toEqual({ auth_id: 'a-9' })
+    // 免浏览器那条：手机号 + 验证码（服务器直接换会话）
+    expect(flow.fallback?.kind).toBe('sms')
+    expect(flow.fallback?.path).toBe('/api/astudio/auth/sms/login')
+    // 清洗在后端做（`normalize_mobile`），前端只去首尾空白
+    expect(flow.fallback?.body?.({ value: '', username: ' 13800138000 ',
+                                   password: ' 674226 ' },
+                                 { auth_id: 'sms-1' })).toEqual({
+      mobile: '13800138000', code: '674226', auth_id: 'sms-1' })
+    // 浏览器那条退居「改用浏览器授权」
+    expect(flow.manual?.path).toBe('/api/astudio/auth/browser/start')
+    // 没有二维码：抽屉不该占「正在生成二维码…」的位置（用户以为是扫码流程）
+    expect(flow.qr).toBeUndefined()
+    // 步骤条要换成短信流程的说法，否则第一步写着「打开授权地址」却没有地址
+    expect(flow.steps).toHaveLength(3)
+    expect(flow.steps?.[0]).toBe('page.accounts.authStepSmsPhone')
+  })
+
+  it('只有真的扫码流程才声明 qr', () => {
+    expect(PLATFORM_AUTH_FLOWS.codar.qr).toBe(true)
+    expect(PLATFORM_AUTH_FLOWS.raccoon.qr).toBe(true)
+    expect(PLATFORM_AUTH_FLOWS.marvis.qr).toBe(true)
+    // 灵犀改成服务端领码 + 手机 WPS 扫（2026-12-19）
+    expect(PLATFORM_AUTH_FLOWS['wps-lingxi'].qr).toBe(true)
+    expect(PLATFORM_AUTH_FLOWS.minimax.qr).toBeUndefined()
+  })
 })
 
 describe('导入解析', () => {

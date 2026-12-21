@@ -463,12 +463,22 @@ MODEL_NAME_MAP: dict[str, dict[str, str]] = {
     # 腾讯 Marvis：上游只认**槽位名**（`main-auto`），但对外要展示可读模型名。
     # 这张表是「槽位 → 可读名」；反查由 `upstream_of_in_platform` 负责
     # （它本来就支持双向查，见该函数注释）。
+    # ⚠ 这张表与 `admin/platform/marvis/core/endpoints.py::READABLE_BY_SLOT`
+    # 是**同一份映射抄了两遍**，改一处必须改另一处 —— 漏改的现场表现是
+    # `/v1/models` 的 id 与本平台归一用的名字对不上，请求进 dispatch 就
+    # 「模型不属于平台」。一致性由
+    # `tests/test_marvis_catalog_consistency.py` 每次跑测试守着。
     "marvis": {
         "main-auto": "deepseek-v4.1-flash",
         "deepseek-v4-pro-external": "deepseek-v4-pro",
         "hy3-preview-agent": "deepseek-v4-flash",
         "hy3-preview-agent-real": "hy3",
         "hunyuan-turbos-vision": "hunyuan-vision-2.0",
+        # 2026-12-18 上游新增（实测出字）：名字本身可读，恒等映射。
+        "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
+        "hy4": "hy4",
+        "hy4-preview": "hy4-preview",
+        "hy4-flash": "hy4-flash",
     },
 }
 
@@ -688,11 +698,16 @@ def _member_rank(item: dict) -> tuple:
     排序依据按可信度从高到低：
 
     1. 展示名可信度（见 `_name_quality`）；
-    2. 显式声明的能力字段多；
-    3. 平台 id（只是为了结果稳定，不是判断依据）。
+    2. 不带平台私有 `sn-` 前缀的优先当代表（小浣熊的 `sn-...` 与其他平台
+       的 `deepseek-v4.1-flash-1214` 归到一组后，聚合 id 取代表行的
+       readable；让 raccoon 当代表会把聚合 id 改成 `sn-deepseek-v4-1-flash-1214`，
+       和别家已经配好的 `deepseek-v4.1-flash-1214` 对不上）；
+    3. 显式声明的能力字段多；
+    4. 平台 id（只是为了结果稳定，不是判断依据）。
     """
     return (
         _name_quality(item),
+        1 if str(item.get("readable") or "").lower().startswith("sn-") else 0,
         -len(item.get("caps_trusted") or ()),
         str(item.get("platform") or ""),
     )

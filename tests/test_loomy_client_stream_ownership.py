@@ -113,9 +113,14 @@ def test_started_stream_closes_once_and_preserves_observed_chunks_and_stats(clie
     stream = module.chat_stream("synthetic-token", "cn", {}, stats=stats)
     assert next(stream) == CHUNK
     if mode == "read-error":
-        with pytest.raises(OSError) as caught:
+        # 2026-12-19：读流中断**不再抛裸 OSError**。裸异常穿到 ASGI 层时
+        # 响应头已经发出，客户端只能看到 `Stream ended without finish_reason`；
+        # 这里翻成带分类的 `UpstreamError(kind="network")`，上层才好收成终止帧
+        # 或按「平台堵塞」退避重试。
+        with pytest.raises(module.UpstreamError) as caught:
             next(stream)
-        assert caught.value is failure
+        assert caught.value.kind == "network"
+        assert caught.value.__cause__ is failure
     elif mode == "eof":
         with pytest.raises(StopIteration):
             next(stream)

@@ -21,6 +21,16 @@ _TEST_DATABASE = "sqlite:///" + (_TEST_STATE / "test.sqlite3").as_posix()
 os.environ["ADMIN_DATABASE_URL"] = _TEST_DATABASE
 os.environ["ADMIN_REDIS_URL"] = "redis://127.0.0.1:1/15"
 
+# 星驰平台**总闸**是运维开关（`admin/platform/xingchi/switch.py`）：部署上因为
+# 上游挂了可能设了 `XINGCHI_ENABLED=0`，或者在 `data/xingchi.disabled` 里落了
+# 标记。测试一律按「平台启用」跑 —— 否则星驰的所有入口都会短路，用例会集体
+# 变成「被跳过的空结果」而不是失败。
+#
+# 必须在 `admin.config` 之前设：`config.py` 用 `load_dotenv`（默认不覆盖已有值）。
+# 标记文件路径用 `MIRAIHUB_` 前缀：测试沙箱会删掉所有 `XINGCHI_*` 再逐个补回。
+os.environ["XINGCHI_ENABLED"] = "1"
+os.environ["MIRAIHUB_XINGCHI_FLAG"] = str(_TEST_STATE / "absent-xingchi.disabled")
+
 # Refuse collection if a plugin imported deployment settings before this file.
 _loaded_config = sys.modules.get("admin.config")
 if _loaded_config is not None:
@@ -61,8 +71,7 @@ def _clear() -> dict:
 _clear()
 
 
-#: 这四个文件是「直接 `python tests/xxx.py` 跑」的自检脚本：模块顶层就执行
-#: 探测并在结尾 `sys.exit()`。被 pytest 收集到时会以
+#: 这四个文件是「直接 `python tests/xxx.py` 跑」的自检脚本：模块顶层就执行#: 探测并在结尾 `sys.exit()`。被 pytest 收集到时会以
 #: `INTERNALERROR ... SystemExit: 0` 结束整轮，导致一个用例都跑不成。
 #: 它们是可用脚本，但不是 pytest 用例，所以只跳过收集，不删文件。
 collect_ignore = [
@@ -123,11 +132,49 @@ def _xingchi_runtime_switches_off():
 
     两个闸门本身各有用例（`test_xingchi_first_byte_gate.py` /
     `test_xingchi_site_gate.py`），那里会显式把开关打开。
+
+    · **平台总闸**（`admin/platform/xingchi/switch.py`）也要在这里关掉：
+      它是**运维开关**，部署上可能因为上游挂了而设了 `XINGCHI_ENABLED=0`
+      或在 `data/xingchi.disabled` 里落了标记。那种状态下平台的所有入口都会
+      短路，用例会集体变成「被跳过的空结果」而不是失败 —— 所以测试期间一律
+      视为「平台启用」：标记文件指到临时目录里一个不存在的位置。
     """
     os.environ["XINGCHI_FIRST_BYTE_SECONDS"] = "0"
     os.environ["XINGCHI_RATE_BACKOFF"] = "0"
+    saved_enabled = os.environ.get("XINGCHI_ENABLED")
+    saved_flag = os.environ.get("MIRAIHUB_XINGCHI_FLAG")
+    os.environ["XINGCHI_ENABLED"] = "1"
+    os.environ["MIRAIHUB_XINGCHI_FLAG"] = str(_TEST_STATE / "absent-xingchi.disabled")
+    _reset_xingchi_switch()
     try:
         yield
     finally:
         os.environ.pop("XINGCHI_FIRST_BYTE_SECONDS", None)
         os.environ.pop("XINGCHI_RATE_BACKOFF", None)
+        if saved_enabled is not None:
+            os.environ["XINGCHI_ENABLED"] = saved_enabled
+        else:
+            os.environ.pop("XINGCHI_ENABLED", None)
+        if saved_flag is not None:
+            os.environ["MIRAIHUB_XINGCHI_FLAG"] = saved_flag
+        else:
+            os.environ.pop("MIRAIHUB_XINGCHI_FLAG", None)
+        _reset_xingchi_switch()
+
+
+def _reset_xingchi_switch() -> None:
+    """清掉平台总闸的 2 秒判定缓存（它按路径缓存 `os.path.exists`）。
+
+    ⚠️ **不能在没导入时去 import**：`test_startup_catchup` 这类用例会在
+    `sys.modules` 里搭一套假 `admin` 包，会话级 fixture 如果先把真的
+    `admin` / `admin.platform.xingchi.switch` 导进来，那套假包就装不上了
+    （表现为 `ImportError: cannot import name 'request_payload' from 'admin'`）。
+    所以只在模块已经在 `sys.modules` 里时清缓存。
+    """
+    module = sys.modules.get("admin.platform.xingchi.switch")
+    if module is None:
+        return
+    try:
+        module.reset_cache()
+    except Exception:  # noqa: BLE001 - 平台被裁剪时不影响其它用例
+        pass

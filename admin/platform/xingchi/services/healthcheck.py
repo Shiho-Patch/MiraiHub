@@ -52,6 +52,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from admin.platform.xingchi.core import client
+from admin.platform.xingchi import switch as xswitch
 
 logger = logging.getLogger("admin.platform.xingchi.health")
 
@@ -687,6 +688,10 @@ def _loop(cancel: threading.Event) -> None:
 
 def start() -> bool:
     """启动看门狗（幂等）。返回 True 表示本次真的起了线程。"""
+    if xswitch.disabled():
+        _lifecycle_note["note"] = "platform_disabled"
+        logger.info("星驰上游健康看门狗未启动：平台已关闭（switch）")
+        return False
     if not enabled():
         _lifecycle_note["note"] = "disabled"
         return False
@@ -722,6 +727,9 @@ def stop(timeout_seconds: float = 2.0) -> bool:
 
 def task_health_probe(db=None) -> dict:
     """定时任务入口：跑一轮（深探针），返回可展示的摘要。"""
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，健康检查跳过"}
     if not enabled():
         return {"ok": True, "skipped": "disabled", "summary": "健康检查已关闭"}
     sample = probe_now(db, deep=True, limit=2)

@@ -128,11 +128,16 @@ def _payload_from_record(record: dict) -> dict:
             web_token = ""
         else:
             raise ValueError("凭证缺少模型凭据（key / modelBearerToken）")
+    # 网页会话：`account_id` 必需，`token` / `ssoSessionId` 有其一即可
+    # （2026-12-19 实测：网页登录后只有 ssoSessionId + account_id，
+    # 这两条就足够打积分/会员/换票；缺了 `token` 不代表没有会话）。
+    sso = str(record.get("sso_session_id")
+              or record.get("ssoSessionId") or "").strip()
     session = None
-    if web_token and account_id:
-        session = {"token": web_token, "account_id": account_id}
-        sso = str(record.get("sso_session_id")
-                  or record.get("ssoSessionId") or "").strip()
+    if account_id and (web_token or sso):
+        session = {"account_id": account_id}
+        if web_token:
+            session["token"] = web_token
         if sso:
             session["sso_session_id"] = sso
     expires = record.get("expires_at")

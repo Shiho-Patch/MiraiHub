@@ -32,14 +32,31 @@
 4. 预算 —— `over_budget()`：按「系统剩余可提交内存 × 比例」判断这条请求的
    预估峰值装不装得下，装不下就地 413/503，绝不硬撑到 `MemoryError`。
 
-## 为什么不用 `threading.stack_size()`
+## 关于 `threading.stack_size()`
 
-Windows 上 `CreateThread` 的栈大小是**保留**（reserve）而不是提交（commit），
-64 位进程的虚拟地址空间有几 TB —— 调小栈省的是地址空间，不是物理内存，
-对 `MemoryError` / `can't start new thread` 没有帮助，反而会让深递归的
-`json` / 正则解析吃栈溢出（那是进程直接崩，比可恢复的 `MemoryError` 更糟）。
-真正吃内存的是**请求体被反复序列化**，那个在 gateway 侧修（见
-`_encode_body` / `body_bytes` 的复用）。这里只留一个显式开关，默认不动。
+默认不动，但**建线程失败之后会降栈重试一次**（`start_daemon()`）。
+
+2026-12-18 的读数值得记下来：
+
+    11:27:03 RuntimeError: can't start new thread
+             rss=210.6MB thread=18 剩余可提交=2.9MB
+
+18 个线程离 Windows 的线程上限差着两三个数量级，2.9MB 也远够一次小分配 ——
+所以失败点不在 Python 层，而在 `CreateThread` 要收的那一小笔**初始提交**：
+
+* 默认栈是 PE 头给的 reserve（CPython 官方 x64 构建 1MB），reserve 确实不占
+  提交、只占地址空间 —— 这一点老注释说得对；
+* 但建线程**还要**提交 TEB、栈的首批页和 CRT 的 `_tiddata`，合计十几到几十 KB；
+* commit limit 见底时 `MmChargeCommitment` 会直接拒，不管请求有多小，于是
+  `_beginthreadex` 返回 0，Python 抛 `can't start new thread`。
+
+所以姿势是：**默认不动栈**（深递归的 `json` / 正则解析确实吃栈，崩进程比
+可恢复的 `MemoryError` 更糟），只在真撞上 `can't start new thread` 之后降栈
+到 256KB **重试一次** —— 那一次把每个线程的初始提交从几十 KB 压到十几 KB，
+在 commit 只剩几 MB 的窗口里就是「能过」和「不能过」的分界。
+
+真正吃内存的是**请求体被反复序列化**，那个在 gateway 侧修（见 `_encode_body` /
+`body_bytes` 的复用）。这里的开关只影响新建线程的栈，默认不动。
 """
 from __future__ import annotations
 
@@ -226,19 +243,41 @@ def _proc_memory() -> tuple[int | None, int | None]:
     return avail, avail + (values.get("SwapFree") or 0)
 
 
+def memory_pressure() -> dict:
+    """两路内存指标的原始读数，**分开报，不合并**。
+
+    2026-12-18 排障踩的坑：`available_bytes()` 取的是两者的较小值，日志却
+    统一写成「剩余可提交」—— 而那一刻真正卡住的是物理内存（脚本核对时
+    `Committed Bytes` 还有 5.6GB 余量）。读数会把人直接引到 pagefile 上。
+
+    返回 `{"phys": ..., "commit": ..., "available": ..., "source": "phys"|"commit"|""}`。
+    """
+    if sys.platform == "win32":
+        avail_phys, avail_commit = _win_memory()
+    else:
+        avail_phys, avail_commit = _proc_memory()
+    candidates = [(name, value) for name, value in
+                  (("phys", avail_phys), ("commit", avail_commit))
+                  if isinstance(value, int) and value > 0]
+    if not candidates:
+        return {"phys": avail_phys, "commit": avail_commit,
+                "available": None, "source": ""}
+    source, smallest = min(candidates, key=lambda item: item[1])
+    return {"phys": avail_phys, "commit": avail_commit,
+            "available": smallest, "source": source}
+
+
 def available_bytes() -> int | None:
     """当前还能提交多少内存（字节）。
 
     取「可用物理内存」与「可用提交内存」的**较小值**：`MemoryError` 来自
     分配器，而分配器看的是提交额度，不是物理空闲页 —— 只看物理内存会在
     页面文件被别的进程吃掉时高估。
+
+    想知道到底是哪一路见底，用 `memory_pressure()`：这个函数故意只返回一个
+    数，是为了让「预算判断」有个单一阈值；日志与诊断必须走分路的那份。
     """
-    if sys.platform == "win32":
-        avail_phys, avail_commit = _win_memory()
-    else:
-        avail_phys, avail_commit = _proc_memory()
-    candidates = [v for v in (avail_phys, avail_commit) if isinstance(v, int) and v > 0]
-    return min(candidates) if candidates else None
+    return memory_pressure()["available"]
 
 
 def rss_bytes() -> int | None:
@@ -317,12 +356,15 @@ def note_exhaustion(kind: str = "memory", detail: str = "") -> float:
         if window > 0:
             _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.time() + window)
         remaining = max(0.0, _COOLDOWN_UNTIL - time.time())
+    pressure = memory_pressure()
     logger.error(
-        "进程资源耗尽 kind=%s 第 %d 次：%s | rss=%s thread=%d 剩余可提交=%s "
-        "→ 已 gc，%.1fs 内只放行小请求（不换号、不记账号失败）",
+        "进程资源耗尽 kind=%s 第 %d 次：%s | rss=%s thread=%d "
+        "剩余 phys=%s commit=%s（瓶颈=%s）"
+        " → 已 gc，%.1fs 内只放行小请求（不换号、不记账号失败）",
         _COOLDOWN_KIND, _COOLDOWN_COUNT, (detail or "-")[:200],
-        _fmt_mb(rss_bytes()), thread_count(), _fmt_mb(available_bytes()),
-        remaining)
+        _fmt_mb(rss_bytes()), thread_count(),
+        _fmt_mb(pressure["phys"]), _fmt_mb(pressure["commit"]),
+        pressure["source"] or "-", remaining)
     return remaining
 
 
@@ -488,24 +530,64 @@ async def wait_ready_async(payload_bytes: int, timeout: float | None = None, *,
         delay = min(delay * 1.6, 3.0)
 
 
+#: 建线程失败后重试时用的栈大小（字节）。见模块头部「关于 threading.stack_size()」。
+_RETRY_STACK_BYTES = 256 * 1024
+_STACK_LOCK = threading.Lock()
+
+
+def _start_with_stack(thread: threading.Thread, bytes_: int) -> None:
+    """在指定栈大小下 `start()` 一个线程，结束后立刻还原全局值。"""
+    with _STACK_LOCK:
+        try:
+            previous = threading.stack_size()
+        except Exception:  # noqa: BLE001 - 取不到就按 0（解释器默认）还原
+            previous = 0
+        try:
+            threading.stack_size(int(bytes_))
+        except (ValueError, RuntimeError):
+            # 平台不接受这个值：退化成普通 start，不改变原有的失败语义。
+            thread.start()
+            return
+        try:
+            thread.start()
+        finally:
+            try:
+                threading.stack_size(previous)
+            except (ValueError, RuntimeError):
+                pass
+
+
 def start_daemon(target, *, name: str = "", args: tuple = (),
                  kwargs: dict | None = None) -> threading.Thread | None:
     """起一个 daemon 线程；**创建失败返回 None，绝不抛。**
 
     给「accept 循环」这类一旦抛异常就永久失联的地方用：线程没起来是可以
     报错重试的事，不该让调用方（以及它守护的整个服务）跟着死。
+
+    失败时先**降栈重试一次**再认输：commit 见底那一刻，默认 reserve 带来的
+    十几到几十 KB 初始提交就是批不下来的那一笔（2026-12-18 那条
+    `thread=18` 的告警）。
     """
+    label = name or "wb-worker"
     thread = threading.Thread(target=target, args=args, kwargs=kwargs or {},
-                              name=name or "wb-worker", daemon=True)
+                              name=label, daemon=True)
     try:
         thread.start()
         return thread
     except BaseException as exc:  # noqa: BLE001 - 含 RuntimeError / MemoryError
         if not is_resource_error(exc):
-            logger.warning("创建线程失败 name=%s: %s", name, type(exc).__name__)
+            logger.warning("创建线程失败 name=%s: %s", label, type(exc).__name__)
             return None
-        note_exhaustion("thread", "创建线程 %s 失败：%s" % (name, exc))
-        return None
+        retry = threading.Thread(target=target, args=args, kwargs=kwargs or {},
+                                 name=label + "-lowstack", daemon=True)
+        try:
+            _start_with_stack(retry, _RETRY_STACK_BYTES)
+        except BaseException:  # noqa: BLE001 - 重试也没戏，走熔断
+            note_exhaustion("thread", "创建线程 %s 失败：%s" % (label, exc))
+            return None
+        logger.warning("线程创建失败后降栈重试成功 name=%s stack=%dKB",
+                       label, _RETRY_STACK_BYTES // 1024)
+        return retry
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +601,7 @@ def snapshot() -> dict:
         "enabled": enabled(),
         "rss_bytes": rss_bytes(),
         "available_bytes": available_bytes(),
+        "memory": memory_pressure(),
         "threads": thread_count(),
         "cooldown_remaining": round(cooldown_remaining(), 2),
         "cooldown_kind": cooldown_kind(),

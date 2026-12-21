@@ -29,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import endpoints
+from . import endpoints, transport
 
 logger = logging.getLogger("admin.platform.lobsterai.client")
 
@@ -47,13 +47,16 @@ class UpstreamError(Exception):
     """上游失败。`kind` 决定上层是冷却、换号还是直接回错。"""
 
     def __init__(self, message: str, *, status: int = 0, code: str = "",
-                 kind: str = "http_error", detail: str = ""):
+                 kind: str = "http_error", detail: str = "",
+                 access_until: str = ""):
         super().__init__(message)
         self.message = message
         self.status = status
         self.code = code
         self.kind = kind
         self.detail = detail
+        #: 账号受限的解禁时刻（`restrictedUntil`，UTC ISO）；永久停用时为空串
+        self.access_until = access_until
 
     def retryable(self) -> bool:
         """换号重试有意义吗？
@@ -156,12 +159,17 @@ def _classify(status: int, payload: str) -> UpstreamError:
     # 认 `accountAccess` 比认状态码可靠；带上解禁时间，冷却才能贴着它走。
     access = parse_account_access(data if isinstance(data, dict) else text)
     state = str(access.get("state") or "")
+    access_until = str(access.get("restrictedUntil") or "")
     if state and state != "ACTIVE":
-        kind = "restricted"
+        # `TEMP_RESTRICTED` 是 24 小时窗口，`DISABLED` 是永久停用 ——
+        # 两者都可能出现在 200 / 500 里，只能按 state 判，不能按状态码判。
+        kind = "disabled" if state in ("DISABLED", "BANNED",
+                                       "PERMANENT_BANNED") else "restricted"
         message = str(access.get("message") or message)
         code = state
     return UpstreamError(message, status=status, code=code or str(status),
-                         kind=kind, detail=text[:800])
+                         kind=kind, detail=text[:800],
+                         access_until=access_until)
 
 
 def _wire_headers(headers: dict | None) -> dict:
@@ -181,8 +189,24 @@ def _read(url: str, *, method: str = "GET", body: dict | None = None,
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    wired = _wire_headers(headers)
+    if transport.enabled():
+        try:
+            status, text = transport.request_json(
+                method, url, wired, data, timeout)
+        except Exception as exc:  # noqa: BLE001 - 网络层
+            note_sentinel(account_id, "network", detail=str(exc)[:200])
+            raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
+                                detail=str(exc)[:200]) from exc
+        if status >= 400:
+            error = _classify(status, text)
+            note_sentinel(account_id, error.kind, code=error.code,
+                          status=error.status, detail=error.detail)
+            raise error
+        return _parse_json(text)
+
     request = urllib.request.Request(url, data=data, method=method.upper())
-    for key, value in _wire_headers(headers).items():
+    for key, value in wired.items():
         request.add_header(key, value)
     try:
         with _opener().open(request, timeout=timeout) as response:
@@ -201,6 +225,10 @@ def _read(url: str, *, method: str = "GET", body: dict | None = None,
         note_sentinel(account_id, "network", detail=str(exc)[:200])
         raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
                             detail=str(exc)[:200]) from exc
+    return _parse_json(text)
+
+
+def _parse_json(text: str) -> dict:
     if not text.strip():
         return {}
     try:
@@ -487,6 +515,49 @@ def _user_text_of(body: dict) -> str:
     return ""
 
 
+def _open_chat(url: str, headers: dict, text: str, account_id: int):
+    """打开发往 `/api/proxy/v1/chat/completions` 的流。
+
+    默认走 `transport`（Chrome 150 的 TLS + HTTP/2 指纹）；没装 `curl_cffi`
+    或 `LOBSTERAI_TRANSPORT=urllib` 时退回 urllib。两条路返回的对象都支持
+    `for raw in response` 与 `response.close()`，调用点无需分叉。
+    """
+    body = text.encode("utf-8")
+    if transport.enabled():
+        try:
+            status, detail, stream = transport.post_stream(
+                url, headers, body, CHAT_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 网络层
+            note_sentinel(account_id, "network", detail=str(exc)[:200])
+            raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
+                                detail=str(exc)[:200]) from exc
+        if stream is None:
+            error = _classify(status, detail)
+            note_sentinel(account_id, error.kind, code=error.code,
+                          status=error.status, detail=error.detail)
+            raise error
+        return stream
+
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.headers = _wire_headers(headers)
+    try:
+        return _opener().open(request, timeout=CHAT_TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        error = _classify(exc.code, detail)
+        note_sentinel(account_id, error.kind, code=error.code,
+                      status=error.status, detail=error.detail)
+        raise error from exc
+    except Exception as exc:  # noqa: BLE001
+        note_sentinel(account_id, "network", detail=str(exc)[:200])
+        raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
+                            detail=str(exc)[:200]) from exc
+
+
 def open_stream(token: str, identity: dict, body: dict, *,
                 account_id: int = 0, requested_model: str = "",
                 stats: dict | None = None, usage_out: dict | None = None):
@@ -506,26 +577,8 @@ def open_stream(token: str, identity: dict, body: dict, *,
         token, trace_id=trace_id, span_id=span_id,
         session_id=endpoints.session_id_of(identity),
         user_message=_user_text_of(body))
-    request = urllib.request.Request(
-        url, data=text.encode("utf-8"), method="POST")
-    request.headers = _wire_headers(headers)
     started = time.perf_counter()
-    try:
-        response = _opener().open(request, timeout=CHAT_TIMEOUT)
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        error = _classify(exc.code, detail)
-        note_sentinel(account_id, error.kind, code=error.code,
-                      status=error.status, detail=error.detail)
-        raise error from exc
-    except Exception as exc:  # noqa: BLE001
-        note_sentinel(account_id, "network", detail=str(exc)[:200])
-        raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
-                            detail=str(exc)[:200]) from exc
+    response = _open_chat(url, headers, text, account_id)
 
     def generator():
         first_at = None
@@ -764,26 +817,8 @@ def aggregate_sse(token: str, identity: dict, body: dict, *,
         token, trace_id=trace_id, span_id=span_id,
         session_id=endpoints.session_id_of(identity),
         user_message=_user_text_of(body))
-    request = urllib.request.Request(
-        url, data=text.encode("utf-8"), method="POST")
-    request.headers = _wire_headers(headers)
     started = time.perf_counter()
-    try:
-        response = _opener().open(request, timeout=CHAT_TIMEOUT)
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            pass
-        error = _classify(exc.code, detail)
-        note_sentinel(account_id, error.kind, code=error.code,
-                      status=error.status, detail=error.detail)
-        raise error from exc
-    except Exception as exc:  # noqa: BLE001
-        note_sentinel(account_id, "network", detail=str(exc)[:200])
-        raise UpstreamError("网络失败：%s" % str(exc)[:160], kind="network",
-                            detail=str(exc)[:200]) from exc
+    response = _open_chat(url, headers, text, account_id)
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
