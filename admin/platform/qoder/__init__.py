@@ -98,7 +98,11 @@ def install() -> None:
             # 不再声明 `import`：Qoder 的凭证加密在客户端原生层
             # （auth.v1.dat），本地导入必然 400「需要 pat 或 credential」。
             # 导入入口统一走 begin-auth（设备授权），避免用户点到死按钮。
-            "actions": ["scan", "refresh-quota", "checkin",
+            # 不放 `scan`：`supports_local_scan=False` 与它自相矛盾，而且点了
+            # 确实是死路 —— Qoder 的登录态加密在客户端原生层（`auth.v1.dat`），
+            # 扫得到账号、导不出 token。授权登录已由 `routers` 的
+            # `/auth/start|poll|cancel` 提供（设备码，免客户端免浏览器）。
+            "actions": ["refresh-quota", "checkin",
                         "usage", "begin-auth",
                         # 号池搬运（issue #25）：`export` / `import-file` 是
                         # **文件级**备份还原，与上面被去掉的 `import`

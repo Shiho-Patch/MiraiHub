@@ -14,12 +14,18 @@
   * 真机值的第 24-27 位恒为格式标记 `3000`：本机实测
     `db4215ebb2ed553ee359779430001461950c`，Marvis 的生成器也是同一口径。
 
-## 为什么要按账号派生
+## 现在的主口径：绑定，而不是派生（2026-12-22 起）
 
-设备号是**设备级**标识，一台机器一串。号池如果把几十个账号塞到同一串上，
-上游只要做一次关联就能把整池串成一窝 —— 一个号出事，其余全被连坐。
-所以这里按账号派生：**一个账号一串**，跨重启稳定（设备号频繁变化比固定更
-容易被标记），且算法生成的值上游照收（与 Marvis 同一套口径）。
+设备身份由 `core/device_id.py` **一个号现造一套、绑进该号凭证**
+（`auth.device`，同时镜像到 `auth.qimei36`）。这套值跨重启、跨进程、跨重装
+都不变，且任意两个号之间没有任何公共字段。
+
+本模块保留两个职责：
+
+  * 读写/校验 qimei36 本身（`is_valid` / `override_of` / `device_headers`）；
+  * `derive()` / `for_account()` 仅作**老数据兜底** —— 那段「按 uid 派生」
+    的方案仍在，但新号不会再走它：凭证里没有 qimei36 时由
+    `device_id.ensure_profile()` 现造随机值。
 
 ## 为什么不复用 Marvis 的 qimei 池
 
@@ -130,7 +136,25 @@ def device_headers(uid: str = "", phone: str = "", auth=None) -> dict:
 
     客户端发的是 `JSON.stringify({qimei36})`，即 `{"qimei36":"..."}`（无空格），
     这里用 `separators` 对齐，避免多一个可判的格式差异。
+
+    ## 只在登录链发？（`ADMIN_WB_QIMEI_SCOPE`）
+
+    客户端 5.13.2 里 `X-Device-Id-List` 只出现在 `POST /v2/plugin/auth/state`
+    一处（`WorkbuddyAuthStateHeaderProvider` 被 `AuthStateHeaderComposer` 消费，
+    后者只被 `fetchAuthState` 用）。业务请求它反而只带 `X-Device-Token`。
+
+    我们历史上把 qimei36 挂在**每一条**业务请求上。这是与客户端的一处已知差异，
+    但改动它会改变上游风控看到的既有画像，所以做成开关而不是直接改：
+
+        ADMIN_WB_QIMEI_SCOPE=all    默认，保持现状（业务请求也带）
+        ADMIN_WB_QIMEI_SCOPE=login  只在登录链带，业务请求不带（更贴客户端）
+
+    登录链自己组装这个头（`wb_login._headers`），不经过本函数，所以这个开关
+    不会影响登录。
     """
+    scope = (os.getenv("ADMIN_WB_QIMEI_SCOPE", "all") or "all").strip().lower()
+    if scope in ("login", "auth", "state"):
+        return {}
     value = resolve(uid, phone, auth)
     if not value:
         return {}

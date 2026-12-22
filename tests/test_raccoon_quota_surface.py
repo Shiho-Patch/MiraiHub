@@ -4,19 +4,15 @@
 
 ## 事故
 
-裸名 deepseek-v4.1-flash 被路由到 raccoon（积分耗尽）后，客户端收到的是
-上游原样错误：HTTP 400 + code=1000007「积分余额不足」。两个问题：
-
-1. **语义误导**：400 看起来是「你的请求有错」，而真正的解法是换平台/换模型
-   （这个平台的积分没了，换号无效）；还会触发客户端自己的重试风暴。
-2. **控制台看不见**：失败路径一行 usage_logs 都没写（只有成功才记账），
-   于是「某个模型在这个平台上一直 1000007」在面板上完全不可见。
+裸名 deepseek-v4.1-flash 被路由到 raccoon（积分耗尽）后，对外必须保留
+上游真实状态 / 业务码 / 文案：HTTP 400 + code=1000007「积分余额不足」，
+同时通过 scope / gateway_hint 说清「换号无效、换平台或模型」。
 
 ## 本次锁的是什么
 
-1. kind=quota -> 402 + code=quota_exhausted（不再透传 400/1000007）；
+1. kind=quota -> 保留上游 400 + code=1000007 + 上游原文；
 2. scope 分层：platform:<平台名>（整池额度耗尽，换号无效）/ account（账号级）；
-3. 上游业务码另放 upstream_code，供排障对齐，不作为对外 code；
+3. 上游业务码同时保留 upstream_code 兼容字段，排障可直接对齐；
 4. 非额度失败**不受影响**（502/upstream 照旧透传）；
 5. 失败也写一行 usage_logs，error_kind='quota'；
 6. 额度冷却落在 (账号 × 模型) 维度（account_model_cool），不再整号 600s。
@@ -68,7 +64,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 def quota_error(scope: str = "platform:raccoon"):
     """造一个真机形态的额度失败：HTTP 400 + 业务码 1000007。"""
     exc = client.UpstreamError("raccoon#1 上游错误（HTTP 400）",
-                               status=400, kind="quota", code=1000007)
+                               status=400, kind="quota", code=1000007,
+                               detail='{"code":1000007,"msg":"积分余额不足"}')
     exc.quota_scope = scope
     exc.account_id = 1
     exc.model = "deepseek-v4.1-flash"
@@ -106,23 +103,24 @@ def main() -> int:
     saved_session = admin_db.SessionLocal
     admin_db.SessionLocal = Session
     try:
-        print("\n== 1) 平台级额度耗尽 -> 402 quota_exhausted + scope=platform:raccoon ==")
+        print("\n== 1) 平台级额度耗尽 -> 保留上游 400/code/msg + scope=platform:raccoon ==")
         response = raccoon_gateway._fail(quota_error("platform:raccoon"))
         payload = body_of(response)["error"]
-        check("HTTP 402（不再透传上游 400）", response.status_code == 402,
+        check("HTTP 400 原样返回", response.status_code == 400,
               response.status_code)
-        check("code=quota_exhausted", payload.get("code") == "quota_exhausted", payload)
+        check("code 保留上游业务码", payload.get("code") == "1000007", payload)
+        check("message 保留上游原文", payload.get("message") == "积分余额不足", payload)
         check("scope=platform:raccoon", payload.get("scope") == "platform:raccoon", payload)
         check("platform 字段点名平台", payload.get("platform") == "raccoon", payload)
-        check("上游业务码放 upstream_code（不再占用 code）",
+        check("upstream_code 兼容字段保留",
               payload.get("upstream_code") == 1000007, payload)
-        check("文案讲清「换号无效、换平台/模型」",
-              "换号无效" in payload.get("message", ""), payload)
+        check("gateway_hint 讲清「换号无效、换平台/模型」",
+              "换号无效" in payload.get("gateway_hint", ""), payload)
 
-        print("\n== 2) 账号级额度耗尽 -> scope=account ==")
+        print("\n== 2) 账号级额度耗尽 -> scope=account，状态仍以上游为准 ==")
         response = raccoon_gateway._fail(quota_error("account"))
         payload = body_of(response)["error"]
-        check("HTTP 402", response.status_code == 402, response.status_code)
+        check("HTTP 400", response.status_code == 400, response.status_code)
         check("scope=account", payload.get("scope") == "account", payload)
         check("platform 级专属字段不出现", "platform" not in payload, payload)
 

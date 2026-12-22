@@ -392,6 +392,22 @@ class PhoneLoginSession:
     #: 重登已有账号时，调用方应**先**把它设成该号历史使用的值
     #: （`qimei.for_account(uid)`），否则等于给这个号换了台机器。
     qimei_hint: str = ""
+    #: 设备身份（`X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`）的口径。
+    #:
+    #: 客户端 `device-report` 提供器只在那三条路径注入它们，取值是「一台机器一个
+    #: 稳定 GUID」；号池按账号派生（见 `core/device_id.py`）。登录发起时还没有 uid，
+    #: 留空即退回本机口径 —— 与真机一致。
+    device_uid: str = ""
+    #: 凭证里的显式 deviceId（真机导出的号以它为准）。
+    device_auth: dict | None = None
+    #: 本次登录这一号的设备档案（`core/device_id.new_profile()` 现造的一套）。
+    #:
+    #: 一个号一套、随机生成、绑进凭证 —— 登录、上报、心跳与之后每一次业务请求
+    #: 读到的都是它。**绝不在多个号之间复用**（复用等于把整池串成一窝）。
+    device_profile: dict | None = None
+    #: 登录旅程 nonce：客户端 `ww_device_nonce`（只在 platform=workbuddy 时拼到
+    #: authUrl 上），也用于把「这次登录」与「设备上报」串起来。
+    device_nonce: str = ""
     #: 成功时刻（配合 GC 的宽限期，见 `_gc_locked`）。
     consumed_at: float = 0.0
 
@@ -406,7 +422,18 @@ class PhoneLoginSession:
 
     # -- 内部 HTTP 小工具 --------------------------------------------------
 
-    def _headers(self, extra: dict | None = None, referer: str | None = None) -> dict:
+    def _headers(self, extra: dict | None = None, referer: str | None = None,
+                 *, device: bool = False, anonymous: bool = False) -> dict:
+        """一次登录请求的头。
+
+        `device=True` 只给那几条「客户端会带设备身份」的路径用
+        （`/auth/state`、`/auth/sessions/report`、新 realm 的 `signin/*/login`）——
+        客户端就是**只在这三条路径**注入 `X-Device-Id` / `X-Channel-Device-Id` /
+        `X-Device-Name`（`main/server.js` 的 `device-report` 提供器），别处一律不带。
+
+        `anonymous=True` 加客户端那四个 `X-No-*` 头：`auth/state` 与 `auth/token`
+        这两条**未登录**端点上游都会收到它们，本来就没有调用方身份可带。
+        """
         h = {
             "User-Agent": WEB_UA,
             "Accept-Language": "zh-CN,zh;q=0.9",
@@ -422,11 +449,33 @@ class PhoneLoginSession:
         #
         # 逃生开关 `WB_LOGIN_QIMEI=0`：万一上游某些端点对多余的头敏感，
         # 先关它排除干扰，再逐个端点打开定位。
-        if self.qimei_hint and os.getenv("WB_LOGIN_QIMEI", "1").strip().lower() \
+        # 设备号：优先用本会话绑定的那套档案里的 qimei36（重登时来自该号凭证），
+        # 其次是调用方显式设的 `qimei_hint`。客户端在 auth/state 上确实带这个
+        # 头（`WorkbuddyAuthStateHeaderProvider`），所以登录这一拍必须有值 ——
+        # 否则就是「用一台没有 qimei 的设备登录、之后用有 qimei 的设备发请求」。
+        qimei_value = str(self.qimei_hint
+                          or (self.device_profile or {}).get("qimei36") or "").strip()
+        if qimei_value and os.getenv("WB_LOGIN_QIMEI", "1").strip().lower() \
                 not in ("0", "off", "false", "no", "disable", "disabled"):
             h["X-Device-Id-List"] = json.dumps(
-                {"qimei36": self.qimei_hint}, ensure_ascii=False,
+                {"qimei36": qimei_value}, ensure_ascii=False,
                 separators=(",", ":"))
+        if device:
+            from admin.platform.workbuddy.core import device_id as _devid
+
+            try:
+                payload = dict(self.device_auth or {})
+                if self.device_profile:
+                    # 把本次登录这一号的档案塞进同一个容器，`profile_of` 直接读它
+                    payload[_devid.PROFILE_KEY] = self.device_profile
+                h.update(_devid.headers(self.device_uid, payload))
+            except Exception:      # 设备身份出问题绝不能挡住登录
+                pass
+        if anonymous:
+            h["X-No-Authorization"] = "true"
+            h["X-No-User-Id"] = "true"
+            h["X-No-Enterprise-Id"] = "true"
+            h["X-No-Department-Info"] = "true"
         h.update(extra or {})
         return h
 
@@ -633,7 +682,20 @@ def _new_session() -> PhoneLoginSession:
         verify=ssl_context(), trust_env=upstream_trust_env(),
     )
     sid = uuid.uuid4().hex
-    return PhoneLoginSession(sid=sid, client=client)
+    sess = PhoneLoginSession(sid=sid, client=client)
+    # 每个登录会话现造一套设备身份（随机、一次性）。
+    #
+    # 为什么在这里：`auth/state` 是**匿名**调用，上游只能靠这几个头认设备。
+    # 生成一次、随会话走完登录、最后被 `build_credential_json` 绑进凭证 ——
+    # 于是「登录时的设备」与「之后用的设备」是同一台，且与任何别的号无关。
+    # 重登已有账号的路径会把它覆盖成该号凭证里那一套（见 relogin）。
+    try:
+        from admin.platform.workbuddy.core import device_id as _devid
+
+        sess.device_profile = _devid.new_profile()
+    except Exception:                                          # noqa: BLE001
+        sess.device_profile = None
+    return sess
 
 
 def _register_session(sess: PhoneLoginSession) -> None:
@@ -691,13 +753,18 @@ def start_login() -> PhoneLoginSession:
         from admin.invitation import current
         sess.invite_code = current()["invite_code"]
         # 1) 设备授权 state
+        sess.device_nonce = uuid.uuid4().hex
         r = sess.client.post(
             f"{HOST}/v2/plugin/auth/state?platform=workbuddy", json={},
             headers=sess._headers({"Content-Type": "application/json",
-                                   "X-Requested-With": "XMLHttpRequest"}))
+                                   "X-Requested-With": "XMLHttpRequest",
+                                   "X-Domain": urllib.parse.urlparse(HOST).netloc},
+                                  device=True, anonymous=True))
         data = _envelope_data(_upstream_json(r), "auth_state")
         sess.plugin_state = str(data.get("state") or "")
-        sess.plugin_auth_url = str(data.get("authUrl") or "")
+        sess.plugin_auth_url = _decorate_auth_url(
+            str(data.get("authUrl") or ""), nonce=sess.device_nonce,
+            login_session=sess.sid)
         if not sess.plugin_state:
             raise WbLoginError("上游未返回设备授权 state", step="auth_state")
 
@@ -828,15 +895,12 @@ def _send_sms_locked(sess: PhoneLoginSession, mobile: str, country_code: str) ->
     sess.mobile = mobile
     sess.country_code = country_code
     sess.code_sent_at = time.time()
-    # 设备号在「发码」这一刻定下来：这是整条链上第一个属于这个号的稳定标识。
-    # 收尾时它会写进凭证（build_credential_json 的 qimei_hint），之后所有
-    # API 请求读同一个值。重登已有账号时调用方应先设好 uid 派生的值，
-    # 这里只在为空时兜底。
-    if not sess.qimei_hint:
-        from admin.platform.workbuddy.core import qimei as _qimei
-        # 种子带国家码：不同国家可能撞同一串数字，撞上就是两个号共用一台
-        # "设备"，比不派发更糟。
-        sess.qimei_hint = _qimei.derive(f"{country_code}:{mobile}")
+    # 设备号**不再按手机号派生**：它来自本会话启动时现造的那套设备档案
+    # （`device_id.new_profile()`，一个号一套随机值），发码这一拍就带出去，
+    # 收尾时随档案一起绑进凭证。重登已有账号时调用方会先把档案换成该号
+    # 凭证里那一套（见 `relogin._apply_device_hint`），这里不覆盖。
+    if not sess.qimei_hint and sess.device_profile:
+        sess.qimei_hint = str(sess.device_profile.get("qimei36") or "")
     _logger.info("wb_login: 已发验证码 sid=%s mobile=%s***", sess.sid[:8], mobile[:3])
     return {"expires_in": int(obj.get("expires_in") or obj.get("expire") or 60)}
 
@@ -1175,7 +1239,8 @@ def _finish_with_code(sess: PhoneLoginSession, oneid_code: str) -> dict:
 
     built = build_credential_json(cred, account,
                                   qimei_hint=sess.qimei_hint,
-                                  login_path="sms")
+                                  login_path="sms",
+                                  device_profile=sess.device_profile)
     built = _refresh_personal_sentinel(built, sess)
     check = validate_credential(built)
     if not check.ok:
@@ -1242,12 +1307,17 @@ def _refresh_personal_sentinel(credential_json: str,
 
 def build_credential_json(token: dict, account: dict, *,
                           qimei_hint: str = "",
-                          login_path: str = "") -> str:
+                          login_path: str = "",
+                          device_profile: dict | None = None) -> str:
     """把上游 token + 账号信息拼成与桌面端**同构**的 `.info` 凭证。
 
     字段对齐本机真实凭证（`%LOCALAPPDATA%\\CodeBuddyExtension\\...\\workbuddy-desktop.info`）：
     顶层 `account` / `auth`，两处时间戳都是**毫秒**，`expiresIn` 是**秒**。
     号池与 converter 的 `CredentialManager` 直接读这份结构，所以字段名不能改。
+
+    `device_profile`：该号的设备档案（`core/device_id`）。新号由登录会话现造，
+    重登由 `relogin` 从库里载入 —— 传进来就原样绑定，不传就按凭证已有值补齐，
+    再没有才现造一套。
     """
     now_ms = int(time.time() * 1000)
     expires_in = int(token.get("expiresIn") or 0)
@@ -1310,18 +1380,35 @@ def build_credential_json(token: dict, account: dict, *,
     if token.get("scope"):
         auth["scope"] = str(token["scope"])
 
-    # ---- 设备号显式落定 -------------------------------------------------
+    # ---- 设备身份：一号一套，绑定进这份凭证 -------------------------------
     #
-    # `qimei.resolve()` 的优先级是「凭证里的显式值 > uid 派生 > 手机号派生」
-    # （见 qimei.override_of）。写进来之后，登录链与之后每一次 API 请求
-    # 共用同一个 qimei36，不再出现「登录无设备、用时有一台」的错位。
+    # 三个来源，优先级从高到低：
     #
-    # 对已有账号这是 **no-op**：`for_account(uid)` 派生的值与写进去的相同，
-    # 请求行为一个字节都不变，只是把"派生"固化成"显式"，变成可携带的。
-    if not qimei_hint:
-        from admin.platform.workbuddy.core import qimei as _qimei
-        qimei_hint = _qimei.for_account(acct.get("uid") or "", phone)
-    if qimei_hint:
+    #   1 `device_profile`：本次登录会话现造的那一套（新号）或该号凭证里原有
+    #      的那一套（重登，由 relogin 载入）—— **必须原样落进来**，换值等于
+    #      给这个号换了台机器；
+    #   2 凭证里已有的档案 / 平铺 `deviceId`：真机导出的号自带真值，绝不覆盖；
+    #   3 都没有 → `ensure_profile` 现造一套随机值（新号第一次进来就是这条）。
+    #
+    # 写完之后 `auth.device` 与平铺键（deviceId / deviceName / qimei36 / umid）
+    # 同时存在：登录头、设备上报头、业务请求头、控制台展示全部读这一份，
+    # 与任何别的账号都没有公共字段。
+    try:
+        from admin.platform.workbuddy.core import device_id as _devid
+
+        payload = {"auth": auth}
+        prof = device_profile if isinstance(device_profile, dict) else {}
+        if prof.get("deviceId"):
+            _devid.write_profile(payload, prof)
+        elif _devid.profile_of(payload):
+            # 老凭证已有档案：补齐缺项（deviceName / qimei36 / umid），不换 ID
+            _devid.ensure_profile(payload)
+        else:
+            _devid.ensure_profile(payload, uid=str(acct.get("uid") or ""))
+    except Exception:                                          # noqa: BLE001
+        pass
+    # qimei36 兜底：只有在上面没造出档案（开关关掉 / 异常）时才回落到外部提示值。
+    if not auth.get("qimei36") and qimei_hint:
         auth["qimei36"] = qimei_hint
     if login_path:
         #: 登录路径留痕。凭证结构与两条路径完全同构（同一个收尾函数），
@@ -1587,7 +1674,12 @@ def fetch_credential_by_state(state: str) -> dict | None:
                 verify=ssl_context(), trust_env=upstream_trust_env()) as c:
             r = c.get(f"{HOST}/v2/plugin/auth/token", params={"state": state},
                       headers={"Accept": "application/json, text/plain, */*",
-                               "X-No-Authorization": "true"})
+                               # 客户端 loopGetToken 的完整「匿名调用」头：
+                               # 四个 X-No-* 全带（本来就没有调用方身份可带）。
+                               "X-No-Authorization": "true",
+                               "X-No-User-Id": "true",
+                               "X-No-Enterprise-Id": "true",
+                               "X-No-Department-Info": "true"})
             obj = _upstream_json(r)
     except httpx.HTTPError as e:
         _logger.warning("wb_login: 轮询 auth/token 网络错误 state=%s…: %s",
@@ -1612,7 +1704,8 @@ def fetch_credential_by_state(state: str) -> dict | None:
 
 
 def build_credential_from_token(token: dict, *, login_path: str = "official",
-                                qimei_hint: str = "") -> tuple[str, dict]:
+                                qimei_hint: str = "",
+                                device_profile: dict | None = None) -> tuple[str, dict]:
     """由 token 换取账号信息并组装 .info 凭证。
 
     返回 `(credential_json, meta)`；自检不过则抛 `WbLoginError`。
@@ -1624,11 +1717,76 @@ def build_credential_from_token(token: dict, *, login_path: str = "official",
 
     built = build_credential_json(token, account,
                                   qimei_hint=qimei_hint,
-                                  login_path=login_path)
+                                  login_path=login_path,
+                                  device_profile=device_profile)
     check = validate_credential(built)
     if not check.ok:
         raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")
+    # 设备会话上报：客户端登录成功后立刻 POST 一次
+    # `/v2/plugin/auth/sessions/report`（见 `core/session_presence.py`）。
+    # 失败不影响登录结果 —— 但缺了它，上游侧就只有一个「没有设备会话的令牌」。
+    try:
+        from admin.platform.workbuddy.core import session_presence
+
+        # 用**刚绑定好档案的那份凭证**上报：设备身份必须是同一个，
+        # 不能临时现造一个（那等于「用 A 设备登录、用 B 设备报到」）。
+        bound_auth = (json.loads(built).get("auth") or {}) if built else {}
+        session_presence.report_after_login(token, account, auth=bound_auth)
+    except Exception:                                          # noqa: BLE001
+        _logger.debug("wb_login: 设备会话上报异常", exc_info=True)
     return built, check.meta
+
+
+def _decorate_auth_url(url: str, *, nonce: str = "",
+                       login_session: str = "") -> str:
+    """给上游返回的 `authUrl` 补上客户端会自己拼的三个查询参数。
+
+    客户端 `openAuthUrl()`（`ExternalLinkAuthenticationProvider`）在打开授权页
+    之前会追加：
+
+        version=<pluginVersion>      客户端版本号
+        loginSessionId=<uuid>        本次登录旅程 id（登录观测用）
+        ww_device_nonce=<nonce>      **仅 platform=workbuddy**，设备侧 nonce
+
+    上游登录页会把这几个参数记进这次登录会话。我们原样转发 authUrl 时它们全是
+    缺的 —— 也就是「一次没有任何设备维度信息的登录」。这里补齐，值缺失就跳过
+    （宁可不带，也不要塞空串）。
+
+    注意：只 append，不覆盖上游已有的同名参数。
+    """
+    if not url:
+        return url
+    try:
+        parsed = urllib.parse.urlparse(url)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        additions = {
+            "version": (plugin_version() or "").strip(),
+            "loginSessionId": (login_session or "").strip(),
+            "ww_device_nonce": (nonce or "").strip(),
+        }
+        changed = False
+        for key, value in additions.items():
+            if not value or query.get(key):
+                continue
+            query[key] = [value]
+            changed = True
+        if not changed:
+            return url
+        flat = [(k, v) for k, values in query.items() for v in values]
+        return urllib.parse.urlunparse(
+            parsed._replace(query=urllib.parse.urlencode(flat)))
+    except Exception:                                          # noqa: BLE001
+        return url
+
+
+def plugin_version() -> str:
+    """本机客户端版本号（拼 `authUrl?version=` 用）；发现不了就返回空。"""
+    try:
+        from admin.platform.workbuddy.core.wb_install import WB
+
+        return str(WB.desktop_version() or "")
+    except Exception:                                          # noqa: BLE001
+        return ""
 
 
 def start_official_login() -> PhoneLoginSession:
@@ -1642,13 +1800,18 @@ def start_official_login() -> PhoneLoginSession:
     try:
         from admin.invitation import current
         sess.invite_code = current()["invite_code"]
+        sess.device_nonce = uuid.uuid4().hex
         r = sess.client.post(
             f"{HOST}/v2/plugin/auth/state?platform=workbuddy", json={},
             headers=sess._headers({"Content-Type": "application/json",
-                                   "X-Requested-With": "XMLHttpRequest"}))
+                                   "X-Requested-With": "XMLHttpRequest",
+                                   "X-Domain": urllib.parse.urlparse(HOST).netloc},
+                                  device=True, anonymous=True))
         data = _envelope_data(_upstream_json(r), "auth_state")
         sess.plugin_state = str(data.get("state") or "")
-        sess.plugin_auth_url = str(data.get("authUrl") or "")
+        sess.plugin_auth_url = _decorate_auth_url(
+            str(data.get("authUrl") or ""), nonce=sess.device_nonce,
+            login_session=sess.sid)
         if not sess.plugin_state or not sess.plugin_auth_url:
             raise WbLoginError("上游未返回授权地址", step="auth_state")
     except WbLoginError:

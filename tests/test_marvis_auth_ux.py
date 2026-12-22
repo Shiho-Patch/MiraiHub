@@ -59,7 +59,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def test_fail_mapping() -> None:
-    print("\n== 账号侧 401 不能透给客户端 ==")
+    print("\n== 账号侧 401 原样返回，账号提示只放 gateway_hint ==")
     from admin.platform.marvis import gateway
     from admin.platform.marvis.core import client
 
@@ -67,11 +67,13 @@ def test_fail_mapping() -> None:
     exc = client.UpstreamError("Marvis 登录态已过期", status=401,
                                code="credential_expired", kind="auth")
     resp = gateway._fail(exc)
-    check("401/auth 被改成 503", resp.status_code == 503, resp.status_code)
+    check("401/auth 保留上游 401", resp.status_code == 401, resp.status_code)
     body = json.loads(resp.body.decode("utf-8"))
     err = body.get("error") or {}
-    check("文案说明与 API Key 无关",
-          "API Key" in (err.get("message") or ""), err.get("message", "")[:80])
+    check("message 保留上游原文",
+          err.get("message") == "Marvis 登录态已过期", err.get("message", "")[:80])
+    check("gateway_hint 说明与 API Key 无关",
+          "API Key" in (err.get("gateway_hint") or ""), err.get("gateway_hint", "")[:80])
     check("带 upstream_account 标志", err.get("upstream_account") is True, err)
     check("错误码保留 credential_expired",
           err.get("code") == "credential_expired", err.get("code"))
@@ -79,7 +81,7 @@ def test_fail_mapping() -> None:
     # 普通 401（没有 kind=auth）
     exc2 = client.UpstreamError("未授权", status=401, kind="http_error")
     resp2 = gateway._fail(exc2)
-    check("裸 401 也改成 503", resp2.status_code == 503, resp2.status_code)
+    check("裸 401 也保留 401", resp2.status_code == 401, resp2.status_code)
 
     # 其它状态码不该被动
     for status in (402, 429, 500, 502):

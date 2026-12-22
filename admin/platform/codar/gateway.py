@@ -99,13 +99,15 @@ def _client_ip(request) -> str:
 
 
 def _fail(exc: client.UpstreamError, *, anthropic: bool = False) -> JSONResponse:
-    """上游错误 → 协议错误体（Anthropic 入口回 Anthropic 形态）。"""
-    status = exc.status if 400 <= exc.status <= 599 else 502
-    headers = {}
+    """上游错误原样返回（含 code/message/detail/upstream），类型按入口协议映射。"""
+    status, error, headers = shared.upstream_error_fields(exc, platform=PUBLIC)
+    kind = getattr(exc, "kind", "") or "upstream"
+    error["type"] = (client._anthropic_type(kind) if anthropic
+                     else client._openai_type(kind))
     if exc.retry_after:
         headers["Retry-After"] = str(int(exc.retry_after))
-    body = exc.anthropic_error() if anthropic else exc.openai_error()
-    return JSONResponse(body, status_code=status, headers=headers or None)
+    content = {"type": "error", "error": error} if anthropic else {"error": error}
+    return JSONResponse(content, status_code=status, headers=headers or None)
 
 
 def _no_account() -> shared.PlatformRejected:
@@ -118,13 +120,15 @@ def _no_account() -> shared.PlatformRejected:
 def _note_failure(db, account, exc: client.UpstreamError, model: str) -> None:
     """把失败写回账号：区分「账号级拒绝」「登录失效」「只是忙」。
 
-    * `account_restricted` / `client_gated`：厂商对**这个账号**的限制，
-      重新登录无效 —— 标 disabled 并留下原因，免得它每半小时被重试一次；
+    * `account_restricted`：厂商对**这个账号**的限制，重新登录无效 ——
+      标 disabled 并留下原因，免得它每半小时被重试一次；
+    * `client_gated`：上游要求换第三方客户端 / API key，是**客户端形态**
+      的问题，不是账号坏了 —— 只留证据，不冷却、不禁用账号；
     * `auth`：令牌死了，冷却 600 秒等人工换令牌；
     * `concurrent` / `rate`：账号没问题，不记在它头上；
     * `request` / `model`：请求本身的问题，换号也一样错。
     """
-    if exc.kind in ("account_restricted", "client_gated"):
+    if exc.kind == "account_restricted":
         try:
             account.status = "disabled"
             account.last_err_at = datetime.utcnow()
@@ -138,6 +142,12 @@ def _note_failure(db, account, exc: client.UpstreamError, model: str) -> None:
         shared.note_failure(db, account, kind=exc.kind,
                             detail=exc.detail or exc.message, status=exc.status,
                             model=model, public_platform=PUBLIC, code=exc.code)
+        return
+    if exc.kind == "client_gated":
+        shared.note_failure(db, account, kind=exc.kind,
+                            detail=exc.detail or exc.message, status=exc.status,
+                            model=model, public_platform=PUBLIC, code=exc.code,
+                            cool_seconds=0)
         return
     if exc.kind in ("concurrent", "rate"):
         return

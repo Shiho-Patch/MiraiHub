@@ -180,6 +180,15 @@ describe('错误解析（05-patterns §1 的四种情况）', () => {
     expect(messageFromPayload(400, { detail: [] })).toBe('请求失败（HTTP 400）')
     expect(messageFromPayload(400, null)).toBe('请求失败（HTTP 400）')
   })
+
+  it('messageFromPayload 带出 OpenAI 风格 error.message 与 code', () => {
+    expect(messageFromPayload(429, { error: { message: 'daily quota reached', code: 6004, type: 'upstream_error' } }))
+      .toBe('daily quota reached（code: 6004）')
+    expect(messageFromPayload(400, { error: { message: 'bad request', code: 'invalid_param' } }))
+      .toBe('bad request（code: invalid_param）')
+    expect(messageFromPayload(400, { error: { message: 'x code 6004', code: 6004 } })).toBe('x code 6004')
+    expect(messageFromPayload(400, { error: { code: 6004 } })).toBe('请求失败（HTTP 400）')
+  })
 })
 
 describe('401 处理', () => {

@@ -160,18 +160,43 @@ def _finish_without_sms(sess, wb_login, result: dict) -> dict | None:
     return wb_login.fetch_credential_by_state(sess.plugin_state)
 
 
-def _apply_device_hint(sess, uid: str) -> str:
-    """把该号历史上的设备号塞进登录会话（`X-Device-Id-List`）。
+def _apply_device_hint(sess, uid: str, db=None) -> str:
+    """把该号**自己的那套设备身份**塞回登录会话。
 
-    为什么：业务请求一律带 qimei36，而登录链原本**一个设备头都不带** ——
-    「登录时是台无设备的浏览器、使用时是台带设备号的桌面端」这种前后不一致
-    本身就是可判别信号（`wb_login` 头部注释里专门说过这个变量）。短信那条路
-    已经在发码时统一了，重登这条路一直没接上。
+    为什么必须换回来：设备身份是「一个号一台机器」，绑在凭证里。重登如果
+    带着登录器现造的那套新值上去，等于告诉上游「这个号换机器了」—— 比不重登
+    更糟。所以重登**先**把库里这套读出来覆盖掉会话的新档案。
 
-    取值与 `apply_credential_to_account` 收尾时用的是同一个来源
-    （`qimei.for_account(uid)`），所以登录与后续请求看到的是同一台机器。
-    取不到就返回空串，不影响任何后续步骤。
+    取值顺序：
+        1 库里该 uid 的凭证档案（`auth.device` / 平铺 deviceId+qimei36）
+        2 老数据只有 qimei36（更早的版本）→ 至少把 qimei36 换回去
+        3 什么都没有 → 保留会话现造的那套（新号第一次进来就是这样）
+
+    取不到也**不抛异常**：设备身份是附加项，不能挡住重登。
     """
+    from admin.platform.workbuddy.core import device_id
+
+    prof: dict = {}
+    if db is not None and uid:
+        try:
+            from admin.models import Account
+
+            account = (db.query(Account)
+                       .filter(Account.platform == "workbuddy")
+                       .filter(Account.uid == uid).first())
+            if account is not None:
+                data = json.loads(account.auth_json or "{}")
+                prof = device_id.profile_of(data)
+        except Exception:                                      # noqa: BLE001
+            prof = {}
+    if prof.get("deviceId"):
+        sess.device_profile = prof
+        sess.device_auth = {device_id.PROFILE_KEY: prof}
+        sess.device_uid = uid
+        sess.qimei_hint = str(prof.get("qimei36") or sess.qimei_hint or "")
+        return str(prof.get("deviceId") or "")
+
+    # 老数据：只有 qimei36，没有完整档案。把它换成该号历史值，别用新造的。
     try:
         from admin.platform.workbuddy.core import qimei
 
@@ -180,7 +205,7 @@ def _apply_device_hint(sess, uid: str) -> str:
         return ""
     if hint:
         sess.qimei_hint = hint
-    return hint
+    return ""
 
 
 def _persist_jar(db, uid: str, sess, result: dict) -> int:
@@ -230,7 +255,7 @@ def relogin(uid: str, cookies: list[dict], *, db=None, save_jar: bool = True,
     sess = None
     try:
         sess = wb_login.start_login()
-        _apply_device_hint(sess, uid)
+        _apply_device_hint(sess, uid, db)
         sess.client.cookies = oneid_jar.inject(cookies)
         _restage(sess, wb_login, result)
         if trace:
@@ -309,7 +334,7 @@ def probe(uid: str, cookies: list[dict], *, db=None,
     sess = None
     try:
         sess = wb_login.start_login()
-        _apply_device_hint(sess, uid)
+        _apply_device_hint(sess, uid, db)
         sess.client.cookies = oneid_jar.inject(cookies)
         _restage(sess, wb_login, result)
 
@@ -358,7 +383,7 @@ def apply_credential_to_account(db, uid: str, token: dict) -> dict:
         origin_login_path 第一次怎么进来的（不变，做稳定性对照要用）
     """
     from admin.models import Account
-    from admin.platform.workbuddy.core import qimei, wb_login
+    from admin.platform.workbuddy.core import device_id, qimei, wb_login
 
     try:
         account = (db.query(Account)
@@ -371,11 +396,13 @@ def apply_credential_to_account(db, uid: str, token: dict) -> dict:
 
         hint = ""
         origin = ""
+        profile: dict = {}
         try:
             data = json.loads(account.auth_json or "{}")
             auth_block = data.get("auth") or {}
             meta = auth_block.get("_meta") or {}
             hint = str(auth_block.get("qimei36") or "")
+            profile = device_id.profile_of(data)
             origin = str(meta.get("origin_login_path")
                          or (meta.get("login_path")
                              if meta.get("login_path") != "jar_relogin" else "")
@@ -386,7 +413,8 @@ def apply_credential_to_account(db, uid: str, token: dict) -> dict:
             hint = qimei.for_account(uid)
 
         credential, _meta = wb_login.build_credential_from_token(
-            token, login_path="jar_relogin", qimei_hint=hint)
+            token, login_path="jar_relogin", qimei_hint=hint,
+            device_profile=profile)
 
         if origin:
             try:

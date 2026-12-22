@@ -14,6 +14,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NCheckbox, NInput, NModal, NSelect } from 'naive-ui'
 import { Btn, ErrorBlock, FormDrawer, FormField } from '@/components'
 import SmsCaptchaButton from '@/components/SmsCaptchaButton.vue'
+import AliyunCaptcha4Button from '@/components/AliyunCaptcha4Button.vue'
+import { http } from '@/api/http'
 import { useToast } from '@/composables'
 import { copyText } from '@/composables/useCopy'
 import { failureText } from '@/utils/error'
@@ -374,6 +376,27 @@ const phoneName = ref('')
 const phoneSession = ref<Record<string, unknown>>({})
 const phoneSending = ref(false)
 const phoneBusy = ref(false)
+/**
+ * 手机号流程的人机验证声明（目前只有科搭 Codar 用：阿里云 Captcha4）。
+ *
+ * 有声明就在抽屉里内嵌验证码控件，用户自己拖一次 —— 不弹外部浏览器、
+ * 不唤起客户端。没声明的平台继续用原来的极验按钮 / 直接发码。
+ */
+const phoneCaptcha = computed(() => flowOf(props.spec)?.captcha || null)
+const captchaConfig = ref<{ captcha_id: string; sdk_url: string } | null>(null)
+
+async function ensureCaptchaConfig(): Promise<void> {
+  const conf = phoneCaptcha.value
+  if (!conf || captchaConfig.value) return
+  try {
+    captchaConfig.value = await http<{ captcha_id: string; sdk_url: string }>(
+      'GET', conf.configPath)
+  } catch {
+    // 拿不到就用普通按钮：发码会被人机验证挡下，但服务端给的是具体文案
+    // （「人机验证结果不完整（缺 …）」），比静默失败强。
+    captchaConfig.value = null
+  }
+}
 const phoneCountdown = ref(0)
 const phoneErrors = ref<Record<string, string>>({})
 const phoneNeedsPassword = ref(false)
@@ -446,7 +469,13 @@ function phoneForm(): PhoneForm {
   }
 }
 
-async function onSendCode(): Promise<void> {
+/**
+ * 发码。
+ *
+ * `extra` 是人机验证结果（目前只有阿里云 Captcha4 会传四元组）：
+ * 舱里内嵌的验证码控件拖完 → 四元组 → 这里 → 拼进 `send.body` 第三参。
+ */
+async function onSendCode(extra?: Record<string, unknown>): Promise<void> {
   const form = phoneForm()
   const errors = validatePhoneForm({ ...form, code: 'pending' }, false, t)
   delete errors.code
@@ -457,7 +486,7 @@ async function onSendCode(): Promise<void> {
     if (!Object.keys(phoneSession.value).length) {
       phoneSession.value = await preparePhoneFlow(props.spec, form)
     }
-    const result = await sendPhoneCode(props.spec, form, phoneSession.value, t)
+    const result = await sendPhoneCode(props.spec, form, phoneSession.value, t, extra)
     phoneSession.value = { ...phoneSession.value, ...result }
     startCountdown()
     toast.success(t('page.accounts.phoneSent', { phone: maskPhone(form.phone) }))
@@ -617,6 +646,18 @@ const authOpenTarget = computed(() => (androidShell ? '_self' : '_blank'))
 /** 平台是否提供「授权页 + 回调提交」这条兜底链路（Marvis 有）。 */
 const authManualFlow = computed(() => flowOf(props.spec)?.manual)
 const canSwitchManual = computed(() => Boolean(authManualFlow.value) && !authView.value.needCallback)
+
+/**
+ * 服务端浏览器的实时画面（只有 `mode=screen` 才有）。
+ *
+ * 平台在**服务器上**开了浏览器、但服务器没有桌面（Linux + Xvfb）时，
+ * 后端回执带 `mode: 'screen'` 和画面页地址。这一档必须内嵌：
+ * 画面页在用户自己的浏览器里是打不开图面的（帧来自服务端会话），
+ * 弹新标签页只会给用户一个 `sid` 失效的 410。
+ */
+const authScreenUrl = computed(() => (
+  authView.value.mode === 'screen' ? authView.value.url || '' : ''
+))
 
 /**
  * 回调输入框是否显示。
@@ -884,7 +925,11 @@ function prepare(kind: AddDrawerKind): void {
   // 上一次没走完的授权会话先收掉（换方式 / 重新打开抽屉都会走到这里）
   cancelAuthSession()
   if (kind === 'scan') void loadScan()
-  if (kind === 'phone') resetPhone()
+  if (kind === 'phone') {
+    resetPhone()
+    // 内嵌验证码控件要先去服务端拿 captchaId / SDK 地址
+    void ensureCaptchaConfig()
+  }
   if (kind === 'authorize') resetAuth()
   if (kind === 'import') {
     importText.value = ''
@@ -1114,11 +1159,22 @@ function submit(): void {
             :placeholder="t('page.accounts.phonePlaceholderCode')"
             maxlength="8"
           />
+          <!-- 内嵌人机验证（阿里云 Captcha4）：用户在这里拖一次，
+               拿到四元组直接发码 —— 不开浏览器、不唤起客户端。 -->
+          <AliyunCaptcha4Button
+            v-if="phoneCaptcha && captchaConfig"
+            :config="captchaConfig"
+            :label="t('page.accounts.phoneGetCode')"
+            :disabled="phoneCountdown > 0 || phoneSending"
+            @verified="(payload) => onSendCode(payload)"
+            @error="onSmsError"
+          />
           <Btn
+            v-else
             variant="default"
             :loading="phoneSending"
             :disabled="phoneCountdown > 0 || phoneSending"
-            @click="onSendCode"
+            @click="onSendCode()"
           >
             {{
               phoneCountdown > 0
@@ -1199,6 +1255,16 @@ function submit(): void {
           <span>{{ step }}</span>
         </li>
       </ol>
+      <!-- 服务端无头浏览器的实时画面：在抽屉里直接登录，
+           不 new 标签页、不跳系统浏览器、手机端也一样。 -->
+      <iframe
+        v-if="authScreenUrl"
+        class="acc-auth-screen"
+        :src="authScreenUrl"
+        :title="t('page.accounts.authScreenTitle')"
+        referrerpolicy="no-referrer"
+        allow="clipboard-read; clipboard-write"
+      />
       <p class="acc-hint">
         {{ t('page.accounts.authStatus', { state: authStateText }) }}<template v-if="authView.message">
           · {{ authView.message }}</template>
@@ -1218,7 +1284,9 @@ function submit(): void {
         <span>{{ t('page.accounts.authQrGenerating') }}</span>
       </div>
       <p v-if="authView.userCode" class="acc-hint">{{ t('page.accounts.authUserCode') }} <code class="mono">{{ authView.userCode }}</code></p>
-      <div v-if="authView.url" class="acc-auth-url">
+      <!-- screen 档的 url 就是上面那个 iframe 的地址，再给一个「打开授权页」
+           只会把用户引到同一页的新标签（而且那边没有会话，打开就是 410） -->
+      <div v-if="authView.url && !authScreenUrl" class="acc-auth-url">
         <!-- 动作在地址上面：手机上一整条 QQ 授权地址有 5～6 行，
              把按钮放在它后面会被顶到屏幕外，用户只看到一串链接。 -->
         <div class="acc-auth-actions">
@@ -1585,6 +1653,18 @@ function submit(): void {
   gap: var(--sp-2);
   margin-top: var(--sp-2);
   font-size: var(--fs-small);
+}
+
+/* 服务端浏览器的画面帧：固定高度，让抽屉里的步骤条和提示都还看得见。
+   宽高比由画面页自己按 1100×760 居中（object-fit: contain）。 */
+.acc-auth-screen {
+  display: block;
+  width: 100%;
+  height: 520px;
+  margin-top: var(--sp-2);
+  border: 1px solid var(--line, #2a2f3a);
+  border-radius: var(--r-2, 8px);
+  background: #0f1115;
 }
 
 .acc-auth-actions {

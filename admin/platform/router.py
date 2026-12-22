@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from admin import env_guard
 from admin.db import get_db
 from admin.models import Account, SystemSetting
-from admin.platform import registry
+from admin.platform import auth_flows, registry
 from admin.platform.loader import load_platforms, status as loader_status
 from admin.security import require_admin
 
@@ -98,6 +98,15 @@ def _serialize(spec) -> dict:
         # 前端据此决定列名与数字格式 —— token 量级是 10^7，必须缩写。
         "quota_unit": str((spec.extra or {}).get("quota_unit") or "credits"),
         "quota_unit_label": str((spec.extra or {}).get("quota_unit_label") or ""),
+        # 授权流程：**唯一声明**在 admin/platform/auth_flows.py。
+        #
+        # 控制台照这份声明渲染「添加账号」的方式与表单（路径 / 字段映射都在
+        # 这里），不再自己维护 `PLATFORM_AUTH_FLOWS` 那张表 —— 两份各写各的
+        # 时候，同一个平台在平台卡片和抽屉里给出的方式能对不上。
+        "auth": auth_flows.describe(spec),
+        # 由上面同一份声明反推的方式清单：phone / authorize / manual / import。
+        # 平台卡片与抽屉共用它，避免「卡片说只能扫本机、抽屉却给手机号」。
+        "auth_methods": auth_flows.method_keys(auth_flows.describe(spec)),
     }
 
 

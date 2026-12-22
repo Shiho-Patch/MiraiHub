@@ -245,8 +245,8 @@ def _error_payload(exc: client.UpstreamError,
     return status, error_obj, headers
 
 
-def _fail(exc: client.UpstreamError, *,
-          notes: dict | None = None) -> JSONResponse:
+def _fail_mapped(exc: client.UpstreamError, *,
+                 notes: dict | None = None) -> JSONResponse:
     """把**上游账号侧**的失败翻译成客户端能看懂的错误。
 
     ## 为什么不能把 401 原样透出去（2026-11-16 用户实测踩坑）
@@ -420,13 +420,13 @@ def _fail(exc: client.UpstreamError, *,
             status_code=reject.status,
             headers=dict(reject.headers or {}))
     if status == 401 or exc.kind == "auth" or code == "credential_expired":
-        status = 503
-        if "重新扫码" not in message and "授权登录" not in message:
-            message = ("Marvis 平台账号的登录态已失效（与你的 API Key 无关）："
-                       "请在控制台「授权登录」重新扫码。原始信息：%s" % message)
-        else:
-            message = ("%s —— 这是 Marvis 平台账号的问题，你的 API Key 是有效的。"
-                       % message)
+        # 上游给的是 401/403 就原样回 401/403（带上游 code 与 message）。
+        # 「这是平台账号问题」只作为 gateway_hint 附注，不能把状态改成 503。
+        hint = ("这是 Marvis 平台账号的登录态问题，与你的 API Key 无关；"
+                "请在控制台「授权登录」重新扫码。")
+        return shared.upstream_error_response(
+            exc, platform="marvis", hint=hint,
+            extra={"upstream_account": True})
     elif status == 400:
         # 参数类 400 必须带出**上游原文**。以前只有一句「模型网关失败（HTTP 400）」，
         # 客户端 / 控制台 / 日志三处都看不出是哪个字段踩的 —— 2026-11-17 排查
@@ -457,6 +457,13 @@ def _fail(exc: client.UpstreamError, *,
                    # 给客户端一个可读的提示位：明确「不是 Key 的问题」
                    "upstream_account": status == 503}},
         status_code=status)
+
+
+def _fail(exc: client.UpstreamError, *,
+          notes: dict | None = None) -> JSONResponse:
+    """保留 Marvis 的语义分类，同时补齐完整上游证据（detail/upstream/body）。"""
+    response = _fail_mapped(exc, notes=notes)
+    return shared.with_upstream_evidence(response, exc, platform="marvis")
 
 
 # ---------------------------------------------------------------------------

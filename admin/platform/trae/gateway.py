@@ -81,16 +81,18 @@ class GatewayError(Exception):
     """本层的拒绝（鉴权 / 参数 / 无可用账号），统一转成对应协议的错误体。"""
 
     def __init__(self, status: int, message: str, *, kind="invalid_request_error",
-                 code: str = "", headers: dict | None = None):
+                 code: str = "", headers: dict | None = None,
+                 extra: dict | None = None):
         self.status = status
         self.message = message
         self.kind = kind
         self.code = code
         self.headers = headers or {}
+        self.extra = extra or {}
         super().__init__(message)
 
     def openai(self) -> JSONResponse:
-        body = {"error": {"message": self.message, "type": self.kind}}
+        body = {"error": {"message": self.message, "type": self.kind, **self.extra}}
         if self.code:
             body["error"]["code"] = self.code
         return JSONResponse(status_code=self.status, content=body,
@@ -100,7 +102,7 @@ class GatewayError(Exception):
         return JSONResponse(
             status_code=self.status,
             content={"type": "error",
-                     "error": {"type": self.kind, "message": self.message}},
+                     "error": {"type": self.kind, "message": self.message, **self.extra}},
             headers=self.headers)
 
 
@@ -372,10 +374,20 @@ def _run(db: Session, *, realm: str, model: str, body: dict, key,
     message = (last_error.message if last_error
                else "号池里没有可用的 Trae 账号（请先在控制台导入并确认状态为启用）")
     status = (last_error.status if last_error and last_error.status else 503)
+    extra = {}
+    if last_error is not None:
+        from admin.platform import shared
+        try:
+            _, evidence, _ = shared.upstream_error_fields(last_error, platform=PLATFORM)
+            extra = {k: evidence[k] for k in ("detail", "upstream", "display_message")
+                     if evidence.get(k) not in (None, "", {})}
+        except Exception:  # noqa: BLE001 - 补证据失败不影响主错误
+            extra = {}
     raise GatewayError(status if status >= 400 else 502, message,
                        kind="upstream_error" if last_error else "server_error",
                        code=str(last_error.code) if last_error else "no_account",
-                       headers={"Retry-After": "3"} if status >= 500 else {})
+                       headers={"Retry-After": "3"} if status >= 500 else {},
+                       extra=extra)
 
 
 def _close(resp) -> None:

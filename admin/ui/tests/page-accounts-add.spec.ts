@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   AUTH_STEPS,
   COUNTRY_CODES,
-  PLATFORM_AUTH_FLOWS,
   addMethodsFor,
   addResultText,
   authStateOf,
   authStepIndex,
+  compileFlow,
   defaultVerify,
   importLocalText,
   importModeOf,
@@ -19,79 +19,161 @@ import {
   scanSummary,
   storageOf,
   validatePhoneForm,
+  type PhoneForm,
   type PlatformAddSpec,
   type ScanLocalPayload,
 } from '@/api/account-add'
+import { AUTH_FIXTURES } from './fixtures/auth-flows'
 
 function spec(overrides: Partial<PlatformAddSpec> = {}): PlatformAddSpec {
-  return { id: 'workbuddy', label: 'WorkBuddy', storage_platform: 'workbuddy', auth_mode: 'local-scan', supports_local_scan: true, actions: ['scan', 'import'], ...overrides }
+  return {
+    id: 'workbuddy',
+    label: 'WorkBuddy',
+    storage_platform: 'workbuddy',
+    auth_mode: 'local-scan',
+    supports_local_scan: true,
+    actions: ['scan', 'import'],
+    ...overrides,
+  } as PlatformAddSpec
 }
+
+const form: PhoneForm = { country: '+86', phone: '13800138000', code: '123456' }
 
 describe('添加方式的能力声明', () => {
   it('WorkBuddy：手机号登录 + 官方页授权 + 手动 + 导入 + 扫描', () => {
-    const methods = addMethodsFor(spec()).map((method) => method.key)
+    const methods = addMethodsFor(
+      spec({ auth: AUTH_FIXTURES.workbuddy, auth_methods: ['phone', 'authorize', 'manual', 'import'] }),
+    ).map((method) => method.key)
     expect(methods).toEqual(['phone', 'authorize', 'manual', 'import', 'scan'])
     expect(methodEnabled(spec(), 'scan')).toBe(true)
-    expect(methodEnabled(spec(), 'phone')).toBe(true)
-    expect(methodEnabled(spec(), 'authorize')).toBe(true)
+    expect(methodEnabled(spec({ auth: AUTH_FIXTURES.workbuddy }), 'phone')).toBe(true)
+    expect(methodEnabled(spec({ auth: AUTH_FIXTURES.workbuddy }), 'authorize')).toBe(true)
   })
 
-  it('Loomy 有手机号登录；Marvis 有浏览器授权（按落库平台查表）', () => {
-    expect(addMethodsFor(spec({ id: 'loomy', storage_platform: 'loomy', supports_local_scan: false })).map((m) => m.key)).toEqual([
-      'phone', 'manual', 'import',
-    ])
-    expect(addMethodsFor(spec({ id: 'marvis', storage_platform: 'marvis', auth_mode: 'qr-auth', supports_local_scan: false })).map((m) => m.key)).toEqual([
-      'authorize', 'manual', 'import',
-    ])
+  it('方式清单听后端：`auth_methods` 没声明手机号就不出现手机号', () => {
+    expect(
+      addMethodsFor(
+        spec({
+          id: 'loomy',
+          storage_platform: 'loomy',
+          supports_local_scan: false,
+          auth: AUTH_FIXTURES.loomy,
+          auth_methods: ['phone', 'manual', 'import'],
+        }),
+      ).map((m) => m.key),
+    ).toEqual(['phone', 'manual', 'import'])
+    // Marvis 只有扫码授权，没有手机号登录
+    expect(
+      addMethodsFor(
+        spec({
+          id: 'marvis',
+          storage_platform: 'marvis',
+          auth_mode: 'qr-auth',
+          supports_local_scan: false,
+          auth: AUTH_FIXTURES.marvis,
+          auth_methods: ['authorize', 'manual', 'import'],
+        }),
+      ).map((m) => m.key),
+    ).toEqual(['authorize', 'manual', 'import'])
   })
 
   it('import-only 平台不给授权类入口；trae-cn 归一到 trae', () => {
-    const methods = addMethodsFor(spec({ id: 'trae-cn', storage_platform: 'trae', auth_mode: 'import-only', supports_local_scan: true })).map((m) => m.key)
+    const methods = addMethodsFor(
+      spec({
+        id: 'trae-cn',
+        storage_platform: 'trae',
+        auth_mode: 'import-only',
+        supports_local_scan: true,
+        auth: AUTH_FIXTURES.trae,
+        auth_methods: ['authorize', 'manual', 'import'],
+      }),
+    ).map((m) => m.key)
     expect(methods).toEqual(['manual', 'import'])
     expect(storageOf({ id: 'trae-cn' })).toBe('trae')
     expect(storageOf({ id: 'qoder-intl' })).toBe('qoder')
     expect(storageOf(null)).toBe('')
   })
 
-  it('平台授权表只登记真实存在的接口', () => {
-    expect(PLATFORM_AUTH_FLOWS.loomy.kind).toBe('phone')
-    expect(PLATFORM_AUTH_FLOWS.loomy.send?.path).toBe('/api/loomy/auth/sms')
-    expect(PLATFORM_AUTH_FLOWS.krowork.prepare?.path).toBe('/api/krowork/auth/begin')
-    expect(PLATFORM_AUTH_FLOWS.marvis.poll?.path).toBe('/api/marvis/auth/poll')
+  it('编译后端声明：路径 / 查询参数 / 回退链 / 可选字段都对得上', () => {
+    const krowork = compileFlow(AUTH_FIXTURES.krowork, 'krowork')!
+    expect(krowork.kind).toBe('phone')
+    expect(krowork.prepare?.path).toBe('/api/krowork/auth/begin')
+    expect(krowork.prepare?.body?.(form)).toEqual({ realm: 'cn' })
+    // 会话键回退链：auth_id → id
+    expect(krowork.send?.body(form, { id: 's-1' })).toEqual({ auth_id: 's-1', phone: '13800138000' })
+
+    const loomy = compileFlow(AUTH_FIXTURES.loomy, 'loomy')!
+    // `?password` 为空要整个键省略，不能塞空串
+    expect(loomy.verify?.body(form, { msgid: 'm-1' })).toEqual({
+      phone: '13800138000',
+      code: '123456',
+      msgid: 'm-1',
+    })
+
+    const marvis = compileFlow(AUTH_FIXTURES.marvis, 'marvis')!
+    expect(marvis.begin?.body?.('marvis')).toEqual({ login_type: 'QC' })
+    expect(marvis.begin?.body?.('marvis', { loginType: 'WX' })).toEqual({ login_type: 'WX' })
+
+    const trae = compileFlow(AUTH_FIXTURES.trae, 'trae-intl')!
+    expect(trae.begin?.query?.('trae-intl')).toEqual({ realm: 'intl' })
+    expect(trae.poll?.query?.({ nonce: 'n-1' })).toEqual({ nonce: 'n-1' })
   })
 
-  it('AStudio 本地授权网关：begin/poll/cancel 齐备（关抽屉要收掉浏览器与回环端口）', () => {
-    const flow = PLATFORM_AUTH_FLOWS.astudio
+  it('手机号流程的国码只留数字（WorkBuddy 要 86 而不是 +86）', () => {
+    const workbuddy = compileFlow(AUTH_FIXTURES.workbuddy, 'workbuddy')!
+    expect(workbuddy.send?.body?.({ ...form, country: '+86' }, {})).toEqual({
+      sid: '',
+      mobile: '13800138000',
+      country_code: '86',
+    })
+    expect(workbuddy.select?.body?.(form, { sid: 's-9' }, 2)).toEqual({ sid: 's-9', index: 2 })
+  })
+
+  it('AStudio：begin/poll/cancel 齐备，免浏览器那条是手机号 + 验证码', () => {
+    const flow = compileFlow(AUTH_FIXTURES.astudio, 'astudio')!
     expect(flow.kind).toBe('browser')
     expect(flow.begin?.path).toBe('/api/astudio/auth/begin')
     expect(flow.poll?.query?.({ auth_id: 'a-9' })).toEqual({ auth_id: 'a-9' })
-    // `cancel` 不能少：服务端那边是一台真浏览器进程 + 一个本地监听
     expect(flow.cancel?.path).toBe('/api/astudio/auth/cancel')
     expect(flow.cancel?.body?.({ auth_id: 'a-9' })).toEqual({ auth_id: 'a-9' })
-    // 免浏览器那条：手机号 + 验证码（服务器直接换会话）
     expect(flow.fallback?.kind).toBe('sms')
     expect(flow.fallback?.path).toBe('/api/astudio/auth/sms/login')
-    // 清洗在后端做（`normalize_mobile`），前端只去首尾空白
-    expect(flow.fallback?.body?.({ value: '', username: ' 13800138000 ',
-                                   password: ' 674226 ' },
-                                 { auth_id: 'sms-1' })).toEqual({
-      mobile: '13800138000', code: '674226', auth_id: 'sms-1' })
-    // 浏览器那条退居「改用浏览器授权」
+    expect(
+      flow.fallback?.body?.({ value: '', username: ' 13800138000 ', password: ' 674226 ' }, { auth_id: 'sms-1' }),
+    ).toEqual({ mobile: '13800138000', code: '674226', auth_id: 'sms-1' })
     expect(flow.manual?.path).toBe('/api/astudio/auth/browser/start')
-    // 没有二维码：抽屉不该占「正在生成二维码…」的位置（用户以为是扫码流程）
     expect(flow.qr).toBeUndefined()
-    // 步骤条要换成短信流程的说法，否则第一步写着「打开授权地址」却没有地址
-    expect(flow.steps).toHaveLength(3)
     expect(flow.steps?.[0]).toBe('page.accounts.authStepSmsPhone')
   })
 
+  it('科搭：手机号 + 内置人机验证，没有扫码分支', () => {
+    const flow = compileFlow(AUTH_FIXTURES.codar, 'codar')!
+    expect(flow.kind).toBe('phone')
+    expect(flow.captcha).toEqual({ kind: 'aliyun4', configPath: '/api/codar/auth/captcha-config' })
+    // 人机验证四元组整体展开进发码请求体
+    expect(
+      flow.send?.body?.(form, {}, {
+        lot_number: 'lot-1', captcha_output: 'out', pass_token: 'tk', gen_time: '1700000000',
+      }),
+    ).toEqual({
+      phone: '13800138000',
+      lot_number: 'lot-1',
+      captcha_output: 'out',
+      pass_token: 'tk',
+      gen_time: '1700000000',
+    })
+    expect(flow.verify?.body?.(form, {})).toEqual({ phone: '13800138000', code: '123456' })
+    // 没有扫码入口：codar 的授权是「手机号 / 浏览器 / 密码」，不是二维码
+    expect(flow.qr).toBeUndefined()
+  })
+
   it('只有真的扫码流程才声明 qr', () => {
-    expect(PLATFORM_AUTH_FLOWS.codar.qr).toBe(true)
-    expect(PLATFORM_AUTH_FLOWS.raccoon.qr).toBe(true)
-    expect(PLATFORM_AUTH_FLOWS.marvis.qr).toBe(true)
-    // 灵犀改成服务端领码 + 手机 WPS 扫（2026-12-19）
-    expect(PLATFORM_AUTH_FLOWS['wps-lingxi'].qr).toBe(true)
-    expect(PLATFORM_AUTH_FLOWS.minimax.qr).toBeUndefined()
+    expect(compileFlow(AUTH_FIXTURES.codar, 'codar')?.qr).toBeUndefined()
+    expect(compileFlow(AUTH_FIXTURES.raccoon, 'raccoon')?.qr).toBe(true)
+    expect(compileFlow(AUTH_FIXTURES.marvis, 'marvis')?.qr).toBe(true)
+    expect(compileFlow(AUTH_FIXTURES['wps-lingxi'], 'wps-lingxi')?.qr).toBe(true)
+    expect(compileFlow(AUTH_FIXTURES.minimax, 'minimax')?.qr).toBeUndefined()
+    expect(compileFlow(null, 'anything')).toBeNull()
   })
 })
 

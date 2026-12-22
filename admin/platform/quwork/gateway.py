@@ -110,13 +110,7 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
                        str(exc.detail)[:600])
     except Exception:  # noqa: BLE001
         pass
-    status = exc.status or 502
-    if status < 400 or status > 599:
-        status = 502
-    return JSONResponse(
-        {"error": {"type": exc.kind, "code": exc.code or "upstream_error",
-                   "message": exc.message}},
-        status_code=status)
+    return shared.upstream_error_response(exc, platform=PUBLIC)
 
 
 # ---------------------------------------------------------------------------

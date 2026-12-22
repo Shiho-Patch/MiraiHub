@@ -288,8 +288,12 @@ def login(body: LoginIn, _: bool = Depends(require_admin),
                    .filter(Account.platform == endpoints.PLATFORM,
                            Account.uid == phone).first())
     if account is None:
+        # `auth_json` 是 NOT NULL：新号必须先落一个空壳再写令牌，
+        # 否则 `db.commit()` 直接 IntegrityError（线上 2026-12-22 实测 500：
+        # 手机号登录上游成功、建号那步炸掉，令牌白丢）。
         account = Account(platform=endpoints.PLATFORM, uid=phone,
-                          name="QuWork %s" % phone[-4:], status="active")
+                          name="QuWork %s" % phone[-4:], status="active",
+                          auth_json="{}")
         db.add(account)
         db.commit()
         db.refresh(account)

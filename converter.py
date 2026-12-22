@@ -430,6 +430,27 @@ class CredentialManager:
         headers = self._build_headers_from(auth, s.get("account") or {})
         headers["X-Refresh-Token"] = auth.get("refreshToken", "")
         headers["X-Auth-Refresh-Source"] = "plugin"
+        # 设备风控 token：客户端 `device-token.js` 把 `/auth/token/refresh$`
+        # 归到 `token-refresh` 场景（3s 预算、超时也要发 `X-Device-Token-Error`），
+        # 也就是**刷新这一步本身是被风控评分覆盖的**。取不到就照常发（客户端在
+        # 完全拿不到 token 时也会省略这个头），绝不因为取不到 token 就失败。
+        #
+        # 默认**不发**：Turing token 是本机 SDK 按机器签发的，服务端只有一枚，
+        # 全池共用等于把「这些号在同一台机器」写在脸上。要开必须确保一台机器
+        # 只跑一个号（`ADMIN_WB_DEVICE_TOKEN=1` 显式打开）。
+        try:
+            from admin.platform.workbuddy.core.backend import (
+                qimei_device_token_enabled,
+            )
+
+            if qimei_device_token_enabled():
+                from admin.platform.workbuddy.core import turing_token
+
+                device_token = turing_token.get_device_token()
+                if device_token:
+                    headers["X-Device-Token"] = device_token
+        except Exception:  # noqa: BLE001 - 风控头拿不到不影响刷新
+            pass
         url = f"{BACKEND}/v2/plugin/auth/token/refresh"
         try:
             with httpx.Client(timeout=15, limits=_HTTP_LIMITS) as c:

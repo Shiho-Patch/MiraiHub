@@ -75,6 +75,151 @@ class PlatformRejected(Exception):
             headers=self.headers)
 
 
+def upstream_error_fields(exc, *, platform: str = "", hint: str = "",
+                          status: int | None = None,
+                          extra: dict | None = None) -> tuple[int, dict, dict]:
+    """把平台 ``UpstreamError`` 还原成上游真实错误，而不是网关自造文案。
+
+    约定（与科搭 Codar 的 ``_fail`` 一致）：
+
+      * HTTP 状态优先用上游给的 4xx/5xx，只有上游没给才由网关补 502/503；
+      * ``code`` / ``message`` 优先从 ``exc.detail``（上游原始响应体）解析，
+        其次才用客户端已经提取好的 ``exc.code`` / ``exc.message``；
+      * 账号级建议只放 ``gateway_hint``，不改写上游 message，不把 401/403/429
+        压成 503，也不把业务码换成 ``service_unavailable``；
+      * 网关自己的判断放在 ``gateway`` 字段，客户端/排障都能区分来源。
+    """
+    from admin import upstream_errors
+
+    raw_status = int(getattr(exc, "status", 0) or 0)
+    upstream_status = raw_status if 400 <= raw_status <= 599 else 0
+    kind = str(getattr(exc, "kind", "") or "upstream_error")
+    detail = getattr(exc, "detail", "")
+    if not detail:
+        body = getattr(exc, "body", "")
+        if isinstance(body, str):
+            detail = body
+        elif body:
+            try:
+                detail = json.dumps(body, ensure_ascii=False)
+            except (TypeError, ValueError):
+                detail = str(body)
+    detail_text = str(detail or "")
+    message = str(getattr(exc, "message", "") or "").strip()
+    code = getattr(exc, "code", None)
+    if isinstance(code, bool):
+        code = None
+    code = "" if code is None else str(code).strip()
+
+    info = upstream_errors.error_info(detail_text, raw_status) if detail_text else {}
+    up_code = str(info.get("code") or "").strip()
+    up_msg = str(info.get("message") or "").strip()
+    raw = str(info.get("raw") or "").strip()
+    if not up_msg and raw and "<" not in raw and len(raw) <= 400:
+        # 非 JSON 的短文本通常就是上游自己的错误说明。
+        up_msg = raw
+
+    final_status = upstream_status or (
+        int(status) if status and 400 <= int(status) <= 599 else 502)
+    final_code = up_code or code or (
+        str(upstream_status) if upstream_status else "upstream_error")
+    final_msg = up_msg or message or (
+        f"上游返回 HTTP {raw_status}" if raw_status else kind)
+
+    err = {"message": final_msg, "type": kind, "code": final_code}
+    display = info.get("display_message")
+    if display not in (None, "", {}):
+        err["display_message"] = display
+    raw_detail = raw or detail_text
+    if raw_detail:
+        # 管理员排障入口：保留上游原始详情（客户端已脱敏的 detail）。
+        err["detail"] = raw_detail
+    if upstream_status:
+        err["http_status"] = upstream_status
+        evidence = {
+            "http_status": upstream_status,
+            "code": up_code or None,
+            "message": up_msg or None,
+        }
+        if display not in (None, "", {}):
+            evidence["display_message"] = display
+        if raw_detail:
+            evidence["raw"] = raw_detail
+        if info.get("body") is not None:
+            evidence["body"] = info["body"]
+        err["upstream"] = evidence
+        source = "upstream"
+    else:
+        err["upstream"] = None
+        source = "gateway"
+    if hint:
+        err["gateway_hint"] = hint
+    err["gateway"] = {"platform": platform or "", "kind": kind, "source": source}
+    if extra:
+        err.update(extra)
+
+    headers: dict[str, str] = {}
+    retry_after = getattr(exc, "retry_after", 0)
+    if retry_after:
+        try:
+            headers["Retry-After"] = str(max(1, int(float(retry_after))))
+        except (TypeError, ValueError):
+            pass
+    return final_status, err, headers
+
+
+def upstream_error_response(exc, *, platform: str = "", hint: str = "",
+                            anthropic: bool = False, status: int | None = None,
+                            extra: dict | None = None):
+    """``upstream_error_fields`` 的 FastAPI 响应形态（默认 OpenAI 错误体）。"""
+    from starlette.responses import JSONResponse
+
+    http_status, err, headers = upstream_error_fields(
+        exc, platform=platform, hint=hint, status=status, extra=extra)
+    if anthropic:
+        content = {"type": "error", "error": err}
+    else:
+        content = {"error": err}
+    return JSONResponse(status_code=http_status, content=content,
+                        headers=headers or None)
+
+
+def with_upstream_evidence(response, exc, *, platform: str = ""):
+    """给已有的 JSON 错误响应补上完整上游证据，不改动 status / code / message。
+
+    平台网关里仍保留了不少「语义分类后再回包」的分支（例如 Marvis 的额度族、
+    内容风控等）。这些分支的分类可以保留，但管理员排障需要的原始 detail、
+    http_status、code、message 与解析后的 body 不能再丢。
+    """
+    from starlette.responses import JSONResponse
+
+    try:
+        data = json.loads(getattr(response, "body", b"") or b"")
+    except (TypeError, ValueError):
+        return response
+    if not isinstance(data, dict):
+        return response
+    targets = [data["error"]] if isinstance(data.get("error"), dict) else [data]
+    try:
+        _, evidence, _ = upstream_error_fields(exc, platform=platform)
+    except Exception:  # noqa: BLE001 - 补证据失败不能反过来影响错误响应
+        return response
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        for key in ("detail", "upstream", "display_message"):
+            value = evidence.get(key)
+            if key not in target and value not in (None, "", {}):
+                target[key] = value
+        upstream_code = (evidence.get("upstream") or {}).get("code")
+        if upstream_code and "upstream_code" not in target:
+            target["upstream_code"] = upstream_code
+    headers = {k: v for k, v in dict(response.headers).items()
+               if k.lower() not in ("content-length", "content-type")}
+    return JSONResponse(status_code=int(getattr(response, "status_code", 500)),
+                        content=data, headers=headers or None)
+
+
 # ---------------------------------------------------------------------------
 # 平台判定
 # ---------------------------------------------------------------------------

@@ -433,6 +433,27 @@ def _parse_multiplier(model: dict) -> tuple[float, str]:
                 factor = float(value)
                 return factor, ("%.2f×" % factor)
 
+    # 1.5) 平台自带 `multiplier` 字段（WPS 灵犀）
+    #
+    # 灵犀的目录接口把倍率放在**独立的 `multiplier`** 里，值是带后缀的
+    # 字符串：`"0.12x"`（x 在**后面**）。它既不是 `price_factor`，也不是
+    # `credits`，上面的数字分支和下面的 credits 分支全都 miss ——
+    # 于是每次同步都按「没有倍率」写 -1.0，用量日志的积分从此恒为 0，
+    # 前端整列显示 `—`（2026-12-22 用户反馈「积分消耗好像没记录出来」）。
+    #
+    # `credit_number()` 的正则同时认 `x0.12` 和 `0.12x`，直接复用别另写。
+    # 放在 `credits` 之前：两者同时出现时以平台的 multiplier 为准
+    # （它是灵犀自己的计价字段，credits 是 OpenAI 兼容层的展示字段）。
+    for scope in scopes:
+        for key in ("multiplier", "x_multiplier", "xMultiplier"):
+            value = scope.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value), ("%.2fx" % float(value))
+            if isinstance(value, str) and value.strip():
+                found = credit_number(value)
+                if found is not None:
+                    return float(found), value.strip()
+
     # 2) WorkBuddy / Trae：credits 字符串（"x0.50"）
     raw = model.get("credits") or ""
     if raw:
@@ -1074,9 +1095,9 @@ def model_busy(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
 
 
 def _do_sync_models(db: Session, account_id: int | None = None,
-                    platform: str = "") -> dict:
+                    platform: str = "", prune: bool = False) -> dict:
     with _sync_lock:
-        return _sync_models_locked(db, account_id, platform)
+        return _sync_models_locked(db, account_id, platform, prune=prune)
 
 
 def _catalog_of(acc, platform: str, db) -> dict:
@@ -1402,12 +1423,17 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
             "official": [m for b in bundles for m in (b.get("official") or [])]}
 
 
-def _sync_one_platform(db: Session, bundle: dict) -> dict:
+def _sync_one_platform(db: Session, bundle: dict, *,
+                       prune: bool = False) -> dict:
     """把**一个平台**的目录 upsert 进 model_configs。
 
     按 `(platform, model_id)` 去重，不是只按 `model_id` ——
     不同平台有同名模型（DeepSeek-V4.1-Flash 在三个平台都有），
     只按 model_id 会互相覆盖，插入时还会撞 uq_model_platform。
+
+    `prune=True` 会把这个平台**上游已经不再列出**的模型禁用
+    （`enabled=0`，**不删行**）。默认关闭：上游目录偶尔拉不全
+    （回落内置快照 / 超时），无脑 prune 会一次禁用掉半个平台。
     """
     models_raw = bundle.get("models") or []
     target_platform = str(bundle.get("platform")
@@ -1415,6 +1441,7 @@ def _sync_one_platform(db: Session, bundle: dict) -> dict:
 
     added = 0
     updated = 0
+    pruned = 0
     # ⚠️ 去重键必须**小写**：唯一键 `uq_model_platform` 在 MySQL 的
     # `utf8mb4_*_ci` 排序规则下是**大小写不敏感**的，而 Trae 的上游
     # 同时给出 `DeepSeek-V4.1-Flash` 和 `deepseek-v4.1-flash` ——
@@ -1427,10 +1454,13 @@ def _sync_one_platform(db: Session, bundle: dict) -> dict:
 
     seen = {_key(p, m) for p, m in db.query(ModelConfig.platform,
                                             ModelConfig.model_id).all()}
+    #: 本平台上一次真实出现过的模型（用于 prune 判断「下架」）
+    upstream_ids: set[tuple[str, str]] = set()
     for m in models_raw:
         mid = m.get("id")
         if not mid:
             continue
+        upstream_ids.add(_key(target_platform, mid))
         # ⚠️ 只跳过**我们自己注入的** auto。
         #
         # 原实现无条件跳过 `auto`，理由是「我们系统有自己的免费优先 auto」——
@@ -1505,13 +1535,34 @@ def _sync_one_platform(db: Session, bundle: dict) -> dict:
         )
         db.add(mc)
         added += 1
+
+    # 上游已经不列出（下架 / 改名）的模型：**禁用而不是删除**。
+    #
+    # 为什么不是删行：这一行可能挂着用户配的倍率、展示名、`_override`
+    # 和用量的历史引用（`usage_logs.model` 是字符串，但前端「按模型筛选」
+    # 依赖 model_configs 里还有这一行）。删了等于把运营配置一起丢掉。
+    # 禁用之后它不再出现在可选用列表里，等价于「下架」。
+    if prune and upstream_ids:
+        for row in db.query(ModelConfig).filter(
+                ModelConfig.platform == target_platform).all():
+            if _key(target_platform, row.model_id) in upstream_ids:
+                continue
+            if not int(row.enabled or 0):
+                continue
+            row.enabled = 0
+            stamp = "上游目录已无"
+            note = str(row.note or "")
+            if stamp not in note:
+                row.note = ("%s · %s" % (stamp, note))[:255] if note else stamp
+            pruned += 1
+
     db.commit()
     return {"platform": target_platform, "fetched": len(models_raw),
-            "added": added, "updated": updated}
+            "added": added, "updated": updated, "pruned": pruned}
 
 
 def _sync_models_locked(db: Session, account_id: int | None = None,
-                        platform: str = "") -> dict:
+                        platform: str = "", prune: bool = False) -> dict:
     """从后端拉取可用模型列表并同步到本地数据库（upsert）。
 
     需要有效的 active 账号；余额为 0 也允许查询模型目录。
@@ -1524,12 +1575,14 @@ def _sync_models_locked(db: Session, account_id: int | None = None,
     bundles = catalog.get("bundles") or []
     per: dict[str, dict] = {}
     added = updated = fetched = 0
+    pruned = 0
     for bundle in bundles:
-        stats = _sync_one_platform(db, bundle)
+        stats = _sync_one_platform(db, bundle, prune=prune)
         per[stats["platform"]] = stats
         added += stats["added"]
         updated += stats["updated"]
         fetched += stats["fetched"]
+        pruned += stats.get("pruned", 0)
         official = [m.get("id") for m in (bundle.get("official") or [])
                     if isinstance(m, dict) and m.get("id")]
         _store_official_order(db, official, stats["platform"])
@@ -1540,6 +1593,7 @@ def _sync_models_locked(db: Session, account_id: int | None = None,
         "total_fetched": fetched,
         "added": added,
         "updated": updated,
+        "pruned": pruned,
         "total_in_db": total,
         "enabled": enabled_count,
         # 每平台明细 + 没取到的平台及原因（前端直接展示，
@@ -1552,18 +1606,21 @@ def _sync_models_locked(db: Session, account_id: int | None = None,
 
 
 @router.post("/sync")
-def sync_models(platform: str = "",
+def sync_models(platform: str = "", prune: int = 0,
                 _: bool = Depends(require_admin), db: Session = Depends(get_db)):
     """从后端拉取可用模型列表并同步到本地数据库（upsert）。
 
     `?platform=qoder` 只同步这一个**落库平台**；不传则所有平台各同步一份。
+
+    `?prune=1` 额外把「上游目录里已经没有」的模型禁用掉（不删行）。
+    默认关闭 —— 上游偶尔拉不全时，自动 prune 会把半个平台误伤。
     """
     from admin.platform import scope as platform_scope
 
     storage = ""
     if platform:
         storage = platform_scope.parse(platform)[0] or platform.strip().lower()
-    result = _do_sync_models(db, None, storage)
+    result = _do_sync_models(db, None, storage, prune=bool(prune))
     _invalidate_routing_cache()
     return result
 

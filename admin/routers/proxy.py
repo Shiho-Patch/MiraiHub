@@ -1202,6 +1202,84 @@ def _failure_evidence(kind: str, body: str, status: int = 0) -> dict:
     return {'gateway_kind': kind, 'upstream': upstream_errors.error_info(body, status) if body or status else None}
 
 
+def _client_error_payload(kind: str, body: str, status: int = 0, *,
+                          tried_accounts: int = 0, tried_models: int = 0,
+                          anthropic: bool = False) -> tuple[int, dict]:
+    """上游错误 → 客户端错误体：**状态 / code / message 一律以上游为准**。
+
+    以前这里把业务码统一压成 ``503 service_unavailable``，再用
+    ``_exhaustion_message`` 拼一段网关自己的长文案，客户端看不到上游到底
+    说了什么。现在：
+
+      * HTTP 状态：上游 4xx/5xx 原样；只有上游没给状态（网络错误 / 空响应）
+        时才由网关补 502（号池为空补 503）；
+      * ``code`` / ``message``：优先取上游响应信封里的业务码与原文；
+      * 网关判断放 ``gateway_kind`` / ``gateway_hint``，上游证据放
+        ``upstream``，两者都不再覆盖上游字段。
+    """
+    status = status or upstream_errors.http_status(body)
+    info = upstream_errors.error_info(body or "", status)
+    up_status = info.get("http_status")
+    if not isinstance(up_status, int) or not 400 <= up_status <= 599:
+        up_status = 0
+    up_code = info.get("code")
+    up_msg = info.get("message")
+    raw = str(info.get("raw") or "").strip()
+    if not up_msg and raw and "<" not in raw and len(raw) <= 400:
+        up_msg = raw
+
+    if up_status:
+        http_status = up_status
+    elif kind in ("no_account", "waf"):
+        http_status = 503
+    elif body or status:
+        http_status = 502
+    else:
+        http_status = 503
+
+    hint = "本网关判断：" + _EXHAUSTION_HINTS.get(kind or "", "未知错误")
+    if tried_accounts or tried_models:
+        hint += f"；账号调用尝试 {tried_accounts} 次 / 候选模型 {tried_models} 个"
+    if up_code:
+        code = up_code
+    elif up_status:
+        code = str(up_status)
+    elif kind == "no_account":
+        code = "no_available_account"
+    else:
+        code = kind or "upstream_error"
+    evidence = dict(info)
+    evidence.pop("client_message", None)
+    evidence.pop("client_description", None)
+    err = {
+        "message": up_msg or hint,
+        "type": "upstream_error" if (up_status or up_code or up_msg) else "server_error",
+        "code": code,
+        "gateway_kind": kind or "",
+        "gateway_hint": hint,
+        "http_status": http_status,
+        "upstream": evidence if (body or status) else None,
+    }
+    if info.get("display_message") not in (None, "", {}):
+        err["display_message"] = info["display_message"]
+    if raw:
+        # 管理员排障入口：完整上游原文（含 code/message 之外的字段）。
+        err["detail"] = raw
+    if anthropic:
+        if up_status == 429:
+            err["type"] = "rate_limit_error"
+        elif up_status == 401:
+            err["type"] = "authentication_error"
+        elif up_status == 403:
+            err["type"] = "permission_error"
+        elif up_status and 400 <= up_status < 500:
+            err["type"] = "invalid_request_error"
+        else:
+            err["type"] = "api_error"
+        return http_status, {"type": "error", "error": err}
+    return http_status, {"error": err}
+
+
 def _extract_http_status(msg: str) -> int:
     """从异常文本里抠出 HTTP 状态码；抠不到返回 0。
 
@@ -1442,10 +1520,11 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
       * model_rate   → **只冷却该模型**（6004），账号对别的模型照常可用
       * model_block  → 该 (账号, 模型) 负缓存（11102），重试无意义
       * account_fault→ 账号级授权故障（11140/14017），冷却并换号，不无限重试
-      * session_dead → 连续计数达阈值才禁用（避免临时 12153 误杀）
-      * waf          → 短冷却 + IP 级 fail-fast（见 pool.POOL.waf）
-      * server/5xx   → 熔断，指数退避
-      * not_found    → 短冷却，不累计 errCount（防雪崩）
+      * session_dead → 仅权威 401/403 + 可信探测判死 + 连续计数达阈值才禁用；
+                       12153 等非权威线索只记录，不自动禁用
+      * waf          → 只记录 + 出口 IP 级 fail-fast（见 pool.POOL.waf），不冷却账号
+      * server/5xx、not_found、upstream_internal → 上游/接口侧问题，只记录证据，
+                       不冷却、不熔断、不降权账号
       * transport/client → 只记录，不改变账号健康状态
 
     每次**成功**都会清空连续失败计数（见 `_note_success`），所以偶发抖动不会
@@ -1634,22 +1713,21 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         # A single rejected request is insufficient evidence for a deleted
         # session.  The trusted account/balance/profile probes must agree, and
         # the same credential must fail repeatedly before it can be disabled.
+        # 只有权威 HTTP 401/403（且可信探测同样判死）才允许自动禁用；
+        # 12153 / "session not found" 这类业务码可能来自上游抖动，只记录证据。
         threshold = max(3, settings.SESSION_DEAD_THRESHOLD)
-        if acc.session_dead_fails >= threshold:
+        if authoritative and acc.session_dead_fails >= threshold:
             acc.status = "disabled"
             acc.cool_until = None
             acc.breaker_until = None
             acc.degrade_until = None
-            if authoritative:
-                acc.last_err_msg = (
-                    f"登录态被上游拒绝（HTTP {status}），需重新登录：{(msg or '')[:180]}"
-                )[:255]
+            acc.last_err_msg = (
+                f"登录态被上游拒绝（HTTP {status}），需重新登录：{(msg or '')[:180]}"
+            )[:255]
     elif kind == "waf":
-        # WAF 403：短冷却 + IP 级判定。多账号同时命中说明是**出口 IP** 被拦，
-        # 此时继续轮转只会把一次请求放大成 N 次（加重风控）。
-        acc.cool_until = now + timedelta(seconds=60)
-        acc.cool_kind = "waf"
-        acc.err_count = 0
+        # WAF 403：按出口 IP 做全局 fail-fast（POOL.waf），不把账号判坏。
+        # 账号级冷却会把「同一个出口 IP 被拦」记在每个号头上，换出口后
+        # 这些号还要白等冷却，属于连坐。
         acc.last_err_at = now
         acc.last_err_msg = (msg or "waf 403")[:255]
         POOL.waf.note(acc.uid or "")
@@ -1663,21 +1741,12 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         except Exception:  # noqa: BLE001 - 复盘记账失败不影响本次处置
             pass
     elif kind == "not_found":
-        # 404 短冷却不累计 errCount（防雪崩）
-        acc.cool_until = now + timedelta(seconds=60)
-        acc.cool_kind = "not_found"
+        # 404 是模型 / 接口不存在，不是账号故障；只留证据，不冷却账号。
         acc.last_err_at = now
         acc.last_err_msg = (msg or "upstream 404")[:255]
     elif kind == "upstream_internal":
-        # HTTP 200 但体内是上游内部错误（-32603 Internal error / ENOSPC 写盘失败）。
-        # 这是**瞬时运维级故障**：上游那台机器磁盘满了，换一个账号（很可能是
-        # 另一台后端）就能立刻恢复。因此：
-        #   * 做秒级短冷却，把刚刚那个后端从选号里摘出去一会儿；
-        #   * 累计连败计数（是「不知道原因的持续失败」，符合降权目标形态）；
-        #   * **不动** err_count/session_dead_fails —— 不是账号的错，不该熔断。
-        acc.cool_until = now + timedelta(seconds=max(15, settings.SOFT_RATE_SECONDS // 20))
-        acc.cool_kind = "upstream_internal"
-        acc.consecutive_fails = (acc.consecutive_fails or 0) + 1
+        # HTTP 200 但体内是上游内部错误（-32603 / ENOSPC 等）：上游运维故障，
+        # 不是账号的错。只记录证据，不冷却账号、不计连败、不触发降权。
         acc.last_err_at = now
         acc.last_err_msg = (msg or "upstream internal error")[:255]
     elif kind == "model_behavior":
@@ -1698,10 +1767,11 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.last_err_at = now
         acc.last_err_msg = (msg or "model provider temporarily unavailable")[:255]
     elif kind == "server" or status >= 500:
-        # HTTP 5xx：熔断（指数退避），不再用「累计 5 次固定 10 分钟」——
-        # 固定时长对持续坏的号太短（10 分钟后又被选中再失败），对偶发又太长。
-        _bump_breaker(db, acc, now, msg or f"upstream {status}")
+        # 上游 5xx 是上游/平台侧故障，不能据此判账号坏。以前这里累计
+        # breaker_fails 并把账号摘出候选池，结果一次上游抖动会把整池
+        # 账号逐个冷却，请求全部变成网关自造的 503。
         acc.last_err_at = now
+        acc.last_err_msg = (msg or f"upstream {status}")[:255]
     elif kind == "transport":
         # A socket failure proves no account quota/auth state. In a one-account
         # mobile pool, counting network errors towards account degradation
@@ -2149,16 +2219,21 @@ async def _prepare_stream_response(source, anthropic=False):
     if error is not None or not first:
         await source.aclose()
         error = error if isinstance(error, dict) else {"message": str(error or "上游未返回有效响应")}
-        code = error.get('http_status') if error.get('source') == 'gateway' else error.get("code")
-        status = code if isinstance(code, int) and 400 <= code <= 599 else 503
-        retryable = status in (429, 502, 503, 504)
-        kind = ("overloaded_error" if retryable else "invalid_request_error") if anthropic else ("server_error" if retryable else "invalid_request_error")
-        payload = {"error": error if error.get('source') == 'gateway' else {
-            **error, "type": kind, "code": "service_unavailable" if retryable else code}}
+        # 预检阶段（还没向客户端发过任何字节）拿到的是完整错误体：
+        # 用其中的 http_status 作为 HTTP 状态，code / message / type 原样保留。
+        # 以前这里把可重试错误统一改成 503 service_unavailable，上游的
+        # 429 + 业务码 + 文案全被吞掉。
+        status = error.get("http_status")
+        if not isinstance(status, int) or not 400 <= status <= 599:
+            code = error.get("code")
+            if isinstance(code, str) and code.isdigit():
+                code = int(code)
+            status = code if isinstance(code, int) and 400 <= code <= 599 else 503
+        payload = {"error": error}
         if anthropic:
             payload["type"] = "error"
         return JSONResponse(status_code=status, content=payload,
-                            headers={"Retry-After": "3"} if retryable else {})
+                            headers={"Retry-After": "3"} if status in (429, 502, 503, 504) else {})
 
     async def remaining():
         try:
@@ -3318,11 +3393,9 @@ async def chat_completions(
                                     # Stream preflight recognizes SSE error envelopes; yielding
                                     # bare backend JSON here would turn a 400 into HTTP 200 SSE.
                                     if not delivered:
-                                        rejected = json.dumps({"error": {
-                                            "message": text, "type": "upstream_error",
-                                            "code": r.status_code,
-                                            **_failure_evidence(kind, text, r.status_code),
-                                        }}, ensure_ascii=False)
+                                        _st, _payload = _client_error_payload(
+                                            kind, text, r.status_code)
+                                        rejected = json.dumps(_payload, ensure_ascii=False)
                                         yield rejected if aggregate else f"data: {rejected}\n\n"
                                     return
                                 # HTTP 200 —— 但 200 **不等于**成功：上游会把内部错误
@@ -3450,13 +3523,14 @@ async def chat_completions(
                                         rotate_idx += 1
                                         continue
                                     # 不可重试：如实把错误交给客户端
+                                    _st, _payload = _client_error_payload(
+                                        kind, text, r.status_code)
                                     if aggregate:
-                                        yield json.dumps(
-                                            {"error": {"message": text[:500],
-                                                       "type": "upstream_error"}},
-                                            ensure_ascii=False)
+                                        yield json.dumps(_payload, ensure_ascii=False)
                                     else:
-                                        yield text
+                                        yield ("data: "
+                                               + json.dumps(_payload, ensure_ascii=False)
+                                               + "\n\n")
                                     return
                                 # 已经把字节发给客户端了，收不回来 —— 但绝不能记成成功：
                                 # 如实标记错误，让用量/日志与真实结果一致。
@@ -3678,9 +3752,9 @@ async def chat_completions(
             await _blocking_call(_record_usage, key.id, 0, final_model, 0.0, None,
                           reasoning_effort=_reasoning_effort(payload), client_ip=_client_ip(request), use_case="chat-completion", seq=seq, latency_ms=latency_ms,
                           error_kind=err_kind)
-            err_msg = _exhaustion_message(err_kind, last_err_msg, tried_accounts, tried_models_n, last_err_status)
-            err_obj = {"error": {"message": err_msg, "type": "server_error", "code": "service_unavailable",
-                                 **_failure_evidence(err_kind, last_err_msg, last_err_status)}}
+            _st, err_obj = _client_error_payload(
+                err_kind, last_err_msg, last_err_status,
+                tried_accounts=tried_accounts, tried_models=tried_models_n)
             if aggregate:
                 # 聚合模式：统一产出 JSON（调用方不是 SSE 客户端，
                 # 给它 data: 行只会让它 json.loads 失败）。
@@ -3712,11 +3786,10 @@ async def chat_completions(
     async for chunk in _stream(aggregate=True):
         agg_out = chunk
     if not agg_out:
-        return JSONResponse(
-            status_code=503,
-            headers={"Retry-After": "3"},
-            content={"error": {"message": _exhaustion_message("no_account", "", 0, len(order)),
-                               "type": "server_error", "code": "service_unavailable"}})
+        _st, _payload = _client_error_payload(
+            "no_account", "", 0, tried_models=len(order))
+        return JSONResponse(status_code=_st, content=_payload,
+                            headers={"Retry-After": "3"} if _st == 503 else {})
     try:
         payload_out = json.loads(agg_out)
     except Exception:
@@ -3726,8 +3799,9 @@ async def chat_completions(
         # 错误必须带上**正确的状态码**：把上游 400（参数错）报成 503（服务不可用）
         # 会让调用方去重试一个永远不会成功的请求，也会掩盖真实故障。
         err = payload_out["error"] or {}
-        code = err.get("http_status") if err.get("source") == "gateway" else err.get("code")
-        status = code if isinstance(code, int) and 400 <= code < 600 else 503
+        status = err.get("http_status")
+        if not isinstance(status, int) or not 400 <= status < 600:
+            status = 503
         return JSONResponse(status_code=status, content=payload_out,
                             headers={"Retry-After": "3"} if status in (429, 502, 503, 504) else {})
     return JSONResponse(content=payload_out)
@@ -3886,8 +3960,9 @@ async def responses_proxy(
                                     await pool.rotate_backoff_async(min(rotate_idx, 1))
                                     rotate_idx += 1
                                     continue
-                                return JSONResponse(status_code=r.status_code,
-                                                    content={"error": {"message": text, "code": r.status_code}})
+                                _st, _payload = _client_error_payload(
+                                    kind, text, r.status_code)
+                                return JSONResponse(status_code=_st, content=_payload)
                             # HTTP 200 但体内是错误信封（-32603 / ENOSPC）：同样要换号。
                             if _looks_like_inband_error(r.text) or _sse_has_error_event(r.text):
                                 kind = _classify_error(200, r.text)
@@ -3906,9 +3981,9 @@ async def responses_proxy(
                                     await pool.rotate_backoff_async(min(rotate_idx, 1))
                                     rotate_idx += 1
                                     continue
-                                return JSONResponse(status_code=502,
-                                                    content={"error": {"message": r.text[:500],
-                                                                       "type": "upstream_error"}})
+                                _st, _payload = _client_error_payload(
+                                    kind, r.text, r.status_code)
+                                return JSONResponse(status_code=_st, content=_payload)
                             converter = ResponsesStreamConverter(model=model_name)
                             for line in r.text.splitlines():
                                 if not line.strip():
@@ -3970,12 +4045,11 @@ async def responses_proxy(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "server_error", "code": "service_unavailable"}})
-            return JSONResponse(
-                status_code=503,
-                headers={"Retry-After": "3"},
-                content={"error": {"message": _exhaustion_message(last_err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status),
-                                   "type": "server_error", "code": "service_unavailable",
-                                   **_failure_evidence(last_err_kind, last_err_msg, last_err_status)}})
+            _st, _payload = _client_error_payload(
+                last_err_kind, last_err_msg, last_err_status,
+                tried_accounts=retry_budget.used,
+                tried_models=len(order) if order else 0)
+            return JSONResponse(status_code=_st, content=_payload)
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
             return JSONResponse(status_code=exc.status_code, content=exc.payload())
@@ -4192,11 +4266,11 @@ async def responses_proxy(
             await _blocking_call(_record_usage, key.id, 0, final_model, 0.0, None,
                           reasoning_effort=_reasoning_effort(payload), client_ip=_client_ip(request), use_case="responses", seq=seq, latency_ms=latency_ms,
                           error_kind=err_kind)
-            if err_kind == "waf":
-                msg = _exhaustion_message("waf", last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
-            else:
-                msg = _exhaustion_message(err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
-            yield f"data: {json.dumps({'type': 'error', 'error': {'message': msg, 'code': 503, **_failure_evidence(err_kind, last_err_msg, last_err_status)}}, ensure_ascii=False)}\n\n"
+            _st, _payload = _client_error_payload(
+                err_kind, last_err_msg, last_err_status,
+                tried_accounts=retry_budget.used,
+                tried_models=len(order) if order else 0)
+            yield f"data: {json.dumps({'type': 'error', **_payload}, ensure_ascii=False)}\n\n"
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
             text = json.dumps({'type': 'error', **exc.payload()}, ensure_ascii=False)
@@ -4380,8 +4454,9 @@ async def anthropic_messages(
                                     await pool.rotate_backoff_async(min(rotate_idx, 1))
                                     rotate_idx += 1
                                     continue
-                                return JSONResponse(status_code=r.status_code,
-                                                    content={"error": {"message": text, "type": "upstream_error"}})
+                                _st, _payload = _client_error_payload(
+                                    kind, text, r.status_code, anthropic=True)
+                                return JSONResponse(status_code=_st, content=_payload)
                             # HTTP 200 但体内是错误信封（-32603 / ENOSPC）：同样换号。
                             if _looks_like_inband_error(r.text) or _sse_has_error_event(r.text):
                                 kind = _classify_error(200, r.text)
@@ -4400,9 +4475,9 @@ async def anthropic_messages(
                                     await pool.rotate_backoff_async(min(rotate_idx, 1))
                                     rotate_idx += 1
                                     continue
-                                return JSONResponse(status_code=502,
-                                                    content={"error": {"message": r.text[:500],
-                                                                       "type": "upstream_error"}})
+                                _st, _payload = _client_error_payload(
+                                    kind, r.text, r.status_code, anthropic=True)
+                                return JSONResponse(status_code=_st, content=_payload)
                             conv = AnthropicStreamConverter(model=model_name)
                             raw_lines: list[str] = []
                             for line in r.text.splitlines():
@@ -4468,12 +4543,11 @@ async def anthropic_messages(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"type": "error", "error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "overloaded_error"}})
-            return JSONResponse(
-                status_code=503,
-                headers={"Retry-After": "3"},
-                content={"type": "error", "error": {"message": _exhaustion_message(last_err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status),
-                                   "type": "overloaded_error",
-                                   **_failure_evidence(last_err_kind, last_err_msg, last_err_status)}})
+            _st, _payload = _client_error_payload(
+                last_err_kind, last_err_msg, last_err_status,
+                tried_accounts=retry_budget.used,
+                tried_models=len(order) if order else 0, anthropic=True)
+            return JSONResponse(status_code=_st, content=_payload)
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
             return JSONResponse(status_code=exc.status_code, content={'type': 'error', **exc.payload()})
@@ -4707,13 +4781,11 @@ async def anthropic_messages(
             await _blocking_call(_record_usage, key.id, 0, final_model, 0.0, None,
                           reasoning_effort=_reasoning_effort(chat_body), client_ip=_client_ip(request), use_case="anthropic",
                           seq=seq, latency_ms=latency_ms, error_kind=err_kind)
-            if err_kind == "waf":
-                msg = _exhaustion_message("waf", last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
-            else:
-                msg = _exhaustion_message(err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
-            error = {'type': 'error', 'error': {'message': msg, 'type': 'overloaded_error',
-                                               **_failure_evidence(err_kind, last_err_msg, last_err_status)}}
-            yield 'event: error\ndata: ' + json.dumps(error, ensure_ascii=False) + '\n\n'
+            _st, _payload = _client_error_payload(
+                err_kind, last_err_msg, last_err_status,
+                tried_accounts=retry_budget.used,
+                tried_models=len(order) if order else 0, anthropic=True)
+            yield 'event: error\ndata: ' + json.dumps(_payload, ensure_ascii=False) + '\n\n'
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
             text = json.dumps({'type': 'error', **exc.payload()}, ensure_ascii=False)

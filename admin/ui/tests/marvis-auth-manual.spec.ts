@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AddAccountDrawer from '@/pages/accounts/AddAccountDrawer.vue'
 import { beginBrowserAuth, beginManualAuth, pollBrowserAuth } from '@/api/account-add'
+import { AUTH_FIXTURES } from './fixtures/auth-flows'
 
 /**
  * Marvis 手机端（APK）授权：服务端没有浏览器时会回落成 `mode=manual`。
@@ -47,7 +48,13 @@ const MANUAL_BEGIN = {
 
 function drawer() {
   const wrapper = mount(AddAccountDrawer, {
-    props: { show: true, kind: 'authorize', spec: { id: 'marvis' }, platformName: '腾讯 Marvis' },
+    props: {
+      show: true,
+      kind: 'authorize',
+      // 授权流程声明来自后端（/api/platforms 的 auth 字段），抽屉不再自带一份
+      spec: { id: 'marvis', storage_platform: 'marvis', auth: AUTH_FIXTURES.marvis, auth_methods: ['authorize', 'manual', 'import'] },
+      platformName: '腾讯 Marvis',
+    },
     global: {
       stubs: {
         FormDrawer: {

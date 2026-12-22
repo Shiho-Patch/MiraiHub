@@ -69,6 +69,10 @@ export interface PlatformSpec {
   rating?: PlatformRating
   /** 平台自定义扩展（actions / quota_unit 的原始来源）。 */
   extra: Record<string, unknown>
+  /** 授权流程声明（后端 admin/platform/auth_flows.py，控制台据此渲染表单）。 */
+  auth?: Record<string, unknown>
+  /** 同一份声明反推出的方式清单：phone / authorize / manual / import。 */
+  auth_methods?: string[]
   /** 是否提供管理契约（账号池 / 任务 / 客户端探测 / 概览卡片）。 */
   managed: boolean
   actions: PlatformAction[]

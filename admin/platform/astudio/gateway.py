@@ -87,18 +87,11 @@ def _client_ip(request) -> str:
 
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
-    status = exc.status if 400 <= exc.status <= 599 else 502
-    return JSONResponse(
-        {"error": {"message": exc.message, "type": exc.kind,
-                   "code": exc.code}},
-        status_code=status)
+    return shared.upstream_error_response(exc, platform=STORAGE)
 
 
 def anthropic_fail(exc: client.UpstreamError) -> JSONResponse:
-    status = exc.status if 400 <= exc.status <= 599 else 502
-    return JSONResponse({"type": "error",
-                         "error": {"type": exc.kind, "message": exc.message}},
-                        status_code=status)
+    return shared.upstream_error_response(exc, platform=STORAGE, anthropic=True)
 
 
 async def _body_of(request: Request) -> dict:

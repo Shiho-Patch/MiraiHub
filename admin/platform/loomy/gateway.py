@@ -682,14 +682,18 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
     except Exception:  # noqa: BLE001
         pass
     status, synthetic = _status_of(exc)
-    # `code` 也要能区分：`network` 类此前落进 `or "upstream_error"`，
-    # 与「上游真回 5xx」同名；现在单独给 `upstream_unreachable`。
-    code = (UNREACHABLE_CODE if exc.kind == "network"
-            else (exc.code or "upstream_error"))
-    headers = {"Retry-After": SYNTHETIC_RETRY_AFTER} if synthetic else None
-    return JSONResponse(
-        {"error": {"type": exc.kind, "code": code, "message": exc.message}},
-        status_code=status, headers=headers)
+    # 上游真给了 HTTP 状态就原样透传；只有传输层没拿到响应时才合成 503。
+    # network 类保留 upstream_unreachable，避免与上游真 5xx 混名。
+    extra = None
+    if synthetic:
+        extra = {"code": (UNREACHABLE_CODE if exc.kind == "network"
+                          else (exc.code or "upstream_error"))}
+    response = shared.upstream_error_response(
+        exc, platform=PUBLIC, status=status, extra=extra,
+        hint=("网关没有收到上游 HTTP 响应（网络/传输层失败）" if synthetic else ""))
+    if synthetic:
+        response.headers["Retry-After"] = SYNTHETIC_RETRY_AFTER
+    return response
 
 
 #: 上游（OpenAI 兼容 /chat/completions）接受的角色。

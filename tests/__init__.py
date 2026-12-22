@@ -43,3 +43,52 @@ def assert_test_database(engine) -> None:
             "拒绝在非测试数据库上运行会 drop_all 的用例：%s\n"
             "请把 ADMIN_DATABASE_URL 指向名字里带 test / tmp 的库再跑。" % (url,)
         )
+
+
+async def collect_response(response, observe=None) -> bytes:
+    """读尽 ASGI 响应的正文（流式 / 非流式通用），可按块回调观察者。
+
+    多条离线回归（review24 / key_account_binding / model_limits / mobile_latency）
+    都从 ``tests`` 导入它；此前只存在于开发机本地，干净检出后流式用例
+    在导入阶段就失败。
+    """
+    def _observe(data: bytes) -> None:
+        if observe is not None:
+            observe(data)
+
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is not None:
+        chunks: list[bytes] = []
+        async for part in iterator:
+            data = part.encode("utf-8") if isinstance(part, str) else bytes(part)
+            chunks.append(data)
+            _observe(data)
+        return b"".join(chunks)
+    body = getattr(response, "body", b"") or b""
+    data = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+    if not data and callable(response) and hasattr(response, "prepare"):
+        # MobileResponse（SSE 预检 + 心跳包装）没有 body_iterator，只能走 ASGI。
+        import asyncio
+
+        sent: list[bytes] = []
+        first = True
+
+        async def receive():
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            if message.get("type") == "http.response.body":
+                part = message.get("body", b"") or b""
+                sent.append(part)
+                _observe(part)
+
+        await response({"type": "http", "asgi": {"version": "3.0"},
+                        "http_version": "1.1", "method": "POST", "path": "/",
+                        "headers": []}, receive, send)
+        return b"".join(sent)
+    _observe(data)
+    return data

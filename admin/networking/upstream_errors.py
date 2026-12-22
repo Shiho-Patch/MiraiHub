@@ -44,12 +44,19 @@ def error_info(body: str, status: int = 0) -> dict:
         return None
 
     obj = None
+    parsed_body = None
     for candidate in candidates:
         try:
-            obj = visit(json.loads(candidate))
+            parsed = json.loads(candidate)
         except (ValueError, TypeError):
             continue
-        if obj:
+        found = visit(parsed)
+        if parsed_body is None and isinstance(parsed, (dict, list)):
+            parsed_body = parsed
+        if found:
+            obj = found
+            if isinstance(parsed, (dict, list)):
+                parsed_body = parsed
             break
     code = str(obj['code']) if obj and obj.get('code') is not None else None
     if code is None and text.lstrip().startswith('{') and '"choices"' not in text:
@@ -63,6 +70,9 @@ def error_info(body: str, status: int = 0) -> dict:
     client = _MESSAGES.get(code or str(status or http_status(raw)), {})
     return {'http_status': status or http_status(raw) or None, 'code': code,
             'message': message, 'display_message': display, 'raw': raw,
+            # 完整的上游响应信封：管理员排障时需要看到除 code/msg 外的
+            # requestId / data / displayMsg 等原始参数。
+            'body': parsed_body,
             'client_message': client.get('message'), 'client_description': client.get('description')}
 
 

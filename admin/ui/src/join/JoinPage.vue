@@ -4,12 +4,17 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Check, CheckCheck, ChevronRight, CircleHelp, ExternalLink, KeyRound, LoaderCircle, Moon, QrCode, RefreshCw, ShieldCheck, Smartphone, Sun } from 'lucide-vue-next'
 import OrbitScene from '@/components/ambient/OrbitScene.vue'
 import PlatformLogo from '@/components/identity/PlatformLogo.vue'
+import AliyunCaptcha4Button from '@/components/AliyunCaptcha4Button.vue'
 import { useTheme } from '@/theme/useTheme'
 import { useJoin } from './useJoin'
 
 const { effectiveTheme, setMode } = useTheme()
 const { platforms, copy, loading, busy, error, stage, selected, mode, qr, authUrl, userCode, needCallback, callback, country, mobile, code, password, needPassword, accounts, accountName, seconds, retrySeconds, choose, back, load, sendSms, verify, submitCallback, selectAccount } = useJoin()
 const panel = ref<HTMLElement | null>(null)
+function onCaptchaError(message: string) {
+  error.value = message
+}
+
 const titles: Record<string, string> = { choose: '选择连接的平台', loading: '正在准备验证', qr: '扫码连接账号', auth: '完成账号授权', sms: '使用手机号验证', code: '验证你的身份', select: '选择要连接的账号', done: '账号已成功连接', expired: '重新开启连接' }
 const panelTitle = computed(() => titles[stage.value] || titles.choose)
 const subtitle = computed(() => stage.value === 'choose' ? '选择平台后，按提示完成验证即可。' : stage.value === 'done' ? '感谢你的参与，账号已加入共享池。' : selected.value ? `${selected.value.label} · ${mode.value === 'sms' ? '短信验证' : mode.value === 'official' ? '官方登录' : '安全授权'}` : '')
@@ -55,7 +60,7 @@ const digitsOnly = () => { code.value = code.value.replace(/\D/g, '').slice(0, 8
             <template v-if="stage === 'choose'">
               <div v-if="loading" class="join-wait" role="status"><LoaderCircle class="join-spin" :size="26"/><span>正在加载可用平台…</span></div>
               <div v-else-if="!platforms.length" class="join-empty"><ShieldCheck :size="34"/><h3>入口暂未开放</h3><p>请联系邀请人确认开放状态，或稍后重试。</p><button type="button" class="join-button join-button--soft" @click="load"><RefreshCw :size="16"/>重新加载</button></div>
-              <div v-else class="join-platforms"><button v-for="platform in platforms" :key="platform.id" class="join-platform" type="button" @click="choose(platform)"><span class="join-platform__logo"><PlatformLogo :id="platform.id" :size="27" :label="platform.label"/></span><span class="join-platform__text"><strong>{{ platform.label }}</strong><span>{{ platform.modes.includes('qr') ? '扫码授权' : platform.modes.includes('auth_url') || platform.modes.includes('official') ? '官方授权登录' : '短信验证' }}<template v-if="platform.modes.includes('sms') && platform.modes.length > 1"> · 支持手机号</template></span></span><ArrowRight :size="17"/></button></div>
+              <div v-else class="join-platforms"><button v-for="platform in platforms" :key="platform.id" class="join-platform" type="button" @click="choose(platform)"><span class="join-platform__logo"><PlatformLogo :id="platform.id" :size="27" :label="platform.label"/></span><span class="join-platform__text"><strong>{{ platform.label }}</strong><span>{{ platform.modes.includes('sms') ? '手机号验证' : platform.modes.includes('qr') ? '扫码授权' : platform.modes.includes('auth_url') || platform.modes.includes('official') ? '官方授权登录' : '短信验证' }}<template v-if="platform.modes.includes('sms') && platform.modes.length > 1"> · 支持手机号</template></span></span><ArrowRight :size="17"/></button></div>
             </template>
             <div v-else-if="stage === 'loading'" class="join-wait" role="status"><LoaderCircle class="join-spin" :size="28"/><span>正在创建安全验证会话…</span></div>
             <template v-else-if="stage === 'qr' || stage === 'auth'">
@@ -67,7 +72,14 @@ const digitsOnly = () => { code.value = code.value.replace(/\D/g, '').slice(0, 8
               <button v-if="selected?.modes.includes('sms')" class="join-text-button" type="button" @click="choose(selected!, 'sms')"><Smartphone :size="15"/>改用手机号验证</button>
             </template>
             <form v-else-if="stage === 'sms' || stage === 'code'" class="join-form" @submit.prevent="stage === 'sms' ? sendSms() : verify()">
-              <template v-if="stage === 'sms'"><label for="join-mobile">手机号</label><div class="join-phone"><select v-model="country" aria-label="手机区号" :disabled="busy"><option value="86">+86 中国大陆</option><option value="852">+852 中国香港</option><option value="853">+853 中国澳门</option></select><input id="join-mobile" v-model="mobile" type="tel" inputmode="numeric" autocomplete="tel-national" :maxlength="country === '86' ? 11 : 8" :placeholder="country === '86' ? '11 位手机号' : '8 位手机号'" required :disabled="busy"/></div><p class="join-field-hint">验证码将由所选平台发送至你的手机。</p><button class="join-button" :disabled="busy || retrySeconds > 0"><LoaderCircle v-if="busy" class="join-spin" :size="16"/>{{ retrySeconds ? `${retrySeconds} 秒后重试` : '获取验证码' }}<ArrowRight v-if="!busy" :size="16"/></button></template>
+              <template v-if="stage === 'sms'"><label for="join-mobile">手机号</label><div class="join-phone"><select v-model="country" aria-label="手机区号" :disabled="busy"><option value="86">+86 中国大陆</option><option value="852">+852 中国香港</option><option value="853">+853 中国澳门</option></select><input id="join-mobile" v-model="mobile" type="tel" inputmode="numeric" autocomplete="tel-national" :maxlength="country === '86' ? 11 : 8" :placeholder="country === '86' ? '11 位手机号' : '8 位手机号'" required :disabled="busy"/></div><p class="join-field-hint">验证码将由所选平台发送至你的手机。</p><AliyunCaptcha4Button
+  v-if="selected?.captcha"
+  :config="selected.captcha"
+  :label="retrySeconds ? `${retrySeconds} 秒后重试` : '获取验证码'"
+  :disabled="busy || retrySeconds > 0"
+  @verified="sendSms"
+  @error="onCaptchaError" />
+<button v-else class="join-button" :disabled="busy || retrySeconds > 0"><LoaderCircle v-if="busy" class="join-spin" :size="16"/>{{ retrySeconds ? `${retrySeconds} 秒后重试` : '获取验证码' }}<ArrowRight v-if="!busy" :size="16"/></button></template>
               <template v-else><div class="join-phone-summary"><Smartphone :size="19"/><span>验证码已发送至<br/><strong>+{{ country }} {{ mobile }}</strong></span><button class="join-text-button" type="button" :disabled="busy" @click="choose(selected!, 'sms')">修改</button></div><label for="join-code">短信验证码</label><input id="join-code" v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="输入短信验证码" required :disabled="busy" @input="digitsOnly"/><template v-if="needPassword"><label for="join-password">账号密码</label><input id="join-password" v-model="password" type="password" autocomplete="current-password" minlength="6" placeholder="平台要求的账号密码" required :disabled="busy"/><p class="join-field-hint">该平台还需要账号密码以完成身份验证。</p></template><div class="join-code-actions"><span>{{ timeLeft }} 后过期</span><button class="join-text-button" type="button" :disabled="busy || retrySeconds > 0" @click="sendSms">{{ retrySeconds ? `${retrySeconds} 秒后重发` : '重新发送验证码' }}</button></div><button class="join-button" :disabled="busy || !code.trim()"><LoaderCircle v-if="busy" class="join-spin" :size="16"/>验证并连接<ArrowRight v-if="!busy" :size="16"/></button></template>
               <button
                 v-if="selected?.modes.includes('official') || selected?.modes.includes('auth_url')"

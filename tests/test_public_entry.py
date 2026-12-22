@@ -93,9 +93,14 @@ def test_rate_limit_memory_fallback(monkeypatch):
                         __import__("builtins").staticmethod(
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no redis"))))
     ip = "10.99.99.99"
-    ok = sum(1 for _ in range(8) if _rate_hit("sms", ip))
+    # 按当前配置取上限：sms 桶 2026-12-02 已从 3 次放宽到 10 次，
+    # 成本闸门挪到 admin/sms_budget.py。写死 3 会让这条用例永远红。
+    from admin.public_auth import LIMITS
+
+    limit = int(LIMITS["sms"][0])
+    ok = sum(1 for _ in range(limit + 5) if _rate_hit("sms", ip))
     # sms 桶 3 次 / 10 分钟：前 3 次放行，之后必须拒绝
-    assert ok == 3
+    assert ok == limit, f"sms 桶应放行 {limit} 次，实际 {ok}"
 
 
 def test_mask_name_hides_full_value():

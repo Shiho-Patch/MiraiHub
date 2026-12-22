@@ -311,17 +311,42 @@ _GT_IMG = " ".join("http://%s https://%s" % (host, host)
                    for host in ("static.geetest.com", "dn-staticdown.qbox.me",
                                 "static.geevisit.com"))
 
+# 阿里云 Captcha4（科搭手机的验证码，`admin/ui/src/components/AliyunCaptcha4Button.vue`）。
+#
+# 跟极验是**两家**，域完全不重叠 —— 只放极验那几个域，阿里云 SDK 会被 CSP
+# 拦下，表现就是组件里那句「人机验证脚本加载失败」（2026-12-22 实测）。
+#
+# 依赖从 `ct4.js` 里读出来（`Config.prototype`）：
+#
+#     apiServers    captcha.alicaptcha.com / captchabak.alicaptcha.com
+#     staticServers static.alicaptcha.com（`/load` 拉真正的实现）
+#
+# 另外 SDK 是从**科搭自己的域**下载的（`https://codar.speedai.com/ct4.js`），
+# 那个也得放。
+#: http 与 https 都要列：SDK 按 `window.location.protocol` 拼请求，
+#: 回环部署走 http 时请求的是 `http://captcha.alicaptcha.com/...`。
+_C4_HOSTS = ("codar.speedai.com", "captcha.alicaptcha.com",
+             "captchabak.alicaptcha.com", "static.alicaptcha.com")
+_C4_SCRIPT = " ".join("http://%s https://%s" % (host, host) for host in _C4_HOSTS)
+_C4_CONNECT = " ".join("http://%s https://%s" % (host, host)
+                       for host in ("captcha.alicaptcha.com",
+                                    "captchabak.alicaptcha.com",
+                                    "static.alicaptcha.com"))
+
 _ADMIN_CSP = (
     "default-src 'self'; "
-    "script-src 'self' " + _GT_SCRIPT + "; "
+    "script-src 'self' " + _GT_SCRIPT + " " + _C4_SCRIPT + "; "
     # style-src 也要放行：极验的「皮肤」是一张外链 CSS
     # （`static.geetest.com/static/wind/style.*.css`）。只放 script 的话，
     # SDK 会报「皮肤加载失败」，滑块容器高度为 0 —— 这条踩过。
-    "style-src 'self' 'unsafe-inline' " + _GT_SCRIPT + "; "
-    "img-src 'self' data: blob: " + _GT_IMG + "; "
+    "style-src 'self' 'unsafe-inline' " + _GT_SCRIPT + " " + _C4_SCRIPT + "; "
+    "img-src 'self' data: blob: " + _GT_IMG + " https://static.alicaptcha.com http://static.alicaptcha.com; "
     "font-src 'self' data: " + _GT_SCRIPT + "; "
-    "connect-src 'self' " + _GT_CONNECT + "; "
-    "frame-src http://static.geetest.com https://static.geetest.com; "
+    "connect-src 'self' " + _GT_CONNECT + " " + _C4_CONNECT + "; "
+    # 阿里云 Captcha4 把胶囊/拼图放在 iframe 里，frame-src 不放行同样白屏
+    "frame-src http://static.geetest.com https://static.geetest.com "
+    "https://static.alicaptcha.com http://static.alicaptcha.com "
+    "https://captcha.alicaptcha.com http://captcha.alicaptcha.com; "
     "media-src 'self' blob:; "
     "object-src 'none'; base-uri 'self'; "
     "frame-ancestors 'none'; form-action 'self'"

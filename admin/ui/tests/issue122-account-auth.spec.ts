@@ -1,20 +1,35 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { addMethodsFor, authStateOf, beginBrowserAuth, flowOf, pollBrowserAuth, submitAuthFallback } from '@/api/account-add'
+import { addMethodsFor, authStateOf, beginBrowserAuth, compileFlow, flowOf, pollBrowserAuth, submitAuthFallback } from '@/api/account-add'
+import { AUTH_FIXTURES } from './fixtures/auth-flows'
 
 afterEach(() => vi.unstubAllGlobals())
 
+/** 平台 spec + 后端声明（生产里 `auth` 来自 /api/platforms）。 */
+function specOf(id: string, storage = id) {
+  const auth = AUTH_FIXTURES[storage]
+  const methods = auth
+    ? [
+        ...(auth.send && auth.verify ? ['phone'] : []),
+        ...(auth.begin && auth.poll ? ['authorize'] : []),
+        'manual',
+        'import',
+      ]
+    : []
+  return { id, storage_platform: storage, auth, auth_methods: methods }
+}
+
 describe('issue #122 account auth flows', () => {
   it('registers WorkBuddy phone login and all browser authorization platforms', () => {
-    expect(addMethodsFor({ id: 'workbuddy', storage_platform: 'workbuddy' }).map((item) => item.key)).toContain('phone')
+    expect(addMethodsFor(specOf('workbuddy')).map((item) => item.key)).toContain('phone')
     for (const id of ['trae', 'minimax', 'astudio', 'codar']) {
-      expect(addMethodsFor({ id, storage_platform: id }).map((item) => item.key)).toContain('authorize')
+      expect(addMethodsFor(specOf(id)).map((item) => item.key)).toContain('authorize')
     }
   })
 
   it('passes the begin session identifier into the platform poll request', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ pending: true }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await pollBrowserAuth({ id: 'trae', storage_platform: 'trae' }, { nonce: 'nonce-123' })
+    await pollBrowserAuth(specOf('trae'), { nonce: 'nonce-123' })
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining('/api/trae/device/poll?nonce=nonce-123'),
       expect.objectContaining({ method: 'GET' }),
@@ -22,16 +37,16 @@ describe('issue #122 account auth flows', () => {
   })
 
   it('keeps each flow mapped to the backend endpoint and query key', () => {
-    expect(flowOf({ id: 'minimax', storage_platform: 'minimax' })?.poll?.path).toBe('/api/minimax/device/poll')
-    expect(flowOf({ id: 'minimax', storage_platform: 'minimax' })?.poll?.query?.({ auth_id: 'a-1' })).toEqual({ auth_id: 'a-1' })
-    expect(flowOf({ id: 'astudio', storage_platform: 'astudio' })?.poll?.query?.({ auth_id: 'a-2' })).toEqual({ auth_id: 'a-2' })
-    expect(flowOf({ id: 'codar', storage_platform: 'codar' })?.poll?.query?.({ auth_id: 'a-3' })).toEqual({ auth_id: 'a-3' })
+    expect(flowOf(specOf('minimax'))?.poll?.path).toBe('/api/minimax/device/poll')
+    expect(flowOf(specOf('minimax'))?.poll?.query?.({ auth_id: 'a-1' })).toEqual({ auth_id: 'a-1' })
+    expect(flowOf(specOf('astudio'))?.poll?.query?.({ auth_id: 'a-2' })).toEqual({ auth_id: 'a-2' })
+    expect(flowOf(specOf('codar'))?.poll?.query?.({ auth_id: 'a-3' })).toEqual({ auth_id: 'a-3' })
   })
 
   it.each(['marvis', 'raccoon', 'wps-lingxi', 'minimax', 'astudio', 'codar'])('sends the auth_id returned by %s', async (id) => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await pollBrowserAuth({ id }, { auth_id: 'session +/123' })
+    await pollBrowserAuth(specOf(id), { auth_id: 'session +/123' })
     expect(fetchMock.mock.calls[0]?.[0]).toContain('auth_id=session+%2B%2F123')
   })
 
@@ -39,7 +54,7 @@ describe('issue #122 account auth flows', () => {
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}', { status: 200 })))
     vi.stubGlobal('fetch', fetchMock)
     for (const id of ['trae-intl', 'minimax-intl']) {
-      await beginBrowserAuth({ id })
+      await beginBrowserAuth(specOf(id, id.replace(/-intl$/, '')))
       expect(fetchMock.mock.lastCall?.[0]).toContain('realm=intl')
     }
   })
@@ -61,8 +76,14 @@ describe('issue #122 account auth flows', () => {
   ] as const)('submits %s fallback using the backend contract', async (id, path, body) => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
-    await submitAuthFallback({ id }, { value: ' callback ', username: ' account ', password: 'secret' }, { nonce: 'n-1' })
+    await submitAuthFallback(specOf(id), { value: ' callback ', username: ' account ', password: 'secret' }, { nonce: 'n-1' })
     expect(fetchMock.mock.calls[0]?.[0]).toBe(path)
     expect(JSON.parse(fetchMock.mock.calls[0]?.[1].body)).toEqual(body)
+  })
+
+  it('compiler is the only place platform wiring lives', () => {
+    // 没有后端声明就没有任何授权入口（前端不再自带一份表）
+    expect(compileFlow(undefined, 'codar')).toBeNull()
+    expect(flowOf({ id: 'codar', storage_platform: 'codar' })).toBeNull()
   })
 })

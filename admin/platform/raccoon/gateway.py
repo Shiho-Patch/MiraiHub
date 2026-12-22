@@ -168,40 +168,23 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
                        str(getattr(exc, "detail", ""))[:600])
     except Exception:  # noqa: BLE001
         pass
-    # ---- 额度耗尽：**不要**把上游的 400 + 业务码原样透传 ----
-    #
-    # 上游对积分耗尽是 `HTTP 400 + {"code": 1000007, "msg": "积分余额不足"}`。
-    # 直接透传有两个问题：
-    #   1. 客户端看到的是 400「请求有错」，会去改请求体，而真正的解法是
-    #      换平台 / 换模型（这个平台的积分没了，换号也没用）；
-    #   2. 401/400 这类状态还会触发客户端自己的重试风暴。
-    #
-    # 所以统一表达成 402 + `quota_exhausted`，并带 `scope` 说明到底是谁的额度：
-    #   scope=platform:<平台名>  上游平台积分耗尽（换号无效，应该换平台/换模型）
-    #   scope=account            账号级额度耗尽
+    # 额度耗尽也保留上游状态 / code / message；scope 与建议放 gateway_hint。
     if getattr(exc, "kind", "") == "quota":
         scope = str(getattr(exc, "quota_scope", "") or "") or "account"
-        detail = {"type": "quota_exhausted", "code": "quota_exhausted",
-                  "message": exc.message, "scope": scope}
+        extra = {"scope": scope}
         if scope.startswith("platform:"):
-            detail["platform"] = scope.split(":", 1)[1]
-            detail["message"] = (
-                "上游平台 %s 的积分已耗尽（换号无效，请改用其它平台或模型）"
-                % detail["platform"])
+            extra["platform"] = scope.split(":", 1)[1]
+            hint = ("上游平台 %s 的积分已耗尽，换号无效；请改用其它平台或模型。"
+                    % extra["platform"])
         else:
-            detail["message"] = "账号额度已耗尽（%s）" % PUBLIC
-        # 上游业务码保留在单独字段里，供排障对齐（不作为对外 code）。
+            hint = "小浣熊账号额度已耗尽。"
+        # 上游业务码同时保留在 upstream_code，兼容按旧字段排障的调用方。
         if exc.code not in (None, "") and not isinstance(exc.code, bool):
-            detail["upstream_code"] = exc.code
-        return JSONResponse({"error": detail}, status_code=402)
+            extra["upstream_code"] = exc.code
+        return shared.upstream_error_response(
+            exc, platform=PUBLIC, hint=hint, extra=extra)
 
-    status = exc.status or 502
-    if status < 400 or status > 599:
-        status = 502
-    return JSONResponse(
-        {"error": {"type": exc.kind, "code": exc.code or "upstream_error",
-                   "message": exc.message}},
-        status_code=status)
+    return shared.upstream_error_response(exc, platform=PUBLIC)
 
 
 async def _body_of(request) -> dict:

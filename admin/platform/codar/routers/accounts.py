@@ -330,3 +330,68 @@ def auth_password(body: PasswordIn, _: bool = Depends(require_admin),
         status = {"bad_request": 400, "upstream": 401,
                   "need_verify": 409}.get(exc.kind, 502)
         raise HTTPException(status, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# 手机号 + 短信验证码（阿里云 Captcha4 人机验证）
+#
+# 纯协议发不出去：`/v1/verification-code` 要 `lot_number / captcha_output /
+# pass_token / gen_time` 四元组，而 `pass_token` 只有浏览器里跑完
+# `initAlicom4` 才拿得到。所以是「前端控件 + 服务端代理」，跟小浣熊那套一样
+# （它用阿里云 `captcha_token`，这里用 Captcha4 四元组）。
+# ---------------------------------------------------------------------------
+@router.get("/auth/captcha-config")
+def auth_captcha_config(_: bool = Depends(require_admin)):
+    """渲染人机验证需要的东西：场景 id、SDK 地址、要回传的字段名。"""
+    from admin.platform.codar.services import sms_auth
+
+    return {"captcha_id": sms_auth.CAPTCHA_ID,
+            "sdk_url": sms_auth.CAPTCHA_SDK_URL,
+            "scene": "login",
+            "fields": list(sms_auth.CAPTCHA_FIELDS)}
+
+
+class SmsStartIn(BaseModel):
+    phone: str = ""
+    lot_number: str = ""
+    captcha_output: str = ""
+    pass_token: str = ""
+    gen_time: str = ""
+
+
+@router.post("/auth/sms/start")
+def auth_sms_start(body: SmsStartIn, _: bool = Depends(require_admin)):
+    """转发发码。四元组由前端 `getValidate()` 提供。"""
+    from admin.platform.codar.services import sms_auth
+
+    try:
+        return sms_auth.send_code(body.phone, {
+            "lot_number": body.lot_number,
+            "captcha_output": body.captcha_output,
+            "pass_token": body.pass_token,
+            "gen_time": body.gen_time,
+        })
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+class SmsSubmitIn(BaseModel):
+    phone: str = ""
+    code: str = ""
+
+
+@router.post("/auth/sms/submit")
+def auth_sms_submit(body: SmsSubmitIn, _: bool = Depends(require_admin),
+                    db=Depends(get_db)):
+    """提交验证码：上游登录 → 换票 → 入库，一步到底。"""
+    from admin.platform.codar.services import sms_auth
+
+    try:
+        result = sms_auth.login(body.phone, body.code)
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    try:
+        committed = sms_auth.commit(db, result["token"], result["username"])
+    except Exception as exc:  # noqa: BLE001 - 入库失败如实报
+        raise HTTPException(500, detail="凭据已换到但入库失败：%s" % str(exc)[:160]) from exc
+    return {"ok": True, **committed}

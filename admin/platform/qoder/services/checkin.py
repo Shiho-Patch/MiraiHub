@@ -298,21 +298,32 @@ def run_daily_checkin(db: Session, schedule=None, realm: str = "") -> dict:
             status_key, status_text = "claimed", "已领取"
         elif already_claimed_here:
             status_key, status_text = "already", "今日已领"
-        elif not rows and not umid:
-            # 没有可领权益 **且** 缺 UMID：这不是「这个号没有签到」，
-            # 而是我们这边缺客户端设备身份。报成失败会误导用户去重装/换号。
-            status_key, status_text = "no_umid", "缺 UMID，无法签到"
         elif not rows:
+            # 「没有可领活动」**不要一口咬定是缺 UMID**（2026-12-22 实测）。
+            #
+            # 拿 `personal_standard` 的号试了 8 种伪造 UMID（uuid4 / 32 hex /
+            # b64url / uid 本身 / uid-8hex / sha256(machine_id) / machine_id /
+            # machine_id 去连字符），活动列表**逐字段完全一致**，永远只有
+            # `VIEW_DETAILS` 促销。那个号的额度双桶全是 0、`userType` 是
+            # `personal_standard`，压根没有每日签到权益 —— 上游对没有权益的号
+            # 不下发 `CLAIM_BENEFIT`，跟风控头无关。
+            #
+            # 所以这里只报「无可领活动」，把「可能缺 UMID」降级成附注，
+            # 免得用户跑去装客户端导 `.info`（那是给真有权益的号用的）。
             status_key, status_text = "skipped", "无可领活动"
         else:
             status_key, status_text = "already", "今日已领"
-        reason = ("、".join(granted_titles[:3]) if granted_titles
-                  else ("今日签到权益已领取" if already_claimed_here
-                        else ("缺少客户端 UMID（Cosy-Machine* 风控头），"
-                              "上游只返回促销活动。请从本机客户端导出带 umid 的"
-                              " .info 再导入，或在该账号里补填 umid"
-                              if (not rows and not umid)
-                              else ("上游未下发可领取的签到活动" if not rows else ""))))
+        if granted_titles:
+            reason = "、".join(granted_titles[:3])
+        elif already_claimed_here:
+            reason = "今日签到权益已领取"
+        elif not rows:
+            reason = "上游没有下发可领取的签到活动"
+            if not umid:
+                reason += ("（该号也没有客户端 UMID；只有带签到权益的号"
+                           "才可能是缺它，可从本机客户端导出带 umid 的 .info 补填）")
+        else:
+            reason = ""
 
         items.append({
             "account_id": account.id,

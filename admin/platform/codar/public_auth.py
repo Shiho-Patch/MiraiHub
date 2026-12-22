@@ -19,7 +19,9 @@ from admin.security import clean_display_name
 
 logger = logging.getLogger("admin.public_auth.codar")
 
-spec = {"platform": "codar", "label": "科搭 Codar", "modes": ["qr"], "order": 65}
+#: 手机号优先：扫码要另一台设备/另一个 App，手机号在本机就能收码。
+spec = {"platform": "codar", "label": "科搭 Codar",
+        "modes": ["sms", "qr"], "order": 65}
 
 
 def _mask(name: str) -> str:
@@ -29,6 +31,62 @@ def _mask(name: str) -> str:
     if len(s) <= 4:
         return s[:1] + "**"
     return s[:2] + "***" + s[-2:]
+
+
+def captcha_config() -> dict:
+    """在页面里内嵌渲染人机验证需要的参数（阿里 Captcha4）。"""
+    from admin.platform.codar.services import sms_auth
+
+    return {"captcha_id": sms_auth.CAPTCHA_ID,
+            "sdk_url": sms_auth.CAPTCHA_SDK_URL,
+            "fields": list(sms_auth.CAPTCHA_FIELDS)}
+
+
+def _mask_phone(phone: str) -> str:
+    s = str(phone or "").strip()
+    return s[:3] + "****" + s[-4:] if len(s) >= 11 else s
+
+
+def sms_send(mobile: str, country: str, db, ip: str,
+             captcha: dict | None = None) -> dict:
+    """发码。科搭上游强制人机验证 —— 四元组必须是前端滑块产出的。
+
+    `captcha` 由 `admin/public_auth.py` 从请求体里透传（平台声明了
+    `captcha_config` 才会走这条）。
+    """
+    from fastapi import HTTPException
+
+    from admin import public_auth
+    from admin.platform.codar.services import sms_auth
+
+    try:
+        sms_auth.send_code(mobile, captcha or {})
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    sid = public_auth.register_session("codar", "sms", ip, {"phone": mobile})
+    return {"session": sid, "expires_in": 300,
+            "masked_mobile": _mask_phone(mobile)}
+
+
+def sms_verify(session_id: str, info: dict, code: str, password: str,
+               db, ip: str) -> dict:
+    """验证码登录 → 换票 → 入库，一步到底（与扫码那条复用同一套入库）。"""
+    from fastapi import HTTPException
+
+    from admin.platform.codar.services import sms_auth
+
+    data = info.get("data") or {}
+    phone = str(data.get("phone") or "")
+    if not phone:
+        return {"status": "failed", "message": "会话已失效，请重新获取验证码"}
+    try:
+        result = sms_auth.login(phone, code)
+        committed = sms_auth.commit(db, result["token"], result["username"])
+    except sms_auth.SmsAuthError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    return {"status": "done",
+            "account": {"name": _mask_phone(phone),
+                        "created": bool(committed.get("created"))}}
 
 
 def begin(mode: str, db, ip: str) -> dict:

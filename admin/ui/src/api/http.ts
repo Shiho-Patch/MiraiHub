@@ -186,6 +186,20 @@ function createAbortHandle(signal?: AbortSignal, timeoutMs?: number): AbortHandl
 
 type ErrorPayload = Record<string, unknown> | string | null
 
+/** 从网关/上游错误对象里取 message 与 code，避免只剩一句「请求失败（HTTP n）」。 */
+function formatErrorObject(value: unknown): string {
+  if (!value || typeof value !== 'object') return ''
+  const err = value as Record<string, unknown>
+  const raw = typeof err.message === 'string' && err.message.trim()
+    ? err.message.trim()
+    : (typeof err.msg === 'string' && err.msg.trim() ? err.msg.trim() : '')
+  if (!raw) return ''
+  const code = err.code
+  const codeText = code !== null && code !== undefined && typeof code !== 'object'
+    && String(code).trim() && !raw.includes(String(code)) ? `（code: ${String(code)}）` : ''
+  return raw + codeText
+}
+
 /** 从 FastAPI 的错误体里取一句人话。规则见 docs/ui-v2/05-patterns.md §1。 */
 export function messageFromPayload(status: number, payload: ErrorPayload): string {
   if (payload && typeof payload === 'object') {
@@ -205,9 +219,14 @@ export function messageFromPayload(status: number, payload: ErrorPayload): strin
       if (typeof nested.message === 'string' && nested.message.trim()) return nested.message.trim()
       if (typeof nested.reason === 'string' && nested.reason.trim()) return nested.reason.trim()
     }
-    for (const key of ['message', 'error']) {
-      const value = record[key]
-      if (typeof value === 'string' && value.trim()) return value.trim()
+    if (typeof record.message === 'string' && record.message.trim()) return record.message.trim()
+    if (typeof record.error === 'string' && record.error.trim()) return record.error.trim()
+    // OpenAI 兼容错误：`{error: {message, code, type, ...}}`。上游的 message
+    // 与 code 必须带出来，管理员才能按 code 定位；完整 detail 留在 ApiError.detail。
+    const upstream = formatErrorObject(record.error)
+    if (upstream) return upstream
+    if (typeof record.msg === 'string' && record.msg.trim()) {
+      return formatErrorObject(record)
     }
   }
   return pickText('请求失败（HTTP ' + status + '）', 'Request failed (HTTP ' + status + ')')

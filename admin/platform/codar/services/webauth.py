@@ -205,14 +205,47 @@ def poll(db: Session, auth_id: str) -> dict:
         raise
     data = _unwrapped(payload)
     said = str(data.get("status") or "").strip().upper()
-    message = str(payload.get("message") or data.get("message") or "").strip()
+    # ⚠️ 顶层 `message` 是**接口调用结果**，不是业务原因。
+    #
+    # 科搭每帧都回 `{"code":200,"message":"查询成功","data":{...}}` ——
+    # 把顶层 message 当错误消息，任何失败分支都会弹出「授权失败：查询成功」
+    # （2026-12-22 用户反馈原话）。真正的业务原因只在 `data.message` 里，
+    # 顶层那个只有接口本身失败（success=false / code≠200）时才有意义。
+    envelope_ok = (payload.get("success", True) is not False
+                   and _business_code(payload) in (None, 200))
+    inner_message = str(data.get("message") or "").strip()
+    outer_message = str(payload.get("message") or "").strip()
+    message = inner_message or ("" if envelope_ok else outer_message)
+    #: 扫码确认后如果还差一步（IP 安全验证 / 绑定手机），上游给的是临时令牌。
+    temp_token = str(data.get("tempToken") or data.get("temp_token") or "").strip()
+
+    # 状态每变一次记一行：出问题时能直接看出上游到底回了什么，
+    # 不用让用户复述「扫到哪一步了」。轮询每 2 秒一次，只在变化时打。
+    if session.get("last_said") != said:
+        session["last_said"] = said
+        logger.info(
+            "科搭扫码状态 scene=%s said=%s token=%s temp=%s mode=%s fields=%s",
+            str(session.get("scene") or "")[:12], said or "(空)",
+            "有" if data.get("token") else "无",
+            "有" if temp_token else "无",
+            str(data.get("mode") or ""),
+            ",".join(sorted(str(k) for k in data.keys()))[:180])
 
     if said in DONE_STATES:
         token = str(data.get("token") or "").strip()
         username = str(data.get("username") or "").strip()
         if not token:
-            session.update(status="failed",
-                           error=message or "扫码登录没有返回令牌")
+            # 上游说 SUCCESS 却没给正式令牌 —— 微信侧确实点了确认，卡在科搭
+            # 自己的「补充步骤」上：这台机器的网络要过 IP 安全验证，或者这个
+            # 微信号还没绑定手机号。带 tempToken 就是那个信号。
+            if temp_token:
+                reason = ("扫码已确认，但还差一步：这台机器的网络需要通过科搭的"
+                          " IP 安全验证，或该微信还没绑定手机号。"
+                          "请在浏览器里用同一网络登录一次，或改用「粘贴令牌」导入。")
+            else:
+                reason = message or ("扫码已确认，但上游没有返回登录令牌；"
+                                     "请重新生成二维码，或改用「粘贴令牌」导入。")
+            session.update(status="failed", error=reason)
             return _public(session)
         try:
             verified = paths.verify_token(token)

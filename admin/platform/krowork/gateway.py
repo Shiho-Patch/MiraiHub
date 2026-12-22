@@ -97,45 +97,25 @@ def _client_ip(request) -> str:
 
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
-    """上游错误 → 客户端能看懂的错误。
-
-    401 不能原样透出去：OpenAI 系客户端会把 401 一律渲染成「API Key 无效」，
-    而实际是 KroWork 客户端登录态过期 —— 用户会去翻自己的 Key，方向全错。
-    """
+    """上游错误原样返回：状态 / code / message 不再改写，网关建议放 gateway_hint。"""
     logger.warning("KroWork 上游失败 kind=%s status=%s msg=%s",
                    getattr(exc, "kind", ""), getattr(exc, "status", ""),
                    str(getattr(exc, "message", ""))[:200])
-    if exc.kind == "auth":
-        return JSONResponse(
-            {"error": {
-                "type": "upstream_account",
-                "code": "krowork_token_invalid",
-                "message": ("KroWork 登录态已失效（与你的 API Key 无关）："
-                            "请打开 KroWork 客户端保持登录，或在控制台"
-                            "「KroWork → 账号池 → 从本机导入」重新取票。"
-                            "上游原文：%s" % str(exc.message or "")[:200]),
-                "upstream_account": True}},
-            status_code=503)
-    if exc.kind == "permission":
-        return JSONResponse(
-            {"error": {"type": "upstream_account",
-                       "code": "krowork_permission_denied",
-                       "message": "KroWork 这个账号没有该模型的权限（上游 403）：%s"
-                                  % str(exc.message or "")[:200],
-                       "upstream_account": True}},
-            status_code=503)
     if exc.kind == "no_account":
         return JSONResponse(
             {"error": {"type": "server_error", "code": "no_account",
                        "message": exc.message}}, status_code=503)
-    status = exc.status or 502
-    if status < 400 or status > 599:
-        status = 502
-    return JSONResponse(
-        {"error": {"type": exc.kind or "upstream_error",
-                   "code": exc.code or "upstream_error",
-                   "message": exc.message}},
-        status_code=status)
+    hint = ""
+    extra = None
+    if exc.kind == "auth":
+        hint = ("这是 KroWork 平台账号的登录态问题，与你的 API Key 无关；"
+                "请打开 KroWork 客户端保持登录，或在控制台重新导入账号。")
+        extra = {"upstream_account": True}
+    elif exc.kind == "permission":
+        hint = "这是 KroWork 平台账号没有该模型权限，与你的 API Key 无关。"
+        extra = {"upstream_account": True}
+    return shared.upstream_error_response(
+        exc, platform=PUBLIC, hint=hint, extra=extra)
 
 
 class _Bill:

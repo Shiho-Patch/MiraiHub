@@ -183,7 +183,7 @@ def drop_session(sid: str) -> None:
 # ---------------------------------------------------------------------------
 class _Adapter:
     __slots__ = ("spec", "begin", "poll", "cancel", "sms_send", "sms_verify",
-                 "select", "submit")
+                 "select", "submit", "captcha_config")
 
     def __init__(self, mod):
         self.spec = getattr(mod, "spec", {})
@@ -195,6 +195,9 @@ class _Adapter:
         self.select: Callable = getattr(mod, "select", None)
         #: 「扫码后把回调地址贴回来」的平台（Marvis）专用；其余平台没有这个方法。
         self.submit: Callable = getattr(mod, "submit", None)
+        #: 发码前要先过前端人机验证的平台（科搭用阿里 Captcha4）。
+        #: 声明了它，`sms_send` 就必须接受额外的 `captcha` 参数。
+        self.captcha_config: Callable = getattr(mod, "captcha_config", None)
 
 
 def _load_adapters() -> dict[str, _Adapter]:
@@ -350,9 +353,17 @@ def _platform_list(db: Session | None = None) -> list[dict]:
                           key=lambda kv: int(kv[1].spec.get("order") or 99)):
         if not flags.get(pid, True):
             continue
-        items.append({"id": pid, "label": str(ad.spec.get("label") or pid),
-                      "modes": list(ad.spec.get("modes") or []),
-                      "order": int(ad.spec.get("order") or 99)})
+        item = {"id": pid, "label": str(ad.spec.get("label") or pid),
+                "modes": list(ad.spec.get("modes") or []),
+                "order": int(ad.spec.get("order") or 99)}
+        # 要在页面里内嵌人机验证的平台，把渲染参数一起给出去：
+        # 少一次往返，也免得前端把 captchaId 写死。
+        if ad.captcha_config is not None:
+            try:
+                item["captcha"] = ad.captcha_config()
+            except Exception:  # noqa: BLE001 - 配置坏了不该让整页 500
+                pass
+        items.append(item)
     return items
 
 
@@ -414,6 +425,12 @@ class BeginIn(BaseModel):
 class SmsSendIn(BaseModel):
     mobile: str = ""
     country: str = "86"
+    #: 人机验证四元组（阿里 Captcha4）。只有平台声明了 `captcha_config` 才用得上，
+    #: 其它平台传了也会被忽略 —— 前端按 `/platforms` 里的 `captcha` 决定要不要弹。
+    lot_number: str = ""
+    captcha_output: str = ""
+    pass_token: str = ""
+    gen_time: str = ""
 
 
 class SmsVerifyIn(BaseModel):
@@ -569,8 +586,17 @@ def open_sms_send(platform: str, body: SmsSendIn, request: Request,
     mobile = str(body.mobile or "").strip()
     if not mobile.isdigit() or not 5 <= len(mobile) <= 15:
         raise _fail_plain(400)
+    captcha = {"lot_number": str(body.lot_number or ""),
+               "captcha_output": str(body.captcha_output or ""),
+               "pass_token": str(body.pass_token or ""),
+               "gen_time": str(body.gen_time or "")}
     try:
-        result = ad.sms_send(mobile, str(body.country or "86"), db, ip)
+        if ad.captcha_config is not None:
+            # 要人机验证的平台：四元组与手机号一起交给平台
+            result = ad.sms_send(mobile, str(body.country or "86"), db, ip,
+                                 captcha=captcha)
+        else:
+            result = ad.sms_send(mobile, str(body.country or "86"), db, ip)
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001
@@ -777,4 +803,3 @@ def open_admin_tickets(request: Request, db: Session = Depends(get_db),
                           0, int((r.expires_at - datetime.utcnow()).total_seconds()))})
     return {"ok": True, "open": _jg.is_open(db), "epoch": epoch,
             "count": len(items), "tickets": items[:50]}
-

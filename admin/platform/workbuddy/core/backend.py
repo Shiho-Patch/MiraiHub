@@ -3,6 +3,7 @@
 账号凭据存于数据库；会话在内存中读取与刷新，用完写回数据库。
 """
 import json
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,8 @@ from contextlib import contextmanager
 from datetime import datetime
 
 import httpx
+
+_logger = logging.getLogger("admin.platform.workbuddy.backend")
 
 from converter import (BACKEND, CredentialError, CredentialManager,  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
                        normalize_enterprise_id)
@@ -55,6 +58,24 @@ ARDOT_MCP_URL = ARDOT_BASE + "/mcp"
 #: create_design 的入参只有可选的 fileName（实测 tools/list 的 inputSchema）。
 #: 画布内容由 MCP 侧生成，我们不需要（也无法）传 design DSL。
 ARDOT_DEFAULT_FILE_NAME = "WorkBuddy 设计画布"
+
+#: 视为「关闭」的取值。
+_OFF_VALUES = ("0", "off", "false", "no", "disable", "disabled")
+
+
+def qimei_device_token_enabled() -> bool:
+    """是否注入 `X-Device-Token`（Turing 风控 token）。
+
+    客户端把每一条出站请求都加上它（`main/device-token.js` 的出站提供器按
+    origin 注入），缺了它就是「一个不经过风控 SDK 的调用方」。服务器上取不到
+    token 时本函数返回 True 也不会发头 —— 取不到就跳过，不发空值。
+
+    **默认关（`ADMIN_WB_DEVICE_TOKEN=0`）**，理由是隔离：Turing token 由本机
+    SDK 按**机器**签发，服务端拿到的永远是同一枚 —— 几十个号共用一枚设备 token
+    等于主动告诉上游「这些号在同一台机器上」，与「一号一套设备身份」的隔离目标
+    正好相反。只有「一台机器只跑一个号」的部署才该打开它。
+    """
+    return os.getenv("ADMIN_WB_DEVICE_TOKEN", "0").strip().lower() not in _OFF_VALUES
 
 
 def _extract_ardot_file_id(result: object) -> str:
@@ -247,6 +268,24 @@ class AccountSession:
         # 库里的 enterprise_id 是权威值：凭证里缺就补上，否则企业版会被
         # 当成个人版，积分接口拿到空结果（= 永远显示 0）。
         self.cm.ensure_enterprise_id(enterprise_id)
+        # 设备身份：**一个号一套，绑在这份凭证里**（见 core/device_id.py）。
+        #
+        # 为什么放在会话构造里：所有业务请求、设备上报、心跳都是从这里读凭证的。
+        # 老号（这次改造之前入库的）凭证里没有档案，这里补一套随机值并标记
+        # 「凭证已变更」—— 既有的 `updated_json()` 回写路径会把它落库，
+        # 下一次就再也不生成，值永久固定。
+        self._device_backfilled = False
+        try:
+            from admin.platform.workbuddy.core import device_id as _devid
+
+            prof = _devid.ensure_profile(self.cm._session(), uid=self._uid())
+            if prof:
+                self._device_backfilled = True
+                self._token_rotated = True
+                _logger.info("wb_device: 补齐设备档案 uid=%s device=%s",
+                             str(self._uid() or "")[:8], _devid.mask(prof.get("deviceId")))
+        except Exception:          # 设备身份出问题绝不能挡住业务请求
+            _logger.debug("wb_device: 补齐设备档案失败", exc_info=True)
 
     @contextmanager
     def http_client(self, timeout=15):
@@ -282,7 +321,7 @@ class AccountSession:
         return headers
 
     def _apply_device_headers(self, headers: dict) -> None:
-        """补上**这个账号自己的**设备号（`X-Device-Id-List`）。
+        """补上**这个账号自己的**设备号（`X-Device-Id-List`）+ 风控 token。
 
         为什么在这里补：客户端 5.11.3 起会把 qimei36 报给上游，而设备号是
         设备级标识 —— 号池共用一串等于全池绑在同一台机器上，一个号出事其余
@@ -290,6 +329,10 @@ class AccountSession:
 
         为什么只补缺：调用方可能已经显式给了这个头（测试、导入探活），
         显式值优先，免得两处各说一套。
+
+        `X-Device-Token`（Turing 风控）是**每一条出站请求**都带的（客户端
+        `device-token.js` 的出站提供器按 origin 注入）。这里只在能拿到时才发：
+        服务器上没有桌面端 SDK 时取不到，硬发一个空值或错误码反而更可疑。
         """
         if any(key.lower() == "x-device-id-list" for key in headers):
             return
@@ -299,6 +342,18 @@ class AccountSession:
             headers.update(qimei.device_headers(
                 uid=self._uid(), auth=self._sess_auth()))
         except Exception:          # 设备号出问题绝不能挡住业务请求
+            pass
+        if any(key.lower() == "x-device-token" for key in headers):
+            return
+        if not qimei_device_token_enabled():
+            return
+        try:
+            from admin.platform.workbuddy.core import turing_token
+
+            device_token = turing_token.get_device_token()
+            if device_token:
+                headers["X-Device-Token"] = device_token
+        except Exception:          # 风控头取不到不影响业务
             pass
 
     @staticmethod

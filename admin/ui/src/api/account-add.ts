@@ -7,7 +7,9 @@
  * /scan-local）与各平台 /api/<平台>/auth/*（krowork / loomy / marvis / raccoon / wps-lingxi）。
  *
  * 设计原则（P6）：**按平台能力声明显示，不在页面里散落 if (platform === 'xxx')**。
- * 平台特有的授权流程集中在本文件的 PLATFORM_AUTH_FLOWS 表里，页面只问 addMethodsFor()。
+ * 平台特有的授权流程**不在前端**：声明在 admin/platform/auth_flows.py，
+ * `/api/platforms` 的 `auth` 字段返回，这里只负责编译（`compileFlow()`）。
+ * 页面只问 `addMethodsFor()` / `flowOf()`。
  */
 import { http, type Query } from './http'
 import { fmtTime } from '@/utils/format'
@@ -34,6 +36,10 @@ export interface PlatformAddSpec {
   label?: string
   storage_platform?: string
   auth_mode?: string
+  /** 后端声明的授权流程（唯一来源：admin/platform/auth_flows.py）。 */
+  auth?: Record<string, unknown>
+  /** 同一份声明反推出的方式清单：phone / authorize / manual / import。 */
+  auth_methods?: string[]
   supports_local_scan?: boolean
   actions?: string[]
   notes?: string
@@ -160,8 +166,21 @@ export interface AuthFlowSpec {
   steps?: [string, string, string]
   /** 手机号登录：先准备会话（krowork 需要先 begin 拿 auth_id）。 */
   prepare?: { path: string; body?: (form: PhoneForm) => Record<string, unknown> }
-  /** 发送验证码。 */
-  send?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
+  /**
+   * 发送验证码。
+   *
+   * 第三个参数是**人机验证结果**（目前只有阿里云 Captcha4 用到）：
+   * 前端在控制台里拖完滑块，把四元组透传给 `body`，由它拼进请求体。
+   * 没有 captcha 声明的平台仍然只收两个参数。
+   */
+  send?: {
+    path: string
+    body: (
+      form: PhoneForm,
+      session: Record<string, unknown>,
+      captcha?: Record<string, unknown>,
+    ) => Record<string, unknown>
+  }
   /** 提交验证码（成功后账号入池）。 */
   verify?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
   /**
@@ -185,6 +204,20 @@ export interface AuthFlowSpec {
   poll?: {
     path: string
     query?: (session: Record<string, unknown>) => Query
+  }
+  /**
+   * 手机号流程的人机验证。
+   *
+   * 缺省 = 极验 v3（`SmsCaptchaButton`，astudio 那套，两个接口写死在里面）。
+   * 声明 `aliyun4` 时抽屉改用 `AliyunCaptcha4Button`：在**控制台页面内**
+   * 加载阿里云验证码，用户自己拖一次，拿到
+   * `lot_number/captcha_output/pass_token/gen_time` 四元组再发码 ——
+   * 不弹外部浏览器、不唤起任何客户端。
+   */
+  captcha?: {
+    kind: 'aliyun4'
+    /** 服务端给出 captchaId / sdkUrl 的路径。 */
+    configPath: string
   }
   fallback?: {
     /**
@@ -263,231 +296,177 @@ export interface AuthFallbackForm {
  *
  * 没收录的平台不会出现对应的添加方式 —— 宁可不显示，也不给一个点了 404 的按钮。
  */
-export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
-  // WorkBuddy：手机号验证码登录（接口位于 admin/routers/login.py）。
-  workbuddy: {
-    kind: 'phone',
-    prepare: { path: '/api/login/start' },
-    send: {
-      path: '/api/login/send',
-      body: (form, session) => ({
-        sid: String(session.sid || ''),
-        mobile: form.phone,
-        country_code: String(form.country || '+86').replace(/\D/g, '') || '86',
-      }),
-    },
-    verify: {
-      path: '/api/login/verify',
-      body: (form, session) => ({ sid: String(session.sid || ''), code: form.code }),
-    },
-    // 多账号（个人号 + 企业号）时必须让用户选，不能吃上游默认的第一个。
-    select: {
-      path: '/api/login/select',
-      body: (_form, session, index) => ({ sid: String(session.sid || ''), index }),
-    },
-    // 官方页接力（免验证码）：打开腾讯自己的授权页，用户在里面登完，
-    // 前端轮询 `/official/poll` 把号收进池子。
-    //
-    // 与手机号那条**同源**（都落到 `wb_login.start_login` →
-    // `fetch_credential_by_state` → `_store_verified_credential`），
-    // 区别只是不发短信、不占「每 IP 每小时 10 条」的发码配额。
-    begin: { path: '/api/login/official/start' },
-    poll: {
-      path: '/api/login/official/poll',
-      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
-    },
-    // 关抽屉 / 换方式时立刻放掉服务端会话（它攥着一个 httpx 连接池）
-    cancel: {
-      path: '/api/login/official/cancel',
-      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
-    },
-    // 「浏览器授权登录」这个名字对 WorkBuddy 不贴切：它不是扫码，是跳官方页
-    authorizeLabelKey: 'add.method.official',
-  },
-  // Loomy：手机号 + 验证码（老号直接登录、新号需要补密码）
-  loomy: {
-    kind: 'phone',
-    send: { path: '/api/loomy/auth/sms', body: (form) => ({ phone: form.phone }) },
-    verify: {
-      path: '/api/loomy/auth/verify',
-      body: (form, session) => ({
-        phone: form.phone,
-        code: form.code,
-        msgid: session.msgid || session.id || '',
-        ...(form.password ? { password: form.password } : {}),
-        ...(form.name ? { name: form.name } : {}),
-      }),
-    },
-  },
-  // krowork：先 begin 拿 auth_id，再发码 / 提交（登录态只有 30 分钟）
-  krowork: {
-    kind: 'phone',
-    prepare: { path: '/api/krowork/auth/begin', body: () => ({ realm: 'cn' }) },
-    send: {
-      path: '/api/krowork/auth/send-code',
-      body: (form, session) => ({
-        auth_id: session.auth_id || session.id || '',
-        phone: form.phone,
-        country: form.country || '+86',
-      }),
-    },
-    verify: {
-      path: '/api/krowork/auth/submit',
-      body: (form, session) => ({
-        auth_id: session.auth_id || session.id || '',
-        phone: form.phone,
-        code: form.code,
-        country: form.country || '+86',
-      }),
-    },
-  },
-  // 二维码 / 设备授权（打开授权地址 → 轮询 → 入池）
-  marvis: {
-    kind: 'browser',
-    qr: true,
-    // QQ 与微信**都能登**，而且两条都走服务端无头浏览器扫码：
-    // 页面里的二维码直接从 DOM 读出来（见 services/webauth.py），
-    // 用户不用复制任何地址。早期这里只有 QQ，微信被挡在门外。
-    loginTypes: [
-      { value: 'QC', labelKey: 'page.accounts.authLoginQq' },
-      { value: 'WX', labelKey: 'page.accounts.authLoginWx' },
-    ],
-    begin: {
-      path: '/api/marvis/auth/begin',
-      body: (_id, options) => ({ login_type: options?.loginType || 'QC' }),
-    },
-    poll: { path: '/api/marvis/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    // 手机端（APK）与没有 Edge/Chrome 的部署：`begin` 会自己回落成
-    // `mode=manual`（授权页 + 粘贴回调）。这个入口给「begin 走了浏览器但
-    // 无头浏览器起不来」的情况留一条手动切换的路。
-    manual: {
-      path: '/api/marvis/auth/start',
-      body: (options) => ({ login_type: options?.loginType || 'QC' }),
-    },
-    fallback: {
-      kind: 'callback',
-      path: '/api/marvis/auth/submit',
-      body: (form, session) => ({ auth_id: String(session.auth_id || ''), callback: form.value.trim() }),
-      hintKey: 'page.accounts.authFallback.marvis',
-    },
-    // 关抽屉 / 换登录方式时收掉会话：服务端那边是一个 headless 浏览器进程，
-    // 只靠 TTL 回收会攒出一堆 msedge（实测残留几十个之后新会话直接出不了码）。
-    cancel: {
-      path: '/api/marvis/auth/cancel',
-      query: (session) => ({ auth_id: String(session.auth_id || '') }),
-    },
-  },
-  raccoon: {
-    kind: 'browser',
-    qr: true,
-    begin: { path: '/api/raccoon/auth/begin' },
-    poll: { path: '/api/raccoon/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-  },
-  'wps-lingxi': {
-    kind: 'browser',
-    qr: true,
-    begin: { path: '/api/wps-lingxi/auth/start' },
-    poll: { path: '/api/wps-lingxi/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    cancel: {
-      path: '/api/wps-lingxi/auth/cancel',
-      body: (session) => ({ auth_id: String(session.auth_id || session.id || '') }),
-    },
-    // 服务端领码 → 手机 WPS 扫 → 确认入池（全程不开浏览器）
-    steps: [
-      'page.accounts.authStepQrScan',
-      'page.accounts.authStepQrConfirm',
-      'page.accounts.authStepPool',
-    ],
-  },
-  trae: {
-    kind: 'browser',
-    begin: { path: '/api/trae/device/start', query: (id) => ({ realm: id.endsWith('-intl') ? 'intl' : 'cn' }) },
-    poll: { path: '/api/trae/device/poll', query: (session) => ({ nonce: String(session.nonce || session.auth_id || session.id || '') }) },
-    fallback: {
-      kind: 'callback', path: '/api/trae/device/callback',
-      body: (form, session) => ({ nonce: String(session.nonce || ''), callback_url: form.value.trim() }),
-    },
-  },
-  minimax: {
-    kind: 'browser',
-    begin: { path: '/api/minimax/device/start', query: (id) => ({ realm: id.endsWith('-intl') ? 'intl' : 'cn' }) },
-    poll: { path: '/api/minimax/device/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-  },
-  // AStudio：**默认不开浏览器** —— 手机号 + 短信验证码，滑块就嵌在面板里，
-  // 发码与登录都由服务端完成（云上部署也能用）。
-  //
-  // `begin` 只开一条会话（`mode=sms`），不给跳转地址，所以不会自动打开标签页。
-  // 浏览器那条（本地网关 + 本机浏览器）退到 `manual`：「改用浏览器授权」，
-  // 给收不到短信的号兜底。
-  astudio: {
-    kind: 'browser',
-    begin: { path: '/api/astudio/auth/begin' },
-    poll: { path: '/api/astudio/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    cancel: {
-      path: '/api/astudio/auth/cancel',
-      body: (session) => ({ auth_id: String(session.auth_id || session.id || '') }),
-    },
-    manual: { path: '/api/astudio/auth/browser/start' },
-    // 没有二维码、也没有授权地址：三步换成短信流程的说法
-    steps: [
-      'page.accounts.authStepSmsPhone',
-      'page.accounts.authStepSmsCode',
-      'page.accounts.authStepSmsSubmit',
-    ],
-    // 免浏览器那条：手机号 + 短信验证码。服务器拿验证码换 `ssoSessionId` /
-    // `account_id` 再换模型凭据，全程只要一个 HTTP 调用，云上部署也能用。
-    //
-    // 为什么验证码要用户自己去官网拿：官方发码前面挂着极验滑块
-    // （`chat/gee-captcha` + 四件套），机器人过不去；用户在官方登录框点一下
-    // 「获取验证码」、把 6 位码填回来，这条路才是通的。
-    fallback: {
-      kind: 'sms',
-      path: '/api/astudio/auth/sms/login',
-      body: (form, session) => ({
-        // 不做清洗：后端 `normalize_mobile` 会处理空格 / +86，验证码也只取数字。
-        mobile: String(form.username || '').trim(),
-        code: String(form.password || '').trim(),
-        // 让服务端把「这条授权会话」标成 done（抽屉下一轮轮询就能收尾）
-        auth_id: String(session?.auth_id || ''),
-      }),
-      hintKey: 'page.accounts.authFallback.sms',
-    },
-  },
-  codar: {
-    kind: 'browser',
-    qr: true,
-    begin: { path: '/api/codar/auth/begin' },
-    poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },
-  },
-  // LobsterAI（有道龙虾）：浏览器授权。
-  //
-  // 回调地址必须落在网关根路径 `/auth/callback` —— 门户前端的校验把
-  // protocol/host/path 全写死了（`http://127.0.0.1:<port>/auth/callback`），
-  // 挂到 `/api/lobsterai/auth/callback` 上会被判成非法回调，前端改走
-  // `lobsterai://` 深链（浏览器里没人接），表现为「登录成功但一条 code 都没收到」。
-  //
-  // 浏览器里已登录过有道时点一下就完成，不用回客户端再登一次；
-  // 服务端拿到 code 后会顺手把凭证写回本机客户端（auto_inject）。
-  lobsterai: {
-    kind: 'browser',
-    begin: { path: '/api/lobsterai/auth/start' },
-    poll: {
-      path: '/api/lobsterai/auth/status',
-      query: (session) => ({
-        state: String(session.state || session.session || session.auth_id || ''),
-      }),
-    },
-    // 网关不在本机（回调打不回来）时：把浏览器地址栏整段粘过来，后端会自己取 code。
-    fallback: {
-      kind: 'callback',
-      path: '/api/lobsterai/auth/exchange',
-      body: (form) => ({ code: form.value.trim() }),
-    },
-  },
+/* ------------------------------------------------------------------ *
+ * 平台授权流程：声明只存在后端（admin/platform/auth_flows.py）
+ * ------------------------------------------------------------------ */
+
+interface ResolveCtx {
+  form: Record<string, unknown>
+  session: Record<string, unknown>
+  captcha?: Record<string, unknown>
+  index?: number
+  options?: AuthOptions
+  platformId: string
 }
 
-/** 平台 id 归一：trae-cn → trae（授权流程按落库平台登记）。 */
+/** 解析一个字段值；`session.a|b` 是回退链，`x|=默认值` 给缺省。 */
+function tokenValue(token: string, ctx: ResolveCtx): unknown {
+  const defIdx = token.indexOf('|=')
+  const core = defIdx >= 0 ? token.slice(0, defIdx) : token
+  const preset = defIdx >= 0 ? token.slice(defIdx + 2) : undefined
+  let value: unknown
+  if (core.startsWith('=')) value = core.slice(1)
+  else if (core === '@captcha') value = ctx.captcha || {}
+  else if (core === '$realm') value = /-intl$/i.test(ctx.platformId) ? 'intl' : 'cn'
+  else if (core === 'index') value = ctx.index ?? 0
+  else if (core === 'form.countryDigits') value = String(ctx.form.country || '+86').replace(/\D/g, '') || '86'
+  else if (core.startsWith('form.')) value = ctx.form[core.slice(5)] ?? ''
+  else if (core.startsWith('options.')) {
+    const opt = ctx.options as Record<string, unknown> | undefined
+    value = opt?.[core.slice(8)] ?? ''
+  } else if (core.startsWith('session.')) {
+    value = ''
+    for (const key of core.slice(8).split('|')) {
+      const hit = ctx.session?.[key]
+      if (hit !== undefined && hit !== null && String(hit) !== '') {
+        value = hit
+        break
+      }
+    }
+  } else value = core
+  if (typeof value === 'string') value = value.trim()
+  if ((value === '' || value === undefined || value === null) && preset !== undefined) return preset
+  return value
+}
+
+function payloadOf(
+  map: Record<string, string> | undefined,
+  ctx: ResolveCtx,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!map) return out
+  for (const [rawKey, token] of Object.entries(map)) {
+    const optional = rawKey.startsWith('?')
+    const key = optional ? rawKey.slice(1) : rawKey
+    const value = tokenValue(token, ctx)
+    if (token === '@captcha') {
+      if (value && typeof value === 'object') Object.assign(out, value as Record<string, unknown>)
+      continue
+    }
+    if (optional && (value === '' || value === undefined || value === null)) continue
+    out[key] = value
+  }
+  return out
+}
+
+/**
+ * 把后端声明编译成抽屉用的运行时描述。
+ *
+ * 为什么前端不再留一张表：改造前这里有一份 `PLATFORM_AUTH_FLOWS`，平台侧又有
+ * 一份 `auth_mode`，两份各写各的 —— 同一个平台在平台卡片和「添加账号」抽屉里
+ * 给出的方式能对不上（codar 卡片说只能扫本机、抽屉却给手机号；还有平台抽屉
+ * 给了二维码，它根本没有扫码入口）。现在唯一声明在
+ * `admin/platform/auth_flows.py`，`/api/platforms` 原样返回，这里只做解析。
+ */
+export function compileFlow(
+  auth: Record<string, unknown> | null | undefined,
+  platformId?: string,
+): AuthFlowSpec | null {
+  if (!auth || typeof auth !== 'object') return null
+  const raw = auth as Record<string, any>
+  if (!raw.kind) return null
+  const pid = platformId || ''
+  const flow: AuthFlowSpec = { kind: raw.kind === 'phone' ? 'phone' : 'browser' }
+  if (raw.qr === true) flow.qr = true
+  if (Array.isArray(raw.steps)) flow.steps = raw.steps as [string, string, string]
+  if (raw.captcha?.kind) flow.captcha = raw.captcha
+  if (Array.isArray(raw.loginTypes)) flow.loginTypes = raw.loginTypes
+  if (raw.authorizeLabelKey) flow.authorizeLabelKey = String(raw.authorizeLabelKey)
+  if (raw.autoOpenUrl === false) flow.autoOpenUrl = false
+
+  if (raw.prepare?.path) {
+    flow.prepare = {
+      path: raw.prepare.path,
+      body: raw.prepare.body
+        ? (form) => payloadOf(raw.prepare.body, { form: form as unknown as Record<string, unknown>, session: {}, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.send?.path) {
+    flow.send = {
+      path: raw.send.path,
+      body: (form, session, captcha) => payloadOf(raw.send.body, {
+        form: form as unknown as Record<string, unknown>, session, captcha, platformId: pid,
+      }),
+    }
+  }
+  if (raw.verify?.path) {
+    flow.verify = {
+      path: raw.verify.path,
+      body: (form, session) => payloadOf(raw.verify.body, {
+        form: form as unknown as Record<string, unknown>, session, platformId: pid,
+      }),
+    }
+  }
+  if (raw.select?.path) {
+    flow.select = {
+      path: raw.select.path,
+      body: (form, session, index) => payloadOf(raw.select.body, {
+        form: form as unknown as Record<string, unknown>, session, index, platformId: pid,
+      }),
+    }
+  }
+  if (raw.begin?.path) {
+    flow.begin = {
+      path: raw.begin.path,
+      body: raw.begin.body
+        ? (_id, options) => payloadOf(raw.begin.body, { form: {}, session: {}, options, platformId: pid })
+        : undefined,
+      query: raw.begin.query
+        ? () => payloadOf(raw.begin.query, { form: {}, session: {}, platformId: pid }) as Query
+        : undefined,
+    }
+  }
+  if (raw.poll?.path) {
+    flow.poll = {
+      path: raw.poll.path,
+      query: raw.poll.query
+        ? (session) => payloadOf(raw.poll.query, { form: {}, session, platformId: pid }) as Query
+        : undefined,
+    }
+  }
+  if (raw.cancel?.path) {
+    flow.cancel = {
+      path: raw.cancel.path,
+      query: raw.cancel.query
+        ? (session) => payloadOf(raw.cancel.query, { form: {}, session, platformId: pid }) as Query
+        : undefined,
+      body: raw.cancel.body
+        ? (session) => payloadOf(raw.cancel.body, { form: {}, session, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.manual?.path) {
+    flow.manual = {
+      path: raw.manual.path,
+      body: raw.manual.body
+        ? (options) => payloadOf(raw.manual.body, { form: {}, session: {}, options, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.fallback?.path) {
+    flow.fallback = {
+      kind: raw.fallback.kind,
+      path: raw.fallback.path,
+      body: (form, session) => payloadOf(raw.fallback.body, {
+        form: form as unknown as Record<string, unknown>, session, platformId: pid,
+      }),
+      hintKey: raw.fallback.hintKey,
+    }
+  }
+  return flow
+}
+
 export function storageOf(spec: PlatformAddSpec | null | undefined): string {
   const raw = String(spec?.storage_platform || spec?.id || '').toLowerCase()
   if (!raw) return ''
@@ -497,7 +476,8 @@ export function storageOf(spec: PlatformAddSpec | null | undefined): string {
 export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec | null {
   const storage = storageOf(spec)
   if (!storage) return null
-  return PLATFORM_AUTH_FLOWS[storage] || null
+  // 声明只来一处：后端 `/api/platforms` 的 auth 字段（admin/platform/auth_flows.py）。
+  return compileFlow(spec?.auth, spec?.id)
 }
 
 /**
@@ -538,13 +518,22 @@ export function addMethodsFor(
   const flow = flowOf(spec)
   const authMode = String(spec?.auth_mode || '').toLowerCase()
   const importOnly = authMode === 'import-only'
-  if (flow?.kind === 'phone' && flow.send && flow.verify && !importOnly) {
+  // 方式清单优先用后端同一份声明反推出来的 `auth_methods`：这样「平台卡片」
+  // 与「添加账号抽屉」看到的是同一个答案，不会一边说只能扫本机、另一边给手机号。
+  const declared = Array.isArray(spec?.auth_methods) ? spec!.auth_methods! : null
+  const allowPhone = declared
+    ? declared.includes('phone')
+    : Boolean(flow?.kind === 'phone' && flow.send && flow.verify)
+  const allowAuthorize = declared
+    ? declared.includes('authorize')
+    : Boolean(flow?.begin && flow.poll)
+  if (allowPhone && !importOnly) {
     methods.push({ key: 'phone', label: tr('add.method.phone') })
   }
   // 有 `begin` + `poll` 就给「授权登录」入口 —— 不再要求 `kind === 'browser'`：
   // WorkBuddy 的 `kind` 是 phone（主路径是验证码），但它同时有一条
   // 「官方页接力」的轮询链路，两条都该出现在下拉里。
-  if (flow?.begin && flow.poll && !importOnly) {
+  if (allowAuthorize && !importOnly) {
     const labelKey = (flow.authorizeLabelKey || 'add.method.authorize') as Parameters<Translate>[0]
     methods.push({ key: 'authorize', label: tr(labelKey) })
   }
@@ -782,11 +771,12 @@ export function sendPhoneCode(
   form: PhoneForm,
   session: Record<string, unknown>,
   translate?: Translate,
+  captcha?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const tr = translate ?? defaultTranslate
   const flow = flowOf(spec)
   if (!flow?.send) return Promise.reject(new Error(tr('add.phone.noSms')))
-  return http('POST', flow.send.path, { body: flow.send.body(form, session) })
+  return http('POST', flow.send.path, { body: flow.send.body(form, session, captcha) })
 }
 
 export function verifyPhoneCode(

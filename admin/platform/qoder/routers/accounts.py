@@ -1,4 +1,4 @@
-"""Qoder 管理接口：`/api/qoder/*`。"""
+﻿"""Qoder 管理接口：`/api/qoder/*`。"""
 from __future__ import annotations
 
 import json
@@ -234,3 +234,4 @@ def overview(realm: str = "", _: bool = Depends(require_admin),
     return {"platform": "qoder", "realm": target,
             "summary": data.get("summary"), "items": data.get("items"),
             "cards": gateway.overview_cards(db)}
+

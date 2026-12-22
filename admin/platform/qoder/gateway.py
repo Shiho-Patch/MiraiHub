@@ -129,13 +129,7 @@ def _no_account_response(realm: str) -> JSONResponse:
 
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
-    status = exc.status or 502
-    if status < 400 or status > 599:
-        status = 502
-    return JSONResponse(
-        {"error": {"type": exc.kind, "code": exc.code or "upstream_error",
-                   "message": exc.message, "detail": exc.detail[:400]}},
-        status_code=status)
+    return shared.upstream_error_response(exc, platform=qoder_accounts.PLATFORM)
 
 
 async def _body_of(request) -> dict:

@@ -92,23 +92,13 @@ def _client_ip(request) -> str:
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
     """UpstreamError → 协议错误响应（Anthropic 路径给 anthropic 形态）。"""
-    status = exc.status if exc.status >= 400 else 502
-    if status < 400:
-        status = 502
-    openai_body = {"error": {"message": exc.message, "type": exc.kind,
-                             "code": exc.code}}
-    anthropic_body = {"type": "error",
-                      "error": {"type": exc.kind, "message": exc.message}}
-    return JSONResponse(
-        anthropic_body if getattr(exc, "anthropic_style", False) else openai_body,
-        status_code=status)
+    return shared.upstream_error_response(
+        exc, platform=STORAGE,
+        anthropic=bool(getattr(exc, "anthropic_style", False)))
 
 
 def anthropic_fail(exc: client.UpstreamError) -> JSONResponse:
-    status = exc.status if exc.status >= 400 else 502
-    return JSONResponse({"type": "error",
-                         "error": {"type": exc.kind, "message": exc.message}},
-                        status_code=status)
+    return shared.upstream_error_response(exc, platform=STORAGE, anthropic=True)
 
 
 async def _body_of(request: Request) -> dict:
@@ -520,9 +510,9 @@ async def responses(request: Request):
         anthropic_body = bridge.openai_request_to_anthropic(normalized)
         response = await _forward_anthropic(anthropic_body, request)
         if getattr(response, "status_code", 200) >= 400:
-            return JSONResponse({"error": {"message": "上游错误",
-                                           "type": "upstream_error"}},
-                                status_code=response.status_code)
+            # 上游已经给出了状态码、业务码和文案：原样返回，不能吞成
+            # 「上游错误」四个字。流式路径同样是直接回 inner_response。
+            return response
         try:
             message = json.loads(response.body)
         except Exception:  # noqa: BLE001

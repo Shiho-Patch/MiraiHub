@@ -11,7 +11,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
  * 两者返回的都是 `auth_url` 字段，前端可以走同一条渲染分支。
  */
 type Mode = 'qr' | 'auth_url' | 'official' | 'sms'
-export interface JoinPlatform { id: string; label: string; modes: Mode[] }
+export interface JoinPlatform {
+  id: string
+  label: string
+  modes: Mode[]
+  /** 要人机验证的平台（科搭用阿里 Captcha4）：服务端给的渲染参数。 */
+  captcha?: { captcha_id: string; sdk_url: string }
+}
 interface Account { name?: string; type?: string; sec_uid: string }
 interface Reply {
   platforms?: JoinPlatform[]; copy?: { title?: string; sub?: string; intro?: string[]; foot?: string }
@@ -99,7 +105,10 @@ export function useJoin() {
   }
   async function choose(platform: JoinPlatform, nextMode?: Mode) {
     reset(); selected.value = platform
-    mode.value = nextMode || (platform.modes.includes('qr') ? 'qr'
+    // 手机号优先：扫码要另一台设备或另一个 App，手机号在本机就能收码。
+    // 平台同时给了 sms 与 qr 时（科搭），默认落在手机号上。
+    mode.value = nextMode || (platform.modes.includes('sms') ? 'sms'
+      : platform.modes.includes('qr') ? 'qr'
       : platform.modes.includes('auth_url') ? 'auth_url'
       // WorkBuddy 官方登录接力：手机号之外的另一条主路径，别漏。
       : platform.modes.includes('official') ? 'official'
@@ -118,12 +127,14 @@ export function useJoin() {
     } catch (e) { if (current(token)) { error.value = e instanceof Error ? e.message : '创建会话失败'; stage.value = 'expired' } }
     finally { if (current(token)) busy.value = false }
   }
-  async function sendSms() {
+  async function sendSms(captcha?: Record<string, string>) {
     if (busy.value || retrySeconds.value || !selected.value) return
     if (!validPhone(country.value, mobile.value)) { error.value = '请输入所选地区的有效手机号'; return }
     const token = epoch, id = selected.value.id; busy.value = true; error.value = ''
     try {
-      const data = await request(endpoint(id, 'sms/send'), { mobile: mobile.value, country: country.value })
+      const data = await request(endpoint(id, 'sms/send'), {
+        mobile: mobile.value, country: country.value, ...(captcha || {}),
+      })
       if (!current(token)) { cancel(id, data.session || ''); return }
       cancel(id, session.value)
       if (!acceptSession(data, token, id)) return

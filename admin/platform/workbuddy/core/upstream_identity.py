@@ -139,8 +139,9 @@ def identity_headers(purpose: str = DEFAULT_PURPOSE) -> dict:
       * 追踪头是每请求现造的随机值，我们照抄形状即可（`trace_headers`）。
 
     设备号（qimei36）**不在**模型请求上 —— 客户端只把它放在
-    `POST /v2/plugin/auth/state` 的 `X-Device-Id-List` 里。我们按账号派生
-    一串、在带账号凭据的业务请求上带出去，理由见 `core/qimei.py`。
+    `POST /v2/plugin/auth/state` 的 `X-Device-Id-List` 里。我们按账号绑定
+    一串（`core/device_id.py`，一个号一台机器），是否顺带带到业务请求上由
+    `ADMIN_WB_QIMEI_SCOPE` 决定（默认 `all`；设 `login` 就与客户端完全一致）。
     """
     if not enabled():
         return {}
