@@ -131,16 +131,26 @@ async def _check_peek_byte_budget():
     class FakeResp:
         def __init__(self, data):
             self.data = data
+            self.read_bytes = 0
 
         def read1(self, size):
             if not self.data:
                 return b""
             part, self.data = self.data[:size], self.data[size:]
+            self.read_bytes += len(part)
             return part
 
-    buffered = await gw._peek_first_content(FakeResp(payload))
+    resp = FakeResp(payload)
+    buffered = await gw._peek_first_content(resp)
     assert buffered is not None
-    assert len(buffered) <= 64 * 1024, f"prelude buffer exceeded 64 KiB: {len(buffered)}"
+    # 预算只管「什么时候停止预读」，不是截断线：`read1` 读走的字节必须原样交出，
+    # 砍尾巴会把一条 SSE 事件断在半截（`prefetch` 原样写进客户端，后面接不上）。
+    assert len(buffered) == resp.read_bytes, (
+        f"peek consumed {resp.read_bytes} bytes but returned {len(buffered)}")
+    assert payload.startswith(buffered)
+    assert resp.read_bytes < len(payload), "budget did not stop the peek"
+    # 上限 = 64 KiB + 一次读（`_read_some` 单次 ≤64 KiB）。
+    assert len(buffered) <= 128 * 1024, f"prelude buffer ran away: {len(buffered)}"
 
 
 def test_permanent_message_with_upstream_error_code_not_retried(h, monkeypatch):

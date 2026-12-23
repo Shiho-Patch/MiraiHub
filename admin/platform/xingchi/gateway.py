@@ -3583,7 +3583,11 @@ async def _peek_first_content(resp, *, observation=None):
             # 上游 EOF：已经收到什么就交给 `_relay` 走正常收尾路径。
             return buffered
         if len(buffered) + len(chunk) > _MAX_PRELUDE_BYTES:
-            buffered += chunk[:max(0, _MAX_PRELUDE_BYTES - len(buffered))]
+            # 预算不是截断线：`chunk` 已经从 `resp` 读走，砍掉尾巴等于把一条
+            # SSE 事件断在半截（`prefetch` 会原样写进客户端，后续字节接不上，
+            # 客户端看到的是坏 JSON）。超预算就把这次读到的字节整块带上并停止
+            # 预读——单块上限 64 KiB，所以累计最多再多一块，仍然有界。
+            buffered += chunk
             return buffered
         buffered += chunk
         if not _has_complete_data_line(buffered):
