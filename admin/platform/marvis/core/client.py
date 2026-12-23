@@ -267,8 +267,28 @@ def conversation_id_for(account_id: int, body: dict) -> str:
     raw = session_id_for(account_id, body, size=32)
     if len(raw) < 32:
         return ""          # 派生失败 → 交给 `uskey_cache` 的老路径兜底
+    if artifact_id_prefix():
+        # 2026-12-23：官方 agent_chat 抓包里的会话 id 是 `conv_<32hex>`，
+        # 请求 id 是 `resp_<32hex>`（见 magpie-marvis-2api v0.3.20）。
+        # 我们一直发裸 UUID —— 形状不一样本身就减少了一层伪装。
+        # 这是纯外观改动，用开关灰度：先在死号上验证有没有用，再决定默认值。
+        return "conv_" + raw
     return "%s-%s-%s-%s-%s" % (raw[0:8], raw[8:12], raw[12:16],
                                raw[16:20], raw[20:32])
+
+
+def artifact_id_prefix() -> bool:
+    """`MARVIS_ID_PREFIX=1` 时用官方抓包的 `conv_` / `resp_` 前缀形状。
+
+    默认关：这是一个**未验证**的指纹项，先用死号做 A/B，通过了再翻默认。
+    """
+    return (os.environ.get("MARVIS_ID_PREFIX") or "").strip().lower() in (
+        "1", "true", "yes", "on", "conv")
+
+
+def response_id_for() -> str:
+    """请求级 id（去重键）：每次唯一，形状跟会话 id 同一套开关。"""
+    return ("resp_" + uuid.uuid4().hex) if artifact_id_prefix() else uuid.uuid4().hex
 
 
 def _request(url: str, *, method: str = "GET", body: dict | None = None,
@@ -437,7 +457,7 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
     # 并签出 uskey，让 bus_info 与这两个请求头取自同一份身份 —— 缺一个就会
     # 退回随机生成，uskey 与头对不上直接 403 4100404（见 2026-11-18 事故）。
     conversation_id = conversation_id_for(account_id, body)
-    response_id = uuid.uuid4().hex
+    response_id = response_id_for()
     try:
         headers = endpoints.llm_headers(acct, model=chat_model,
                                         conversation_id=conversation_id,

@@ -77,3 +77,15 @@ def install() -> None:
 
 
 install()
+
+
+def mount_routers() -> list:
+    """管理接口（框架按注册表统一挂载，见 `admin/platform/mount.py`）。
+
+    除账号接口外还挂两个授权路由器：`oauth.router`（`/api/lobsterai/auth/*`）
+    与 `oauth.root_router`（裸 `/auth/callback`，门户前端的 redirect_uri
+    校验写死了这个路径，挂到前缀下永远收不到 code）。
+    """
+    from admin.platform.lobsterai.routers import accounts, oauth
+
+    return [accounts.router, oauth.router, oauth.root_router]

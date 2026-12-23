@@ -1389,117 +1389,25 @@ alerts_bootstrap()
 # 平台网关调度：策略 / 优先级 / 健康度 / 禁用开关。
 from admin.platform.gateway_api import router as gateway_api_router
 app.include_router(gateway_api_router)
-# Trae 授权回调：**必须挂在根路径 /authorize**
-# —— 上游对 auth_callback_url 做路径白名单校验，自定义路径会 Login Failed。
-# 这个路由不校验管理员身份（浏览器重定向没有 token），只做会话匹配。
-from admin.platform.trae.routers.accounts import device_callback as trae_device_callback
-app.add_api_route("/authorize", trae_device_callback, methods=["GET"],
-                  include_in_schema=False)
-
 # 平台跑分：按平台聚合速度/稳定性（平台管理底部卡片用）
 from admin.platform.bench_router import router as bench_router
 app.include_router(bench_router)
-try:
-    from admin.platform.trae.routers import accounts as trae_accounts_router
-    app.include_router(trae_accounts_router.router)
-except Exception:  # noqa: BLE001 - trae 目录被裁剪时降级为不挂载
-    logger.exception("Trae 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.qoder.routers import accounts as qoder_accounts_router
-    app.include_router(qoder_accounts_router.router)
-except Exception:  # noqa: BLE001 - qoder 目录被裁剪时降级为不挂载
-    logger.exception("Qoder 管理接口挂载失败（其它功能不受影响）")
-try:
-    # 设备授权（PKCE）：/api/qoder/device/{start,poll,claim}
-    from admin.platform.qoder.routers import oauth as qoder_oauth_router
-    app.include_router(qoder_oauth_router.router)
-except Exception:  # noqa: BLE001
-    logger.exception("Qoder 设备授权接口挂载失败（PAT 路径不受影响）")
-try:
-    from admin.platform.loomy.routers import accounts as loomy_accounts_router
-    app.include_router(loomy_accounts_router.router)
-except Exception:  # noqa: BLE001 - loomy 目录被裁剪时降级为不挂载
-    logger.exception("Loomy 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.raccoon.routers import accounts as raccoon_accounts_router
-    app.include_router(raccoon_accounts_router.router)
-except Exception:  # noqa: BLE001 - raccoon 目录被裁剪时降级为不挂载
-    logger.exception("小浣熊管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.codearts.routers import accounts as codearts_accounts_router
-    app.include_router(codearts_accounts_router.router)
-except Exception:  # noqa: BLE001 - codearts 目录被裁剪时降级为不挂载
-    logger.exception("CodeArts 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.minimax.routers import accounts as minimax_accounts_router
-    app.include_router(minimax_accounts_router.router)
-except Exception:  # noqa: BLE001 - minimax 目录被裁剪时降级为不挂载
-    logger.exception("MiniMax 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.wps_lingxi.routers import accounts as wps_lingxi_accounts_router
-    app.include_router(wps_lingxi_accounts_router.router)
-except Exception:  # noqa: BLE001 - wps_lingxi 目录被裁剪时降级为不挂载
-    logger.exception("WPS 灵犀管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.marvis.routers import accounts as marvis_accounts_router
-    app.include_router(marvis_accounts_router.router)
-except Exception:  # noqa: BLE001 - marvis 目录被裁剪时降级为不挂载
-    logger.exception("腾讯 Marvis 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.krowork.routers import accounts as krowork_accounts_router
-    app.include_router(krowork_accounts_router.router)
-except Exception:  # noqa: BLE001 - krowork 目录被裁剪时降级为不挂载
-    logger.exception("KroWork 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.astudio.routers import accounts as astudio_accounts_router
-    app.include_router(astudio_accounts_router.router)
-except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
-    logger.exception("AStudio 管理接口挂载失败（其它功能不受影响）")
-try:
-    # AStudio 计费端点：客户端 turnBillingApi 直连
-    # （/v1/billing/turns/complete、/v1/billing/usage/query）+ 控制台用量查询
-    # （/api/astudio/usage）。不挂载就没有「消息下面的 N 积分」，用量记录也
-    # 只有 token 没有积分。
-    from admin.platform.astudio.routers import billing as astudio_billing_router
-    app.include_router(astudio_billing_router.router)
-except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
-    logger.exception("AStudio 计费接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.codar.routers import accounts as codar_accounts_router
-    app.include_router(codar_accounts_router.router)
-except Exception:  # noqa: BLE001 - codar 目录被裁剪时降级为不挂载
-    logger.exception("科搭 Codar 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.mobileclaw.routers import accounts as mobileclaw_accounts_router
-    app.include_router(mobileclaw_accounts_router.router)
-except Exception:  # noqa: BLE001 - mobileclaw 目录被裁剪时降级为不挂载
-    logger.exception("移动云 MobileClaw 管理接口挂载失败（其它功能不受影响）")
-try:
-    from admin.platform.quwork.routers import accounts as quwork_accounts_router
-    app.include_router(quwork_accounts_router.router)
-except Exception:  # noqa: BLE001 - quwork 目录被裁剪时降级为不挂载
-    logger.exception("QuWork 管理接口挂载失败（其它功能不受影响）")
-try:
-    # 星驰公益站：批量建号（拉本机 Chromium 过 Turnstile）、签到、刷新、补 key
-    from admin.platform.xingchi.routers import accounts as xingchi_accounts_router
-    app.include_router(xingchi_accounts_router.router)
-except Exception:  # noqa: BLE001 - xingchi 目录被裁剪时降级为不挂载
-    logger.exception("星驰公益站管理接口挂载失败（其它功能不受影响）")
-try:
-    # 有道龙虾（DSH 二开）：扫本机 SQLite 凭证、续期、注入、导出
-    from admin.platform.lobsterai.routers import accounts as lobsterai_accounts_router
-    app.include_router(lobsterai_accounts_router.router)
-except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
-    logger.exception("LobsterAI 管理接口挂载失败（其它功能不受影响）")
-try:
-    # 有道龙虾 浏览器授权：/api/lobsterai/auth/{start,status,callback,exchange}
-    from admin.platform.lobsterai.routers import oauth as lobsterai_oauth_router
-    app.include_router(lobsterai_oauth_router.router)
-    # 裸 /auth/callback：门户前端的 redirect_uri 校验写死了这个路径，
-    # 挂到 /api/lobsterai/auth/callback 上永远收不到 code（见 core/oauth.py）
-    app.include_router(lobsterai_oauth_router.root_router)
-except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
-    logger.exception("LobsterAI 授权接口挂载失败（其它功能不受影响）")
+
+# 平台自己的管理接口：**由平台声明、框架整表挂载**（admin/platform/mount.py）。
+#
+# 改造前这里是 18 段一模一样的 try/except + include_router —— 等于「加平台要改
+# admin、下架要回头删」，正好违反 gateway.py 的职责边界（admin 只管渠道，
+# 平台自己的接口自己管）。现在平台包声明 mount_routers() / root_routes()：
+#   mount_routers() -> [APIRouter, ...]       管理接口
+#   root_routes()  -> [{path, endpoint, ...}] 必须挂根路径的回调（trae 的
+#                     /authorize、lobsterai 的裸 /auth/callback）
+# 下架一个平台 = 删掉它整个目录，这个文件一行都不用动。
+from admin.platform.mount import mount_platform_routers
+
+_platform_mount = mount_platform_routers(app)
+if _platform_mount["failed"]:
+    logger.warning("平台管理接口有 %d 项未挂载：%s",
+                   len(_platform_mount["failed"]), _platform_mount["failed"])
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。

@@ -50,6 +50,7 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 |---|---|
 | Miora（miora.design） | 云执行 agent（ACP + e2b 容器），无模型直连接口；每轮 +40k tokens；客户端 tools 无法执行 |
 | Magic 超级麦吉（letsmagic.cn / magicrew.ai） | 唯一的模型直连是 `/v1/chat/completions`（模型网关），要套餐含「API 调用」：免费号换票回 `6006 当前套餐不支持使用`，实测同 token 读目录/余额正常（不是接入错）；客户端能免费聊的是**沙箱智能体**（界面「虚拟机初始化完成」+ 积分倍率），IM 走 WebSocket。2026-11-30 已接入并验收后按操作者要求移除：代码存档 `backups/magic-platform-20261130/`，拆包与端点记录 `docs/magic-upstream-recon.md` |
+| DeepAI Code（api.deepai.org） | 技术上**完全通**（OpenAI 直连、三协议、SSE 真流、免客户端 PKCE 登录都跑通了），**卡在额度**：免费 Theos **按出口 IP 每天发一次且按 IP 去重**，机房/多数国家出口不发（参考实现实测 58 国只有 `cl/tw/dz/mx/co` 干净）。实测 12 个机场节点（日/港/台 IEPL）全部 `granted=0`、`refresh_at: null`，`plan=free`、`credits_remaining=0` → 只剩 4 个免费模型可用。2026-12-23 接入并跑通后按操作者要求移除（「不稳定、太麻烦」）：代码/文档/40 项自测存档 `backups/deepai-platform-20261223/`（含 `RESTORE.md`）。**除非手上有住宅或干净国家出口，别再重复接入** |
 
 ## 文档索引（按「遇到问题」查，不按顺序读）
 
@@ -155,6 +156,7 @@ admin/platform/
   gateway.py            契约定义（Protocol）
   registry.py           PlatformSpec 注册表 + 选择器解析 + 懒加载
   loader.py             装配列表 BUILTIN
+  mount.py              平台路由挂载（平台声明 mount_routers()，框架整表挂，admin 里不出现平台名）
   dispatch.py           /v1/* 分叉中间件（唯一的平台判断点）
   scope.py              平台作用域（统计口径收窄）
   gateway_router.py     跨平台调度策略 + 健康度 + 缓存
@@ -169,6 +171,7 @@ admin/platform/
     __init__.py           登记 trae-cn / trae-intl 两个 PlatformSpec
     gateway.py            转发实现（dispatch 调用它）
     platform_gateway.py   Gateway 契约实现
+    __init__.py 里的 mount_routers()   本平台的管理接口（`/api/trae/*`）
     core/                 纯协议层（client / fingerprint / catalog / protocol）
     services/             状态层（accounts / pool / desktop_catalog）
     routers/              /api/trae/*
@@ -201,8 +204,9 @@ admin/platform/
 > `lobsterai`（有道龙虾，DSH 二开 + 凭证在 SQLite + 上游恒流式 —— 见
 > [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md)）。
 > 新增平台只改两处（新建目录 + `loader.BUILTIN` 一行），其余自动生效 ——
-> 但**带管理接口的平台**还要在 `admin/server.py` 补一次 `include_router`
-> （框架层不做自动发现，见 §2 目录结构注释），否则 `/api/<platform>/*` 404。
+> **管理接口也不再改 `admin/server.py`**：平台包声明 `mount_routers()`（普通接口）
+> 与 `root_routes()`（必须挂根路径的回调），框架在装配期遍历注册表统一挂载
+> （`mount.py`）。下架一个平台 = 删掉它整个目录，admin 侧零改动。
 > 接完先**同步一次模型**再测对话 —— 否则 `model_configs` 为空，`dispatch`
 > 会拿全局缩写表把模型名改写成别的平台的 id（`deepseek-flash` → Qoder 的
 > `dfmodel`，见 [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md) §6.2）。
@@ -386,11 +390,12 @@ admin 提供**通用界面**，平台只回答「我的客户端在哪、有什�
 
 ```
 admin/platform/<name>/
-  __init__.py           # PlatformSpec + install()
+  __init__.py           # PlatformSpec + install() + mount_routers()
   gateway.py            # 转发实现（如需处理 /v1/*）
   platform_gateway.py   # Gateway 契约实现（可选，可并入 __init__）
   core/                 # 上游协议
   services/             # 状态
+  routers/              # /api/<name>/*（由 __init__.mount_routers() 声明）
 ```
 
 `__init__.py` 必须有 `install()`，且**幂等**：
@@ -410,6 +415,25 @@ def install() -> None:
 
 install()   # 模块 import 时自动登记
 ```
+
+管理接口**也在这里声明**（不加这段，`/api/<name>/*` 会 404，但**不用动 admin**）：
+
+```python
+def mount_routers() -> list:
+    """管理接口（框架在装配期整表挂载，见 admin/platform/mount.py）。"""
+    from admin.platform.<name>.routers import accounts
+    return [accounts.router]
+
+def root_routes() -> list:          # 可选：必须挂根路径的回调
+    return [{"path": "/authorize", "endpoint": accounts.device_callback,
+             "methods": ["GET"], "include_in_schema": False}]
+```
+
+> ⚠️ 历史遗留（**不要照抄**）：`admin/server.py` 里曾经有 18 段
+> `try: from admin.platform.<x>.routers import ...; app.include_router(...)`。
+> 那种写法让「加平台要改 admin、下架要回头删」，正好违反 `gateway.py` 的
+> 职责边界。2026-12-23 已整体改为 `mount.py` 统一挂载，路由表零差异
+> （602 paths / 651 ops 逐条比对通过）。新平台**一律用 `mount_routers()`**。
 
 ### 步骤 2：加进装配列表
 
@@ -767,8 +791,12 @@ with sync_playwright() as p:
 4. **`admin/` 里搜不到平台专有名词**（除注册表与装配列表）
    —— 用 `test_gateway_contract.py` 的 `test_admin_no_platform_terms` 自动检查
 5. 每个平台能独立回答「我的 11 项账号操作」
+6. **`admin/server.py` 里搜不到 `admin.platform.*.routers`**
+   —— 平台管理接口只能由平台的 `mount_routers()` 声明（2026-12-23 起）。
+   用 `tests/test_platform_mount.py` 自动检查；改完顺手跑一遍，
+   再对比一次路由表（改前 `app.openapi()['paths']` 快照 ≡ 改后）
 
-第 4 条是最硬的指标。存量已冻结，只允许减少。
+第 4、6 条是最硬的指标。存量已冻结，只允许减少。
 
 ---
 

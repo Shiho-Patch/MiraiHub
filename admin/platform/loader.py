@@ -31,6 +31,11 @@ BUILTIN = (
     "admin.platform.quwork",
     "admin.platform.xingchi",
     "admin.platform.lobsterai",
+    # 2026-12-23：两条转售系上游（凭证自持，不走本机客户端登录态）
+    #   dumate   百度搭子——网页 cookie 换 token，上游是标准 OpenAI
+    #   qwenwork 千问办公——设备流授权 + COSY 签名，与 Qoder 同一套签名栈
+    "admin.platform.dumate",
+    "admin.platform.qwenwork",
 )
 
 _loaded: list[str] = []
@@ -53,7 +58,49 @@ def load_platforms() -> dict:
         except Exception as exc:  # noqa: BLE001 - 平台缺失属可降级状态
             _failures[module_name] = f"{type(exc).__name__}: {exc}"
             logger.warning("平台装配失败 %s：%s", module_name, exc)
+    _warn_unregistered()
     return status()
+
+
+def _warn_unregistered() -> None:
+    """磁盘上有平台目录、但没写进 `BUILTIN` 的，报一条 warn（不自动装配）。
+
+    ## 为什么只告警不自动装配
+
+    `BUILTIN` 是**这台部署启用哪些平台**的白名单：写错/写坏一个平台目录
+    不该悄悄上线（它的账号池、任务、计息都会跟着生效）。但「复制了一个
+    平台目录忘了登记」是很容易发生的疏忽，症状是「接口都通、控制台就是
+    不显示这个平台」—— 所以这里主动喊一声，把排查从半小时压到一行日志。
+
+    判定：目录下 `__init__.py` 里有 `def install(` 才算平台。
+    """
+    try:
+        import pathlib
+        import pkgutil
+
+        import admin.platform as _pkg
+    except Exception:  # noqa: BLE001 - 探测失败不影响装配
+        return
+    root = pathlib.Path(*_pkg.__path__)
+    registered = {name.rsplit(".", 1)[-1] for name in BUILTIN}
+    try:
+        entries = list(pkgutil.iter_modules([str(root)]))
+    except Exception:  # noqa: BLE001
+        return
+    for info in entries:
+        if not info.ispkg or info.name.startswith("_") or info.name in registered:
+            continue
+        init = root / info.name / "__init__.py"
+        try:
+            text = init.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            continue
+        if "def install(" in text:
+            logger.warning(
+                "平台目录 admin/platform/%s 未登记在 loader.BUILTIN —— "
+                "它不会被装配（接口与账号池都不会生效）。"
+                "要启用就把 \"admin.platform.%s\" 加进 BUILTIN。",
+                info.name, info.name)
 
 
 def status() -> dict:

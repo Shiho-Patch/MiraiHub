@@ -39,6 +39,19 @@ import uvicorn
 
 from admin import lifecycle_control as control
 
+#: 本进程没有控制台（supervisor 用 CREATE_NO_WINDOW 拉起）。它起的每个控制台
+#: 子进程（tasklist / taskkill / node / 平台探针）如果不带隐藏标志，Windows 会
+#: 各分配一个新控制台 —— 现场表现就是「启动时窗口一直闪」。
+#: 装在这里而不是 `admin/__init__.py`：包初始化阶段提前导入会打乱 asyncio 的
+#: 导入顺序（实测 `import asyncio` 报 `base_events is not defined`），而这里是
+#: asyncio / uvicorn 都已就绪、业务模块即将导入的位置，时机正合适。
+try:
+    from admin import subprocess_quiet as _subprocess_quiet
+
+    _subprocess_quiet.install()
+except Exception:  # noqa: BLE001 - 补丁装不上不能挡住 worker 启动
+    pass
+
 logger = logging.getLogger("admin.managed_worker")
 
 #: 停止排空的兜底秒数：到点仍未归零就强制收尾。0 表示关掉（永不强退）。

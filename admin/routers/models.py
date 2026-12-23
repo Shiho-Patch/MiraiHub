@@ -1405,6 +1405,15 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
     problems: dict[str, str] = {}
     skipped: dict[str, str] = {}
     for storage in targets:
+        # 库里还留着、但**平台包已经没了**的 storage（用户删过平台目录）：
+        # 归到 skipped 而不是 problems —— 它本来就不该再同步，
+        # 报成「未取到」会让人以为同步坏了（2026-12-23 用户反馈「deepai 都删了
+        # 还在这」）。
+        if platform and storage != platform:
+            continue
+        if _spec_for_storage(storage) is None:
+            skipped[storage] = "平台已移除或未装配（仅剩历史账号，不同步）"
+            continue
         got = _catalog_for_platform(db, storage)
         if got.get("models"):
             bundles.append(got)
@@ -1493,11 +1502,22 @@ def _sync_one_platform(db: Session, bundle: dict, *,
                 #
                 # 规则：新值 > 0 → 照写；新值是「无倍率」(-1) 而旧值 > 0 →
                 # 保留旧值。想让某个模型真的变免费应当显式写 0。
+                # 只在**真的变了**的时候计数：之前这里是「只要行存在就 +1」，
+                # 于是「同步完成：~143 更新」点几次都是 143，用户以为每次都
+                # 有变化（2026-12-23 反馈）。现在逐字段比对，没变就不算更新。
+                changed = False
                 if multiplier > 0 or float(mc.credit_multiplier or 0) <= 0:
-                    mc.credit_multiplier = multiplier
-                    mc.credits_raw = str(raw_credits)
-                mc.description = _description(
+                    if float(mc.credit_multiplier or 0) != float(multiplier):
+                        mc.credit_multiplier = multiplier
+                        changed = True
+                    if str(mc.credits_raw or "") != str(raw_credits):
+                        mc.credits_raw = str(raw_credits)
+                        changed = True
+                desc = _description(
                     m, target_platform, _product_id_of(target_platform))
+                if (mc.description or "") != (desc or ""):
+                    mc.description = desc
+                    changed = True
                 # **保留本站手调覆盖**：同步只刷新「上游原本是什么」，
                 # 不能把运营配好的上下文 / 工具开关 / 推理档位冲掉。
                 keep = {}
@@ -1512,10 +1532,17 @@ def _sync_one_platform(db: Session, bundle: dict, *,
                     fresh = {}
                 if keep:
                     fresh["_override"] = keep
-                mc.upstream_metadata = json.dumps(fresh, ensure_ascii=False)
+                fresh_json = json.dumps(fresh, ensure_ascii=False)
+                if (mc.upstream_metadata or "") != fresh_json:
+                    mc.upstream_metadata = fresh_json
+                    changed = True
                 if not mc.note:
-                    mc.note = m.get("name") or ""
-                updated += 1
+                    note = m.get("name") or ""
+                    if note and mc.note != note:
+                        mc.note = note
+                        changed = True
+                if changed:
+                    updated += 1
             continue
         seen.add(_key(target_platform, mid))
         mc = ModelConfig(

@@ -10,7 +10,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from admin.models import Account
-from admin.platform.minimax.core import client, paths
+from admin.platform.minimax.core import client, identity as minimax_identity, paths
 from admin.platform.minimax.core.endpoints import (
     LLM_MESSAGES_PATH, PUBLIC, agent_base)
 from admin.platform.minimax.services import accounts as minimax_accounts
@@ -18,9 +18,61 @@ from admin.platform.minimax.services import accounts as minimax_accounts
 logger = logging.getLogger("admin.platform.minimax.platform_gateway")
 
 
+def _today_row(panel) -> dict | None:
+    """从签到面板里取「今天」那一格（上游字段是 is_today）。"""
+    if not isinstance(panel, dict):
+        return None
+    days = panel.get("days") if isinstance(panel.get("days"), list) else []
+    for row in days:
+        if isinstance(row, dict) and row.get("is_today"):
+            return row
+    return None
+
+
+def _checkin_one(session: Session, account) -> dict:
+    """单账号签到：status 判「是否已领」→ claim → panel 复核。
+
+    ## 判据（2026-12-23 实测，别改回去）
+
+    * `signin/status` 的 `today.status` 只有 **2=可领 / 3=已领** 两种实际取值，
+      且 claim 之后它**仍然是 2** —— 把它当「可签判据」会永远 skip
+      （这就是 12-10 → 12-23 一次都没签上的原因）。
+      它只适合用来做「已经领过就别重复打」的短路。
+    * `claim` 的权威信号是 `panel.days[today].status == 3`。
+      `claim_result` / `points` 不可靠：缺设备参数时上游一样回 1 和 400，
+      但积分明细零新增（见 core/device.py 顶部注释）。
+    """
+    data = minimax_accounts.ensure_token(session, account)
+    token = minimax_accounts.token_of(data)
+    realm = minimax_accounts.realm_of(account)
+    account_id = int(account.id or 0)
+    # 一号一身份：这个号的 uuid/device_id/user_id 跟着它走，全池各不相同
+    ident = minimax_identity.ensure(session, account)
+
+    today = _today_row(client.signin_status(token, realm, account_id=account_id,
+                                            identity=ident))
+    if today is None:
+        return {"ok": True, "state": "skip", "reason": "今日不在签到周期"}
+    if int(today.get("status") or 0) == 3:
+        return {"ok": True, "state": "already", "points": today.get("points")}
+
+    result = client.signin_claim(token, realm, account_id=account_id,
+                                 identity=ident)
+    after = _today_row(result.get("panel") or {})
+    if after is None:
+        after = _today_row(client.signin_status(token, realm, account_id=account_id,
+                                                identity=ident))
+    claimed = int((after or {}).get("status") or 0) == 3
+    points = result.get("points") or (after or {}).get("points")
+    return {"ok": claimed,
+            "state": "claimed" if claimed else "unconfirmed",
+            "points": points,
+            "claim_id": result.get("claim_id"),
+            "reason": "" if claimed else "上游未确认领取（panel 今日仍非已领）"}
+
+
 def _run_checkin(db: Session, schedule=None) -> dict:
-    """每日签到（全部 active 账号；已签过的上游返回 claim_result 幂等）。"""
-    from admin.db import SessionLocal
+    """每日签到（全部 active 账号）。"""
     from admin.platform.shared import run_account_batch
 
     rows = minimax_accounts.accounts_for(db)
@@ -29,36 +81,24 @@ def _run_checkin(db: Session, schedule=None) -> dict:
         return {"ok": True, "checked": 0, "claimed": 0,
                 "summary": "没有 active 的 MiniMax 账号"}
 
-    summary = {"claimed": 0, "already": 0, "failed": 0}
-
     def worker(session: Session, account) -> dict:
-        data = minimax_accounts.ensure_token(session, account)
-        token = minimax_accounts.token_of(data)
-        realm = minimax_accounts.realm_of(account)
-        status = client.signin_status(token, realm,
-                                      account_id=int(account.id or 0))
-        days = status.get("days") if isinstance(status.get("days"), list) else []
-        today = next((d for d in days
-                      if isinstance(d, dict) and d.get("is_today")), None)
-        if today is None:
-            summary["already"] += 1
-            return {"ok": True, "skipped": "今日不在签到周期"}
-        if int(today.get("status") or 0) != 3:
-            # 3=今日可签；4/其它=已签或不可签
-            summary["already"] += 1
-            return {"ok": True, "skipped": "今日已签或不可签"}
-        result = client.signin_claim(token, realm,
-                                     account_id=int(account.id or 0))
-        points = result.get("points")
-        summary["claimed"] += 1
-        logger.info("MiniMax 账号 %s 签到成功 +%s 积分", account.id, points)
-        return {"ok": True, "points": points}
+        item = _checkin_one(session, account)
+        if item.get("state") == "claimed":
+            logger.info("MiniMax 账号 %s 签到成功 +%s 积分",
+                        account.id, item.get("points"))
+        return item
 
-    run_account_batch(ids, worker, label="minimax-checkin")
-    return {"ok": summary["failed"] == 0, "checked": len(ids),
-            "claimed": summary["claimed"], "already": summary["already"],
-            "summary": "签到 %d · 已签/跳过 %d" % (summary["claimed"],
-                                                  summary["already"])}
+    results = run_account_batch(ids, worker, label="minimax-checkin")
+    claimed = sum(1 for row in results if row.get("state") == "claimed")
+    already = sum(1 for row in results
+                  if row.get("state") in ("already", "skip"))
+    failed = len(results) - claimed - already
+    return {"ok": failed == 0, "checked": len(ids),
+            "claimed": claimed, "already": already, "failed": failed,
+            "points": sum(int(row.get("points") or 0) for row in results
+                          if row.get("state") == "claimed"),
+            "summary": "签到 %d · 已签/跳过 %d · 失败 %d"
+                       % (claimed, already, failed)}
 
 
 def _run_keepalive(db: Session, schedule=None) -> dict:
@@ -185,6 +225,30 @@ class MinimaxAccountOps:
 
     def checkin(self, db: Session) -> dict:
         return _run_checkin(db)
+
+    def checkin_account(self, db: Session, account) -> dict:
+        """单账号签到（后台「对这个号签到一次」的通用入口）。
+
+        契约在 `admin/routers/accounts.py::_platform_checkin_account`：
+        平台声明本方法后，`POST /api/accounts/{id}/task {"task":"checkin"}`
+        就按账号分派，不再回落「该平台没有单账号签到入口」。
+        """
+        try:
+            item = _checkin_one(db, account)
+        except Exception as exc:  # noqa: BLE001 - 单号失败要给结构，不要 500
+            return {"ok": False, "supported": True,
+                    "reason": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+        state = str(item.get("state") or "")
+        points = item.get("points")
+        shown = {"already": "今天已经签过",
+                 "skip": item.get("reason") or "今日不在签到周期",
+                 "claimed": "签到成功 +%s 积分" % (points or 0),
+                 "unconfirmed": item.get("reason") or "上游未确认领取",
+                 }.get(state, "签到完成")
+        return {"ok": bool(item.get("ok")), "supported": True,
+                "state": state, "points": points,
+                "reason": item.get("reason") or "",
+                "summary": shown}
 
     def credits(self, db: Session) -> dict:
         return minimax_accounts.summarize(db)

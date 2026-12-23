@@ -166,19 +166,21 @@ def checkin_one(account_id: int, _: bool = Depends(require_admin),
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     try:
-        data = minimax_accounts.ensure_token(db, account)
-        token = minimax_accounts.token_of(data)
-        realm = minimax_accounts.realm_of(account)
-        result = client.signin_claim(token, realm,
-                                     account_id=int(account.id or 0))
+        from admin.platform.minimax.platform_gateway import MinimaxAccountOps
+
+        item = MinimaxAccountOps().checkin_account(db, account)
     except client.UpstreamError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
-    return {"ok": True, "points": result.get("points"),
-            "claim_result": result.get("claim_result")}
+    return {"ok": bool(item.get("ok")), "state": item.get("state"),
+            "points": item.get("points"),
+            "summary": item.get("summary"),
+            "reason": item.get("reason") or ""}
 
 
 @router.get("/checkin/status")
 def checkin_status(_: bool = Depends(require_admin), db=Depends(get_db)):
+    from admin.platform.minimax.core import identity as minimax_identity
+
     rows = [row for row in minimax_accounts.accounts_for(db)
             if row.status == "active"]
     if not rows:
@@ -190,13 +192,17 @@ def checkin_status(_: bool = Depends(require_admin), db=Depends(get_db)):
             status = client.signin_status(
                 minimax_accounts.token_of(data),
                 minimax_accounts.realm_of(row),
-                account_id=int(row.id or 0))
+                account_id=int(row.id or 0),
+                identity=minimax_identity.ensure(db, row))
             days = status.get("days") if isinstance(status.get("days"), list) else []
             today = next((d for d in days
                           if isinstance(d, dict) and d.get("is_today")), {})
             items.append({"account_id": row.id, "name": row.name,
                           "today_status": today.get("status"),
-                          "claimable": today.get("status") == 3,
+                          # 上游这个字段只有 2=可领 / 3=已领 两种实际取值，
+                          # 且 claim 之后**仍然是 2** —— 拿它当「可签」判据
+                          # 会永远 skip（2026-12-23 实测，见 core/device.py）
+                          "claimable": today.get("status") != 3,
                           "points": today.get("points")})
         except client.UpstreamError as exc:
             items.append({"account_id": row.id, "name": row.name,
@@ -339,6 +345,8 @@ def overview(_: bool = Depends(require_admin), db=Depends(get_db)):
 def checkin_all(realm: str = "", _: bool = Depends(require_admin),
                 db=Depends(get_db)):
     """批量签到（前端「签到」按钮）：返回与其它平台同形的 {summary, items}。"""
+    from admin.platform.minimax.platform_gateway import _checkin_one
+
     rows = [row for row in minimax_accounts.accounts_for(db, realm)
             if row.status == "active"]
     items = []
@@ -347,28 +355,25 @@ def checkin_all(realm: str = "", _: bool = Depends(require_admin),
     for row in rows[:50]:
         label = row.name or ("#" + str(row.id))
         try:
-            data = minimax_accounts.ensure_token(db, row)
-            token = minimax_accounts.token_of(data)
-            acct_realm = minimax_accounts.realm_of(row)
-            status = client.signin_status(token, acct_realm,
-                                          account_id=int(row.id or 0))
-            days = status.get("days") if isinstance(status.get("days"), list) else []
-            today = next((d for d in days
-                          if isinstance(d, dict) and d.get("is_today")), {})
-            if int(today.get("status") or 0) != 3:
-                already += 1
-                items.append({"account": label, "already_processed": True,
-                              "current_balance": row.balance_remain,
-                              "daily_balance": 0})
-                continue
-            result = client.signin_claim(token, acct_realm,
-                                         account_id=int(row.id or 0))
+            # 判据与定时任务共用一套（status→claim→panel 复核），
+            # 别在这里另写一份 `status != 3 = 已签` 的分支
+            item = _checkin_one(db, row)
+        except client.UpstreamError as exc:
+            failed.append({"account": label, "error": exc.message})
+            continue
+        if item.get("state") == "claimed":
             claimed += 1
             items.append({"account": label, "already_processed": False,
                           "current_balance": row.balance_remain,
-                          "daily_balance": result.get("points") or 0})
-        except client.UpstreamError as exc:
-            failed.append({"account": label, "error": exc.message})
+                          "daily_balance": item.get("points") or 0})
+        elif item.get("state") in ("already", "skip"):
+            already += 1
+            items.append({"account": label, "already_processed": True,
+                          "current_balance": row.balance_remain,
+                          "daily_balance": 0})
+        else:
+            failed.append({"account": label,
+                           "error": item.get("reason") or "上游未确认领取"})
     summary = "签到 %d · 已签 %d · 失败 %d（共 %d 号）" % (
         claimed, already, len(failed), len(rows))
     return {"platform": PUBLIC, "ok": not failed, "claimed": claimed,

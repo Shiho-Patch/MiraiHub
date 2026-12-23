@@ -125,9 +125,11 @@ def _error_from_anthropic(resp: httpx.Response, tag: str) -> UpstreamError:
 
 def request_json(method: str, url: str, *, token: str, realm: str = "cn",
                  json_body=None, params=None, account_id=None,
-                 context: str = ""):
+                 context: str = "", extra_headers: dict | None = None):
     """非流式 JSON 请求（agent 域，Bearer）。成功返回解析后的 JSON。"""
     headers = auth_headers(token, realm)
+    if extra_headers:
+        headers.update(extra_headers)
     if json_body is not None:
         headers["Content-Type"] = "application/json"
     tag = "minimax#%s" % (account_id if account_id is not None else "-")
@@ -253,26 +255,75 @@ def fetch_credit_details(token: str, realm: str = "cn", account_id=None) -> dict
             "expire_at_ms": nearest_expire, "details": details}
 
 
-def signin_status(token: str, realm: str = "cn", account_id=None) -> dict:
+_ORIGIN = "https://agent.minimax.cn"
+
+
+def _signin_headers(realm: str = "cn") -> dict:
+    """签到接口的浏览器侧公共头（Origin/Referer 缺一上游就只回空壳）。"""
+    base = endpoints.agent_base(realm)
+    return {
+        "Accept": "application/json, text/plain, */*",
+        "Origin": base,
+        "Referer": base + "/",
+    }
+
+
+def _signin_data(payload) -> dict:
+    """签到响应统一取 `data` 层（上游外面还包了 base_resp）。
+
+    这一层不解包，调用方 `status.get("days")` 永远是 None —— 2026-12-23
+    实测的「签到永远 skip」就死在这里。
+    """
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return data
+    return payload
+
+
+def signin_status(token: str, realm: str = "cn", account_id=None,
+                  identity: dict | None = None) -> dict:
     """GET signin/status → {days:[{day_no,points,status,is_today}], scene}。
 
-    status 语义（官方 i18n）：1=未到 2=不可签 3=今日可签 4=已签。
+    `status` 语义（官方客户端实证，2026-12-23）：
+      1 = 未到（未来天数）
+      2 = 今日可领（未领 / 漏签）
+      3 = 今日已领
+    注意：这个字段**不随 claim 更新**（claim 后 status 接口仍回 2），
+    已领的权威信号是 claim 响应里的 `panel.days[].status == 3`。
+
+    `identity` 是本账号的设备身份（`core/identity.py`）；多号池必须传，否则
+    全池共用同一串 uuid/device_id/user_id（见 core/device.py 顶部注释）。
     """
+    from admin.platform.minimax.core import device
+
     data = request_json("GET", agent_base(realm) + endpoints.SIGNIN_STATUS_PATH,
                         token=token, realm=realm, account_id=account_id,
-                        params={"timezone_id": endpoints.conf_of(realm)["timezone_id"]},
+                        params=device.signin_query(realm, identity=identity),
+                        extra_headers=_signin_headers(realm),
                         context="签到状态")
-    return data if isinstance(data, dict) else {}
+    return _signin_data(data)
 
 
-def signin_claim(token: str, realm: str = "cn", account_id=None) -> dict:
-    """POST signin/claim → {claim_id, claim_result, points, panel}。"""
+def signin_claim(token: str, realm: str = "cn", account_id=None,
+                 identity: dict | None = None) -> dict:
+    """POST signin/claim → {claim_id, claim_result, points, panel}。
+
+    必须带 `device.signin_query()` 那套参数：只带 timezone_id 时上游回
+    200 + `claim_result=1` 的**空壳成功**，但积分明细零新增（实测）。
+
+    `identity` 同 `signin_status`：一号一身份，别让整池共用一个设备号。
+    """
+    from admin.platform.minimax.core import device
+
     data = request_json("POST", agent_base(realm) + endpoints.SIGNIN_CLAIM_PATH,
                         token=token, realm=realm, json_body={},
                         account_id=account_id,
-                        params={"timezone_id": endpoints.conf_of(realm)["timezone_id"]},
+                        params=device.signin_query(realm, identity=identity),
+                        extra_headers=_signin_headers(realm),
                         context="每日签到")
-    return data if isinstance(data, dict) else {}
+    return _signin_data(data)
 
 
 # ---------------------------------------------------------------------------

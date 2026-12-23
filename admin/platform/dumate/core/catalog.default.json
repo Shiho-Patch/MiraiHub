@@ -1,0 +1,686 @@
+{
+  "_comment": "百度搭子（DuMate）内置模型目录，33 个对话入口 —— 由 dumate2api v2.4.0 (commit 105b504, 2026-12-22 release, MIT) 的 src/dumate-catalog.default.json 原样复制而来，models 段未做任何改写。上游模型网关 GET /gateway/apis/v1/models 在 recon 当天（2026-12-23）返回同一份清单。excluded=23 是被排除的 embedding / reranker / ocr / llm-mock / dumate-image* / tmp*- / model-*(除 model-text) 条目数。字段：limit.context 上下文、limit.output 输出上限（客户端展示值，与上游真值可能不同；实测值优先，见 catalog.MODEL_CAPS）。",
+  "_source": "https://github.com/dumate2api/dumate2api src/dumate-catalog.default.json @ v2.4.0",
+  "_license": "MIT (dumate2api v2.4.0)",
+  "_asOf": "2026-12-07",
+  "_reconAt": "2026-12-23",
+  "schema": 1,
+  "models": {
+    "deepseek-v4-flash-0731": {
+      "id": "deepseek-v4-flash-0731",
+      "name": "deepseek-v4-flash-0731",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "deepseek-v4-pro": {
+      "id": "deepseek-v4-pro",
+      "name": "deepseek-v4-pro",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "deepseek-v41-flash": {
+      "id": "deepseek-v41-flash",
+      "name": "deepseek-v41-flash",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/mm.L0": {
+      "id": "dm-auto-model/mm.L0",
+      "name": "dm-auto-model/mm.L0",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/mm.L1": {
+      "id": "dm-auto-model/mm.L1",
+      "name": "dm-auto-model/mm.L1",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/mm.L2": {
+      "id": "dm-auto-model/mm.L2",
+      "name": "dm-auto-model/mm.L2",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/text.L0": {
+      "id": "dm-auto-model/text.L0",
+      "name": "dm-auto-model/text.L0",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/text.L1": {
+      "id": "dm-auto-model/text.L1",
+      "name": "dm-auto-model/text.L1",
+      "limit": {
+        "context": 1048576,
+        "output": 1048576
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {
+          "default": true
+        },
+        "medium": {},
+        "high": {}
+      },
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "dm-auto-model/text.L2": {
+      "id": "dm-auto-model/text.L2",
+      "name": "dm-auto-model/text.L2",
+      "limit": {
+        "context": 983000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "doubao-seed-2-0-pro": {
+      "id": "doubao-seed-2-0-pro",
+      "name": "doubao-seed-2-0-pro",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "doubao-seed-2-1-lite": {
+      "id": "doubao-seed-2-1-lite",
+      "name": "doubao-seed-2-1-lite",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "ernie-4.5-turbo-vl-32k": {
+      "id": "ernie-4.5-turbo-vl-32k",
+      "name": "ernie-4.5-turbo-vl-32k",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "ernie-v55-flash-preview": {
+      "id": "ernie-v55-flash-preview",
+      "name": "ernie-v55-flash-preview",
+      "limit": {
+        "context": 1024000,
+        "output": 1024000
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {},
+        "medium": {
+          "default": true
+        },
+        "high": {}
+      },
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "glm-53": {
+      "id": "glm-53",
+      "name": "glm-53",
+      "limit": {
+        "context": 1000000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {},
+        "medium": {
+          "default": true
+        },
+        "high": {}
+      },
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "glm-53-flash": {
+      "id": "glm-53-flash",
+      "name": "glm-53-flash",
+      "limit": {
+        "context": 1000000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {},
+        "medium": {
+          "default": true
+        },
+        "high": {}
+      },
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "glm-54": {
+      "id": "glm-54",
+      "name": "glm-54",
+      "limit": {
+        "context": 1000000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {},
+        "medium": {
+          "default": true
+        },
+        "high": {}
+      },
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-5-6-sol": {
+      "id": "gpt-5-6-sol",
+      "name": "gpt-5-6-sol",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-5-6-terra": {
+      "id": "gpt-5-6-terra",
+      "name": "gpt-5-6-terra",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-6-1-sol": {
+      "id": "gpt-6-1-sol",
+      "name": "gpt-6-1-sol",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-6-2-astra": {
+      "id": "gpt-6-2-astra",
+      "name": "gpt-6-2-astra",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-6-astra": {
+      "id": "gpt-6-astra",
+      "name": "gpt-6-astra",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "gpt-6-sol": {
+      "id": "gpt-6-sol",
+      "name": "gpt-6-sol",
+      "limit": {
+        "context": 1050000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "kimi-k3": {
+      "id": "kimi-k3",
+      "name": "kimi-k3",
+      "limit": {
+        "context": 1048576,
+        "output": 1048576
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "kimi-k31": {
+      "id": "kimi-k31",
+      "name": "kimi-k31",
+      "limit": {
+        "context": 1048576,
+        "output": 1048576
+      },
+      "tool_call": true,
+      "reasoning": true,
+      "variants": {
+        "low": {
+          "default": true
+        },
+        "medium": {},
+        "high": {}
+      },
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "minimax-m4": {
+      "id": "minimax-m4",
+      "name": "minimax-m4",
+      "limit": {
+        "context": 1000000,
+        "output": 256000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "model-text": {
+      "id": "model-text",
+      "name": "model-text",
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen2.5-vl-32b-instruct": {
+      "id": "qwen2.5-vl-32b-instruct",
+      "name": "qwen2.5-vl-32b-instruct",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen3.5-27b": {
+      "id": "qwen3.5-27b",
+      "name": "qwen3.5-27b",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen3.5-35b-a3b": {
+      "id": "qwen3.5-35b-a3b",
+      "name": "qwen3.5-35b-a3b",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen3.5-397b-a17b": {
+      "id": "qwen3.5-397b-a17b",
+      "name": "qwen3.5-397b-a17b",
+      "limit": {
+        "context": 200000,
+        "output": 32000
+      },
+      "tool_call": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen3.8-max": {
+      "id": "qwen3.8-max",
+      "name": "qwen3.8-max",
+      "limit": {
+        "context": 983000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen38-flash": {
+      "id": "qwen38-flash",
+      "name": "qwen38-flash",
+      "limit": {
+        "context": 983000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "qwen4-max": {
+      "id": "qwen4-max",
+      "name": "qwen4-max",
+      "limit": {
+        "context": 983000,
+        "output": 128000
+      },
+      "tool_call": true,
+      "attachment": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    }
+  },
+  "excluded": 23,
+  "asOf": "2026-12-07"
+}

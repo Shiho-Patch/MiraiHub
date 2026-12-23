@@ -2241,6 +2241,85 @@ def reset_risk_backoff() -> None:
         _RISK_STATE["at"] = 0.0
         _RISK_STATE["until"] = 0.0
         _RISK_STATE["hits"] = 0.0
+    with _RISK_ACC_LOCK:
+        _RISK_ACC_STATE.clear()
+
+
+# ---------------------------------------------------------------------------
+# 单账号风控熔断：不是每个号都能被同一套判据保护
+# ---------------------------------------------------------------------------
+#
+# 2026-12-23 线上形态（acc=542）：
+#
+#     08:40 起该号 100% 回 4100404，最小请求（msgs=2 / 227 字节）也一样；
+#     同期另一个号 1160 次全 200，同代码、同出口、同 UA。
+#
+# 也就是说 4100404 有两种成因，PR #67 只按「请求级」处置了其中一种：
+#
+#   · **请求级**：这条 body 撞了上游内容黑名单 —— 换号没用，不能冷却账号；
+#   · **账号级**：这个号（openid / 它派生出的设备串）被上游单独记账 ——
+#     换号有用，而且必须换，否则这个号会一直吃 `min()` 排序的头名。
+#
+# 平台级退避（`note_risk_control`）解决不了第二种：一个坏号也能源源不断把
+# 整站拖进 10 秒窗口，好号跟着一起被挡。所以这里补一层**按账号**的熔断：
+# 同一个号在窗口内连续撞满阈值才给它打冷却，选号随即跳过它 ——
+# **不换号、不重放同一份 body**（PR #67 的约束原样保留），只是让**下一次**
+# 请求不再选它。
+#
+#: 单账号连续命中多少次才摘号（默认 3）。
+#: 取 3 而不是 5：平台级阈值 5 是「整段出口被风控」，这里要抢在它之前止血。
+RISK_ACC_STREAK_ENV = "MIRAIHUB_MARVIS_RISK_ACCOUNT_STREAK"
+RISK_ACC_STREAK = 3
+
+#: 摘号时长（秒），默认 300。可用 `MIRAIHUB_MARVIS_RISK_ACCOUNT_COOL_SECONDS` 覆盖。
+RISK_ACC_COOL_ENV = "MIRAIHUB_MARVIS_RISK_ACCOUNT_COOL_SECONDS"
+RISK_ACC_COOL_SECONDS = 300
+
+#: 单账号连击状态：`account_id -> (最近一次命中 monotonic, 连击数)`。
+#: 与平台级状态同一把锁语义（工作线程里没有事件循环，要的是线程间互斥）。
+_RISK_ACC_LOCK = threading.Lock()
+_RISK_ACC_STATE: dict[int, tuple[float, float]] = {}
+
+
+def note_risk_control_for_account(account_id: int) -> int:
+    """记一次**该账号**的 4100404，返回应打的账号冷却秒数（0 = 不打）。
+
+    与 `note_risk_control()` 的分工：
+
+      · 那里判「整段出口被风控」，触发后**所有**流量被挡；
+      · 这里判「这个号自己在成串失败」，只把**这一个号**摘掉。
+
+    窗口复用 `_risk_hit_window()`：窗口内没有新命中，连击自然过期归零，
+    与平台级「连续」的定义保持一致。**绝不抛**。
+    """
+    streak_max = _env_positive_int(RISK_ACC_STREAK_ENV, RISK_ACC_STREAK)
+    cool = _env_positive_int(RISK_ACC_COOL_ENV, RISK_ACC_COOL_SECONDS)
+    now = time.monotonic()
+    window = _risk_hit_window()
+    key = int(account_id or 0)
+    with _RISK_ACC_LOCK:
+        last, streak = _RISK_ACC_STATE.get(key, (0.0, 0.0))
+        if now - float(last or 0.0) > window:
+            streak = 0.0
+        streak = float(streak or 0.0) + 1.0
+        _RISK_ACC_STATE[key] = (now, streak)
+        return cool if streak >= streak_max else 0
+
+
+def clear_risk_control_for_account(account_id: int) -> None:
+    """上游对这个号成功一次 ⇒ 连击归零（与 `clear_risk_hits()` 同一语义）。"""
+    with _RISK_ACC_LOCK:
+        _RISK_ACC_STATE.pop(int(account_id or 0), None)
+
+
+def risk_control_streak(account_id: int) -> int:
+    """该账号窗口内的连续命中次数（只读，绝不抛）。"""
+    now = time.monotonic()
+    with _RISK_ACC_LOCK:
+        last, streak = _RISK_ACC_STATE.get(int(account_id or 0), (0.0, 0.0))
+        if now - float(last or 0.0) > _risk_hit_window():
+            return 0
+        return int(streak or 0)
 
 
 def _risk_control_rejected(detail: str = "") -> shared.PlatformRejected:
@@ -2669,6 +2748,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                             data, realm, body, account_id=int(account.id or 0),
                             **extra)
                         clear_risk_hits()
+                        clear_risk_control_for_account(int(account.id or 0))
                         # 拿到流就算这个 (账号 × 模型) 已经出字：额度隔离立刻作废。
                         _clear_model_quota_tight(db, account, model)
                         # 流式同样要建立会话亲和：上游已经接下这次请求（拿到
@@ -2688,6 +2768,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 成功一次就把 4100404 的「连续」计数清零：阈值判的是**连续**
                     # 成串，不是历史累计（否则一天里零散撞 5 次也会锁一次平台）。
                     clear_risk_hits()
+                    # 单账号连击同理：这个号刚刚成功，它就不是坏号。
+                    clear_risk_control_for_account(int(account.id or 0))
                     # 额度隔离同理：这条 (账号 × 模型) 刚刚拿到了 200，
                     # 说明预算够用 —— 上游没有冷却，本地这份也不该留着。
                     _clear_model_quota_tight(db, account, model)
@@ -2898,29 +2980,38 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     "Marvis 参数被上游拒绝且无可降级字段 | acc=%s | %s",
                     account.id, (exc.detail or exc.message or "")[:300])
                 break
-            # 设备 / 内容风控（4100404）：**请求级失败，不冷却账号、不换号**。
+            # 设备 / 内容风控（4100404）：**这一条请求失败，不换号**。
             #
             # 以前这里给当前号打 60 秒冷却（更早是 600 秒）并换号重试：同一份 body
             # 在 1 秒内被重放给另外几个号 —— 那正是风控引擎最敏感的「同源短时重放」
             # 特征，几个号一起吃冷却，选号随即返回空，网关自己把请求挡在门外
             # （2026-11-17 用户实测：09:23 撞完，09:24 起全 503）。
             #
-            # 换号 100% 无效：风控判的是这条请求 / 这个出口，不是账号。
-            # 所以这里只记一次审计（`cool_seconds=0`，不打冷却），然后：
-            #   · 未撞满阈值 → 本次请求按「这一条被拦」报给客户端（503）；
-            #   · 撞满阈值   → 开平台级退避窗口，之后的请求在 `_attempt` 入口就拒。
+            # 单次命中换号仍然无效（判的是这条请求 / 这个出口），所以：
+            #   · 本次请求一律 503，不重放、不 exclude；
+            #   · **单账号**连击撞满 `RISK_ACC_STREAK` → 摘这个号
+            #     `RISK_ACC_COOL_SECONDS`（2026-12-23 acc=542 的形态：
+            #     一个坏号被 `min()` 排序反复选中，5 连击把全站拖进退避窗口）；
+            #   · **平台**连击撞满阈值 → 开平台级退避，之后的请求在入口就拒。
             if exc.kind == "risk_control":
-                # 记一次**审计**（`cool_seconds=0`，不打冷却）。
+                # 先算**单账号**连击：撞满阈值就把这个号摘掉。
                 #
-                # ⚠ 这里容易误读成「又给账号记账了」：`cool_seconds=0` 只表示
-                #   「不加冷却窗口」，note_failure 本身仍会留痕（`last_err_msg`
-                #   / 哨兵事件），排查时要能看出「这个号撞过风控」。
-                #   PR #67 原文就是这么写的，test_marvis_risk_backoff 也钉了
-                #   这条（`note_calls[0]["cool_seconds"] == 0`）。
+                # ⚠ 这里仍然**不换号、不重放 body**（PR #67 的约束）：
+                #   `cool_seconds` 只影响**下一次**请求的选号，不影响这一条。
+                #   未撞满阈值时它是 0 —— 单次命中依旧只让这一条请求失败，
+                #   `test_marvis_risk_backoff` 钉的那条断言原样成立。
+                acc_cool = note_risk_control_for_account(int(account.id or 0))
+                if acc_cool:
+                    logger.warning(
+                        "Marvis 风控单号连击 %d/%d 次（acc=%s）：摘号 %.0fs，"
+                        "后续选号将跳过它",
+                        risk_control_streak(account.id),
+                        _env_positive_int(RISK_ACC_STREAK_ENV, RISK_ACC_STREAK),
+                        account.id, acc_cool)
                 shared.note_failure(
                     db, account, kind=exc.kind, detail=exc.detail or exc.message,
                     status=exc.status, model=model, public_platform=PUBLIC,
-                    cool_seconds=0)
+                    cool_seconds=acc_cool)
                 backoff = note_risk_control()
                 hits = risk_hits()
                 if backoff > 0:

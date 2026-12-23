@@ -460,3 +460,5 @@ verificationmarvis-*/
 _dsh-oom/
 _tmp/
 wb-runtime-check-*/
+!tests/test_dumate_offline.py
+!tests/test_qwenwork_offline.py

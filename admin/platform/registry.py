@@ -180,6 +180,15 @@ _ALIASES = {
     "traeintl": "trae-intl",
     "trae-intl": "trae-intl",
     "trae_intl": "trae-intl",
+    # 百度搭子（DuMate）：三种常见叫法都指向同一个落库平台
+    "dumate": "dumate",
+    "baidu-dumate": "dumate",
+    "搭子": "dumate",
+    # 千问办公（QwenWork）：`qwen` 不登记 —— 那是模型族名，不是平台名
+    "qwenwork": "qwenwork",
+    "qwen-work": "qwenwork",
+    "qianwen": "qwenwork",
+    "千问办公": "qwenwork",
 }
 
 

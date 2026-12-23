@@ -257,6 +257,71 @@ FLOWS: dict[str, dict[str, Any]] = {
             "body": {"code": "form.value"},
         },
     },
+    # ---------------------------------------------------------------- 千问办公
+    # ---------------------------------------------------------------- 百度搭子
+    # 手机号 + 短信验证码（百度 passport `regphonesend` / `login`）。
+    # 登录成功后由 BCE 单点下发 `bce-*` cookie，网关再用它换 app token ——
+    # 与「粘贴 cookie」是同一条链路的两种入口，所以不再算 paste-only。
+    "dumate": {
+        "kind": "phone",
+        "send": {"path": "/api/dumate/auth/send",
+                 "body": {"phone": "form.phone"}},
+        "verify": {"path": "/api/dumate/auth/login",
+                   "body": {"phone": "form.phone", "code": "form.code"}},
+        # 服务器发码要百度 wasm 签名（实测只能靠浏览器），所以再给一条
+        # 「浏览器登录」：起一个隔离窗口，用户在里面登录，我们抓 cookie。
+        "begin": {"path": "/api/dumate/auth/browser/start"},
+        "poll": {"path": "/api/dumate/auth/browser/poll",
+                 "query": {"session_id": "session.session_id|auth_id|id"}},
+        "cancel": {"path": "/api/dumate/auth/browser/cancel",
+                   "body": {"session_id": "session.session_id"}},
+    },
+    # 千问办公（2026-12-23 晚定稿）：**不再有任何会弹浏览器的入口**。
+    #
+    # 三条历史链路全部证伪：
+    #   · 设备授权页 `/device/selectAccounts` —— 网关对任何 query 回
+    #     `400 INVALID_DEVICE_FLOW`；`device_code` grant 客户也没开
+    #     （`Client does not have the …device_code grant`）。
+    #   · 服务端直连手机号 `/auth/qr-login/transactions` —— 上游要浏览器侧
+    #     阿里 umid 风控令牌，服务端拼不出来（`invalid QR login request`）。
+    #   · 浏览器接力 —— 能通，但要弹窗口，不是「免浏览器」，已从控制台撤掉。
+    #
+    # 现在两条**都不弹浏览器**的路：
+    #
+    # ① 授权链接 + 回调（`begin`/`poll` 不参与，用 `begin` 只发链接）：
+    #    `POST /api/qwenwork/auth/oauth/start`   → 返回一条授权链接（服务端不起浏览器）
+    #    用户在**自己**的浏览器/手机里打开、手机号登录
+    #    `POST /api/qwenwork/auth/oauth/callback` → 把回调地址/`code` 交回来换票
+    #    （`redirect_uri` 是入参：Hydra 只认客户端注册值，默认 `qwenwork-cn://`）
+    #
+    # ② 客户端授权导入（纯协议、可续期）：
+    #    `POST /api/qwenwork/auth/client/import`
+    #    读本机官方客户端登录态（DPAPI + OSCrypt 解 `auth-v2.dat`），
+    #    取 `ory_rt_…` refresh token；过期后网关用 `/auth/oauth/token` 续期
+    #    （实测 200 且 RT 轮换，续期后自动写回客户端，客户端不掉线）。
+    #
+    # ③ 设备授权（官方链接 + 轮询）—— 2026-12-23 深夜打通：
+    #    `POST /api/qwenwork/auth/start` 生成链接（**不弹浏览器**，回执带
+    #    `opened:true`，前端只渲染链接，用户自己点）；
+    #    `GET /api/qwenwork/auth/poll?auth_id=` 轮询取票，拿到即入库。
+    #    关键三点（之前 400 的全部原因）：UA 必须是 `QwenWork/2.1.0`、
+    #    全套 `X-QwenWork-*` 头、`nonce`/`machine_id` 是 UUID；链接一次性，
+    #    服务端不能预检（会 409 REPLAYED）。
+    "qwenwork": {
+        "kind": "browser",
+        "begin": {"path": "/api/qwenwork/auth/start"},
+        "poll": {
+            "path": "/api/qwenwork/auth/poll",
+            "query": {"auth_id": "session.auth_id|id"},
+        },
+        "cancel": {"path": "/api/qwenwork/auth/cancel",
+                   "body": {"auth_id": "session.auth_id"}},
+        "fallback": {
+            "kind": "callback",
+            "path": "/api/qwenwork/auth/oauth/start",
+            "body": {},
+        },
+    },
 }
 
 

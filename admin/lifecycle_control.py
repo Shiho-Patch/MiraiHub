@@ -1023,12 +1023,38 @@ class WorkerControlServer:
             except OSError:
                 pass
         self._address = control_address(self.control_dir)
-        self._listener = Listener(self._address, family=control_family(), backlog=16,
-                                  authkey=self.authkey)
+        # 端点名由控制目录派生，同部署同端口是**固定**的。上一任刚退出、
+        # 管道还没释放时，这里会抛 `PermissionError: [WinError 5] 拒绝访问`
+        # （CreateNamedPipe 拿不到同名管道），启动直接失败、服务当场消失。
+        # 这个窗口只有几百毫秒到几秒，等它释放比换名字安全 —— 换名字会让
+        # 客户端（owner.json 里存着旧地址）连不上。
+        self._listener = self._listen_with_retry()
         if os.name != "nt":
             _secure_socket(self.control_dir / SOCKET_NAME)
         self._start_pool()
         self._thread = self._start_acceptor()
+
+    def _listen_with_retry(self, attempts: int = 24, delay: float = 0.5):
+        """建监听端点；同名管道暂时被占用就等一会儿再试。
+
+        只在 `WinError 5 / EADDRINUSE` 这类「地址已占用」上重试，其它错误立刻
+        抛出：把真正的配置问题拖成 12 秒静默等待，比直接报错难查得多。
+        """
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                return Listener(self._address, family=control_family(),
+                                backlog=16, authkey=self.authkey)
+            except (PermissionError, OSError) as exc:
+                code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+                if attempt == 0:
+                    logger.warning("控制端点上一次占用未释放（%s）：等待重试", exc)
+                last_error = exc
+                # 5 = ERROR_ACCESS_DENIED，48/98 = 地址已在使用
+                if code not in (5, 48, 98) and code is not None:
+                    raise
+                time.sleep(delay)
+        raise last_error or OSError("control endpoint unavailable")
 
     def _start_pool(self) -> None:
         """在建 acceptor 之前把控制线程池拉满。

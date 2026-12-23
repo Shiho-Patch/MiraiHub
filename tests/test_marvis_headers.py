@@ -6,7 +6,13 @@
     业务接口（`/v3/*`）才是 QC→1 / WX→2；
   * `Ual-Access-Requestid`：必须存在，且与 `Marvis-Response-ID` 同源；
   * `Ual-Access-MarvisExt`：键序与取值必须与真机抓包一致（reqScene=0、
-    osVersion=.29695、带 clientPlatform / clientPlatformVersion）。
+    osVersion 与 clientVersion / clientPlatformVersion 三个版本值、
+    带 clientPlatform / clientPlatformVersion）。
+
+2026-12-23：三个版本值按 magpie-marvis-2api v0.3.20 的官方 agent_chat 抓包
+重录（osVersion=.20348 / clientVersion=1.60.3800.870 /
+clientPlatformVersion=1.60.3800.108）。旧值 .29695 / 1.60.3400.x 比真机落后
+一个版本段；实测活号用新值照常 200，死号用新值仍 4100404（版本不解封）。
 
 测试里的账号字段与设备串全是占位值：openid / guid / token 用 `*-test`，
 设备串用 36 个 0，不含任何真实账号或真实设备身份。
@@ -127,12 +133,12 @@ class MarvisExtTests(PatchedTestCase):
 
     def test_values_match_capture(self):
         ext = self._ext()
-        self.assertEqual(ext["osVersion"], "Windows-10-10.0.29695")
+        self.assertEqual(ext["osVersion"], "Windows-10-10.0.20348")
         self.assertEqual(ext["reqScene"], 0)
         self.assertEqual(ext["taskType"], "user")
-        self.assertEqual(ext["clientVersion"], "1.60.3400.795")
+        self.assertEqual(ext["clientVersion"], "1.60.3800.870")
         self.assertEqual(ext["clientPlatform"], "Windows")
-        self.assertEqual(ext["clientPlatformVersion"], "1.60.3400.35")
+        self.assertEqual(ext["clientPlatformVersion"], "1.60.3800.108")
         self.assertIs(ext["isIoa"], False)
         self.assertEqual(ext["uskey"], IDENTITY["uskey"])
         self.assertEqual(ext["nonce"], IDENTITY["nonce"])
@@ -150,7 +156,7 @@ class MarvisExtTests(PatchedTestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             ext = self._ext()
         self.assertNotIn("qimei36", ext, "没配设备串时不要编一个值")
-        self.assertEqual(ext["osVersion"], "Windows-10-10.0.29695")
+        self.assertEqual(ext["osVersion"], "Windows-10-10.0.20348")
 
 
 if __name__ == "__main__":

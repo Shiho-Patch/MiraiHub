@@ -91,3 +91,10 @@ def install() -> None:
 
 
 install()
+
+
+def mount_routers() -> list:
+    """管理接口（框架按注册表统一挂载，见 `admin/platform/mount.py`）。"""
+    from admin.platform.wps_lingxi.routers import accounts
+
+    return [accounts.router]

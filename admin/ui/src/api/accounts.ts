@@ -884,6 +884,10 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
    * 点下去会拿到「需要令牌」的明确提示，所以能力位照开。 */
   quwork: { checkin: true },
   xingchi: { checkin: true },
+  /* 百度搭子：签到 = `points/loginBonus`（+500 积分，幂等：先读 hasIssued、
+   * POST 后严格回读正差额才算成功）。服务端 00:00 可能已经自动发过一次，
+   * 所以按钮照开，点下去会如实告诉「今日已发」。 */
+  dumate: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */
@@ -902,7 +906,7 @@ export interface AddAccountMode { key: 'phone' | 'authorize' | 'manual' | 'impor
 
 /** 「添加账号 ▾」的模式：来自平台能力声明（不支持的方式不出现）。 */
 export function addAccountModes(
-  spec: { id?: string; storage_platform?: string; auth_mode?: string; actions?: string[] } | null | undefined,
+  spec: { id?: string; storage_platform?: string; auth_mode?: string; actions?: string[]; auth_methods?: string[] } | null | undefined,
   translate?: Translate,
 ): AddAccountMode[] {
   const tr = translate ?? defaultTranslate
@@ -910,13 +914,18 @@ export function addAccountModes(
   const actions = Array.isArray(spec?.actions) ? spec!.actions! : []
   const authMode = String(spec?.auth_mode || '').toLowerCase()
   const modes: AddAccountMode[] = []
-  if (storage === 'workbuddy' || storage === 'codebuddy') {
+  /* 由后端 `auth_methods` 驱动（`admin/platform/auth_flows.method_keys`）：
+   * 有 send+verify 才给「手机号登录」，有 begin+poll 才给「授权登录」。
+   * 之前写死 `storage === 'workbuddy'` 的结果是**新平台的手机号登录永远不出现**
+   * （2026-12-23 用户反馈「授权方式也没加进来」）。 */
+  const declared = Array.isArray(spec?.auth_methods) ? spec!.auth_methods! : []
+  if (declared.includes('phone') || storage === 'workbuddy' || storage === 'codebuddy') {
     modes.push({ key: 'phone', label: tr('add.method.phone') })
   }
-  if (actions.includes('begin-auth') || authMode.includes('web')) {
+  if (declared.includes('authorize') || actions.includes('begin-auth') || authMode.includes('web')) {
     modes.push({ key: 'authorize', label: tr('add.method.authorize') })
   }
-  if (storage === 'workbuddy' || storage === 'codebuddy' || authMode.includes('manual')) {
+  if (declared.includes('manual') || storage === 'workbuddy' || storage === 'codebuddy' || authMode.includes('manual')) {
     modes.push({ key: 'manual', label: tr('add.method.manual') })
   }
   // 导入是所有平台都支持的入口（旧版「添加与迁移账号」区对所有平台都给了导入）。

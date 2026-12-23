@@ -100,3 +100,14 @@ def install() -> None:
 
 
 install()
+
+
+def mount_routers() -> list:
+    """管理接口（框架按注册表统一挂载，见 `admin/platform/mount.py`）。
+
+    `health` / `inflight` 由 `routers/accounts.py` 内部 `include_router` 带进来，
+    这里只声明入口，避免同一批路由挂两遍。
+    """
+    from admin.platform.xingchi.routers import accounts
+
+    return [accounts.router]

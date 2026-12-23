@@ -92,3 +92,22 @@ def install() -> list[PlatformSpec]:
 def spec(platform_id: str = CN_ID):
     from admin.platform.registry import get
     return get(platform_id)
+
+
+def mount_routers() -> list:
+    """管理接口（框架按注册表统一挂载，见 `admin/platform/mount.py`）。"""
+    from admin.platform.trae.routers import accounts
+
+    return [accounts.router]
+
+
+def root_routes() -> list:
+    """必须挂在**根路径**的回调。
+
+    `/authorize` 不能改前缀：上游对 `auth_callback_url` 做路径白名单校验，
+    自定义路径会直接 Login Failed（见 `admin/server.py` 里原来的注释）。
+    """
+    from admin.platform.trae.routers import accounts
+
+    return [{"path": "/authorize", "endpoint": accounts.device_callback,
+             "methods": ["GET"], "include_in_schema": False}]

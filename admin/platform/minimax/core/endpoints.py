@@ -76,10 +76,24 @@ def account_base(realm: str) -> str:
     return conf_of(realm)["account"]
 
 
+def client_ua() -> str:
+    """官方客户端 UA（版本号随本机 app.asar 走，读不到回落 3.1.24）。
+
+    签到接口按 UA + 公共 query 判定调用来源，写死的 `MiniMaxCode/3.1.6`
+    会让上游走「网页兜底」分支：返回 200 却不发积分（见 core/device.py）。
+    """
+    from admin.platform.minimax.core import device
+
+    version = device.desktop_version()
+    return ("MiniMaxAgent Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) MiniMax/%s "
+            "Chrome/148.0.7778.280 Safari/537.36" % version)
+
+
 def auth_headers(token: str, realm: str = "cn") -> dict:
     """上游统一请求头（Bearer OAuth access token）。"""
     return {
         "Authorization": "Bearer " + str(token or ""),
         "Accept": "application/json",
-        "User-Agent": "MiniMaxCode/3.1.6",
+        "User-Agent": client_ua(),
     }

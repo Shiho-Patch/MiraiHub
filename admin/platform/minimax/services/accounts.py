@@ -17,7 +17,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from admin.models import Account
-from admin.platform.minimax.core import client, endpoints, paths
+from admin.platform.minimax.core import client, endpoints, identity, paths
 from admin.platform.minimax.core.endpoints import normalize_region
 from admin.security import clean_display_name
 
@@ -71,6 +71,9 @@ def public_view(account: Account) -> dict:
         "expires_in_days": round((expires / 1000 - time.time()) / 86400, 1)
         if expires else None,
         "has_refresh": bool(refresh_token_of(data)),
+        # 一号一身份的可见面：面板/审计能直接看出两个号是不是共用一个设备号
+        "device_id": str(data.get("device_id") or ""),
+        "device_uuid": str(data.get("device_uuid") or ""),
         "last_sync_at": account.balance_synced_at.isoformat()
         if account.balance_synced_at else None,
         "created_at": account.created_at.isoformat()
@@ -146,6 +149,12 @@ def _upsert(db: Session, payload: dict) -> tuple[Account, bool]:
                               Account.id != existing.id).all())
         for dup in duplicates:
             db.delete(dup)
+    # 设备身份跟着账号走：重新导入 / 重新扫描不许把 uid 派生的 uuid/device_id
+    # 冲掉 —— 冲掉就等于这个号换了台机器，而约束是「一号一身份」。
+    previous = credentials_of(existing)
+    for key in identity.KEYS:
+        if previous.get(key) and not payload.get(key):
+            payload[key] = previous[key]
     existing.name = clean_display_name(
         str(payload.get("name") or existing.name or uid or "MiniMax Code"))
     existing.domain = realm
@@ -175,6 +184,9 @@ def record_from_token(record: dict) -> dict:
         "uid": str(record.get("uid") or ""),
         "name": str(record.get("name") or ""),
         "source": str(record.get("source") or "import"),
+        # 备份导出的身份原样带回来：同一账号换机器/换实例仍是同一个设备
+        "device_uuid": str(record.get("device_uuid") or ""),
+        "device_id": str(record.get("device_id") or ""),
     }
 
 

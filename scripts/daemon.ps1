@@ -306,7 +306,9 @@ function Start-ServiceProcess {
         # -WindowStyle Hidden + Start-Process：完全脱离当前会话/控制台。
         $startArgs = @{
             FilePath               = $Python
-            ArgumentList           = @("main.py", "--port", "$Port")
+            # --serve：守护进程要的是「前台常驻的启动器语义」，不能被默认的
+            # 「重启到最新」路径接管，否则守护每探活一次就换代一次。
+            ArgumentList           = @("main.py", "--serve", "--port", "$Port")
             WorkingDirectory       = $Root
             WindowStyle            = "Hidden"
             RedirectStandardOutput = $OutLog

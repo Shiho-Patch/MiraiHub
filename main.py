@@ -13,12 +13,14 @@
 子进程输出实时 tee 到控制台 + logs/ 日志；Ctrl+C / 关闭终端优雅关闭。
 
 用法:
-  python main.py                  # 前台常驻，监听 0.0.0.0:8790
+  python main.py                  # 默认：让服务跑到最新（有实例就换代，没有就后台拉起），
+                                  # 命令会返回。.env / 代码改动用它就生效。
+  python main.py --serve          # 前台常驻启动（守护脚本 / systemd 用；手动调试看日志）
   python main.py --port 8790
   python main.py --host 127.0.0.1
   python main.py --status         # 查看本部署所有者状态（加 --json 供脚本解析）
   python main.py --stop           # 停止本部署：先排空在途请求，不强杀
-  python main.py --restart        # 只重启 worker：旧代排空退出后再开下一代
+  python main.py --restart        # 与默认等价（兼容旧脚本，可不用写）
   python main.py --force          # 启动时强制接管端口（会中断在途工作）
 
 进程角色:
@@ -28,8 +30,8 @@
   原崩溃退避）。信号处理器只记录意图，真正的关闭与清理只由 finalize 做一次。
 
 端口占用处理:
-  普通再跑一次**不会**结束任何进程：同一部署同一端口已有活的所有者时，只显示
-  "既有实例正在运行/启动/排空"和连接信息后返回。所有者被杀而孩子还活着时，
+  默认模式**不会**结束任何进程：已有活的所有者时请求它正常换代（旧代排空退出后
+  才开新一代），并以新代就绪为返回条件。所有者被杀而孩子还活着时，
   只要它支持控制协议，就先请求它正常排空、确认端口释放再接管；没有协议或归属
   不清的旧实例一律保留，并打印手动处置方式。只有显式 --force 才结束占用者。
 
@@ -48,6 +50,7 @@ import json
 import os
 import secrets
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -136,6 +139,54 @@ def _load_dotenv() -> None:
 
 
 _load_dotenv()
+
+
+def _dotenv_snapshot(env_file: Path | None = None) -> dict:
+    """把 .env 读成「文件里的最新值」字典（不是进程里那份旧快照）。
+
+    为什么需要它：worker 的环境来自 supervisor 的 os.environ，而 supervisor
+    启动时已经 `_load_dotenv()` 过一次，且 python-dotenv 默认**不覆盖**已有
+    变量。于是改了 .env 里某个已经存在的键，`--restart` 换代后新 worker 拿到的
+    仍是旧值 —— 现场表现就是「重启过了，配置还是没变」。
+    这里单独把文件读一遍，只用于给孩子进程，不动 supervisor 自己的 os.environ。
+    """
+    path = env_file or (ROOT / ".env")
+    if not path.is_file():
+        return {}
+    try:
+        from dotenv import dotenv_values
+
+        parsed = dotenv_values(path)
+        return {str(k): str(v) for k, v in parsed.items()
+                if k and v is not None}
+    except Exception:  # noqa: BLE001 - 没装 python-dotenv 就退回极简解析
+        pass
+    values: dict = {}
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k:
+                values[k] = v
+    except Exception:  # noqa: BLE001 - 读不到就当没有，用父进程快照兜底
+        return {}
+    return values
+
+
+def _child_env(extra: dict | None = None) -> dict:
+    """新代 worker 的环境：父进程快照 → .env 最新值 → 本代控制密钥（最后覆盖）。
+
+    顺序不能换：控制密钥必须压过任何同名环境变量，.env 必须压过 supervisor
+    启动时的旧快照。返回的是新 dict，调用方改它不会污染本进程。
+    """
+    env = os.environ.copy()
+    env.update(_dotenv_snapshot())
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
+    return env
 
 
 def _load_env_sync_module():
@@ -328,9 +379,14 @@ def _interpreter_with_deps() -> str | None:
         if not c.exists():
             continue
         try:
+            probe_flags: dict = {}
+            if os.name == "nt":
+                probe_flags["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.run(
                 [str(c), "-c", "import " + ", ".join(_REQUIRED_DEPS)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **probe_flags,
             )
             return str(c)
         except Exception:
@@ -516,6 +572,102 @@ def _deployment_dir(port: int, root: Path = ROOT) -> Path:
     return _run_base() / ("deploy-%s-%d" % (digest, int(port)))
 
 
+def _detach_variants() -> list[int]:
+    """脱离当前终端/作业对象的启动标志，按可用性从强到弱。
+
+    为什么需要 BREAKAWAY：Windows Terminal / ConPTY 会把标签页里的进程放进一个
+    Job 对象，关标签页或 job 结束时会把整棵树一起收掉。服务是后台常驻的，不能
+    被「用户关掉那个 cmd」牵连 —— 反过来，服务换代时的任何清理也不该动到用户的
+    终端。CREATE_BREAKAWAY_FROM_JOB 需要作业允许 breakaway，不允许时会直接
+    ERROR_ACCESS_DENIED，所以这里给出候选，由调用方逐个试。
+    """
+    if os.name != "nt":
+        return []
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+    options = []
+    if breakaway:
+        options.append(detached | new_group | breakaway)
+    options.append(detached | new_group)
+    return options
+
+
+def _spawn_detached(command: list, **kwargs):
+    """后台拉起进程：优先脱离 job，失败就退到普通 detached。
+
+    返回 (popen, flags)；全失败时抛最后一个异常，由调用方转成可读日志。
+    """
+    if os.name != "nt":
+        return subprocess.Popen(command, start_new_session=True, **kwargs), 0
+    last_error = None
+    for flags in _detach_variants():
+        try:
+            return subprocess.Popen(command, creationflags=flags, **kwargs), flags
+        except OSError as exc:
+            last_error = exc
+            continue
+    raise last_error or OSError("could not spawn detached process")
+
+
+_MUTEX_HANDLE = None
+
+
+def _acquire_owner_mutex(port: int) -> bool:
+    """同部署同端口只允许一个所有者进程（Windows 命名互斥，进程退出即释放）。
+
+    为什么要有它：`--restart` 被反复敲、守护脚本与手动启动撞在一起，都会让
+    「同一端口两个所有者」变成可能 —— owner.json 是最后写入者胜出，于是旧的那个
+    既不在登记里、又还活着，任务管理器里就排出一列 python。
+    互斥在进程级挡住重复启动，不依赖任何文件状态。拿不到锁（非 Windows /
+    ctypes 不可用）就退回旧行为，绝不阻止启动。
+    """
+    global _MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        name = "Global\\MiraiHub-owner-%s" % _deployment_dir(port).name
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, True, name)
+        if not handle:
+            return True
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
+    except Exception:  # noqa: BLE001 - 拿不到锁不阻止启动
+        return True
+
+
+def _prune_generation_dirs(port: int, keep: int = 10) -> list:
+    """回收旧代控制目录：只留最近 keep 代，压住「越开越多」的目录堆积。
+
+    每个 gen-* 目录只放本代的控制密钥与管道名，旧代退出后就没用了；但删不掉是
+    正常的（旧进程可能还握着管道文件），所以这里吞掉异常、只报告删掉了哪些。
+    """
+    removed: list = []
+    try:
+        base = _deployment_dir(port)
+        if not base.is_dir():
+            return removed
+        gens = [p for p in base.iterdir() if p.is_dir() and p.name.startswith("gen-")]
+        if len(gens) <= keep:
+            return removed
+        gens.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in gens[keep:]:
+            try:
+                shutil.rmtree(stale, ignore_errors=False)
+                removed.append(stale.name)
+            except Exception:  # noqa: BLE001 - 还握着就下次再清
+                continue
+    except Exception:  # noqa: BLE001 - 清理从不影响主流程
+        pass
+    return removed
+
+
 def _secure_dir(path: Path) -> Path:
     """建私有目录并尽量收敛权限（Windows ACL / Unix 0700）。
 
@@ -529,7 +681,9 @@ def _secure_dir(path: Path) -> Path:
             try:
                 subprocess.run(["icacls", str(path), "/inheritance:r",
                                 "/grant:r", user + ":(OI)(CI)F"],
-                               capture_output=True, timeout=10, check=False)
+                               capture_output=True, timeout=10, check=False,
+                               creationflags=getattr(subprocess,
+                                                     "CREATE_NO_WINDOW", 0))
             except (OSError, subprocess.SubprocessError):
                 pass
     else:
@@ -1033,10 +1187,26 @@ def _run_quiet(cmd: list[str], timeout: float = 15.0) -> str:
     """执行命令并返回 stdout；任何失败都返回空串。
 
     识别进程失败不该让「启动」这件事崩掉，所以这里吞掉所有异常。
+
+    Windows 上必须带 CREATE_NO_WINDOW：supervisor 是脱离控制台的进程，它的一切
+    控制台子进程（netstat / wmic / taskkill / powershell）若不给这个标志，系统会
+    各给它们分配一个新控制台 —— 现场表现就是「窗口一直在闪」。这一处是唯一出口，
+    所有诊断命令都走它，改这里就等于把闪框全部关掉。
     """
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = 0  # SW_HIDE
+            kwargs["startupinfo"] = startup
+        except Exception:  # noqa: BLE001 - 非 Windows 或旧解释器没有 STARTUPINFO
+            pass
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           **kwargs)
         return r.stdout or ""
     except Exception:
         return ""
@@ -1762,22 +1932,49 @@ class Supervisor:
             interactive = bool(sys.stdout) and sys.stdout.isatty()
         except Exception:
             interactive = False
-        try:
-            if interactive:
-                popen = subprocess.Popen(
-                    command, cwd=str(ROOT), env=env,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    start_new_session=True, text=True, bufsize=1)
-            else:
-                handle = open(logfile, "a", encoding="utf-8", errors="replace")
-                self._logfiles.append(handle)
-                popen = subprocess.Popen(
-                    command, cwd=str(ROOT), env=env,
-                    stdout=handle, stderr=subprocess.STDOUT,
-                    start_new_session=True, text=True, bufsize=1)
-        except Exception as exc:  # noqa: BLE001 - 启动失败要给可读原因
-            _log("[main] ❌ 启动 worker 失败：%s" % exc)
+        # worker 必须开在自己的控制台之外（Windows），否则两件事会同时发生：
+        #   1. 系统给它分配一个新控制台 —— Win11 上就是一闪而过的终端标签；
+        #   2. 用户关掉那个标签会触发 CTRL_CLOSE_EVENT，worker 以 0xC000013A 退出，
+        #      监督器判定崩溃又立刻拉起，现场就是「窗口一直闪、怎么关都关不掉」。
+        # 再带上 CREATE_BREAKAWAY_FROM_JOB：worker 若留在终端 Job 里，用户关掉这个
+        # cmd 会连服务一起收走（表现是「重启完窗口就没了」）。作业不允许 breakaway
+        # 时系统会拒绝，所以给出候选标志逐个试，绝不因为一个标志失败就起不来。
+        flag_options: list[int] = [0]
+        if os.name == "nt":
+            base = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+            flag_options = ([base | breakaway] if breakaway else []) + [base]
+
+        handle = None
+        if not interactive:
+            handle = open(logfile, "a", encoding="utf-8", errors="replace")
+            self._logfiles.append(handle)
+
+        popen = None
+        last_error = None
+        for flags in flag_options:
+            spawn: dict = {"cwd": str(ROOT), "env": env,
+                           "start_new_session": True, "text": True, "bufsize": 1}
+            if flags:
+                spawn["creationflags"] = flags
+            try:
+                if interactive:
+                    popen = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, **spawn)
+                else:
+                    popen = subprocess.Popen(command, stdout=handle,
+                                             stderr=subprocess.STDOUT, **spawn)
+                break
+            except OSError as exc:
+                last_error = exc
+                continue
+        if popen is None:
+            _log("[main] ❌ 启动 worker 失败：%s" % (last_error or "unknown"))
             return None
+        if os.name == "nt" and flags & getattr(subprocess,
+                                               "CREATE_BREAKAWAY_FROM_JOB", 0):
+            _log("[main] worker 已脱离当前终端作业：关掉这个 cmd 不会带走服务")
         if interactive:
             try:
                 threading.Thread(target=_pump, args=(popen.stdout, logfile, "admin"),
@@ -1828,8 +2025,9 @@ class Supervisor:
         self.generations.write(record)
         command = _worker_command(host=self.host, port=self.port,
                                   app_target=self.app_target, control_dir=gen_dir)
-        env = os.environ.copy()
-        env.update(prepared)
+        # 换代即重载：孩子环境取 .env 的**最新值**（覆盖 supervisor 启动时的
+        # 旧快照），控制密钥最后压上。只换 worker 的 env，不动本进程。
+        env = _child_env(prepared)
         _log("[main] 启动第 %d 代 worker：%s" % (self._generation, " ".join(command)))
         with self._lock:
             # 与 stop 的受理串行化最后一次创建检查；准备期间受理的 stop 不创建孩子。
@@ -1879,6 +2077,10 @@ class Supervisor:
         _log("[main] 第 %d 代 worker 已启动：pid %d，代号 %s"
              % (self._generation, popen.pid, instance))
         self._send_worker_intent()
+        # 换代即回收：只留最近若干代的控制目录，别让它一代一个地堆下去。
+        pruned = _prune_generation_dirs(self.port)
+        if pruned:
+            _log("[main] 回收了 %d 个旧代控制目录（保留最近 10 代）" % len(pruned))
         return True
 
     def _refresh_child_status(self) -> None:
@@ -2435,6 +2637,53 @@ def _cmd_stop(args) -> int:
     return EXIT_NO_OWNER
 
 
+def _wait_until_ready(record, args, *, avoid_instance=None, label="换代") -> int:
+    """等所有者回到 ready：先读登记里的 phase_hint，必要时连一次控制通道复核。
+
+    只在这里做等待，别在调用方各写一遍 —— 两份实现各自改一点，最后就变成
+    「有的路径秒回、有的路径卡十分钟」。
+    """
+    port = int(record.get("port") or _default_port())
+    client = _owner_client(record, timeout=2.0)
+    deadline = time.monotonic() + _orphan_wait(args)
+    last_note = 0.0
+    started = time.monotonic()
+    while True:
+        current = {}
+        if client is not None:
+            try:
+                current = client.status()
+            except Exception:  # noqa: BLE001 - 换代空档里问不到很正常
+                current = {}
+        phase = current.get("phase")
+        instance = current.get("instance_id")
+        if phase == "ready" and instance and instance != avoid_instance:
+            _log("[main] 新一代已就绪：instance_id=%s（第 %s 代）"
+                 % (instance, current.get("generation")))
+            _print_endpoints(record.get("host") or "127.0.0.1", port)
+            return EXIT_OK
+        if not _pid_alive(int(record.get("owner_pid") or 0)):
+            _log("[main] 原所有者已退出：改为后台拉起，直到服务就绪。")
+            return _start_detached(record.get("host") or "127.0.0.1", port, args)
+        now = time.monotonic()
+        if last_note == 0.0 or now - last_note >= 3.0:
+            last_note = now
+            # unreachable 是换代空档里的正常现象（旧代已退、新代还没接上管道），
+            # 不要把它当成一行「状态暂不可用 · 剩余 None」的噪音刷屏。
+            if phase and phase != "unreachable":
+                _log("[main]   %s · 剩余 %s 个请求、%s 个后台任务 · 已等 %.0f/%.0f 秒"
+                     % (_phase_word(phase), current.get("active_requests"),
+                        current.get("active_jobs"), now - started,
+                        _orphan_wait(args)))
+            else:
+                _log("[main]   %s进行中…（旧代正在排空）· 已等 %.0f/%.0f 秒"
+                     % (label, now - started, _orphan_wait(args)))
+        if now > deadline:
+            _log("[main] 仍在进行（没有强退）：稍后查看 python main.py --status")
+            return EXIT_BUSY
+        time.sleep(0.5)
+
+
 def _restart_owner(record, args) -> int:
     """只重启 worker：所有者继续活着，旧代排空退出后开下一代。"""
     port = int(record.get("port") or _default_port())
@@ -2460,6 +2709,13 @@ def _restart_owner(record, args) -> int:
         return EXIT_UNREACHABLE
     except control.ControlRefused as exc:
         snapshot = exc.snapshot or {}
+        if exc.reason == "conflict":
+            # 手快敲了两次：上一次换代还在跑。等它走完就算成功，不要再塞一个请求
+            # （监督器会一直拒，用户看到的就是「命令失败」，其实服务好好的）。
+            _log("[main] 已有一次重启/停止在进行（operation_id=%s，阶段 %s）：等它完成"
+                 % (snapshot.get("operation_id"), snapshot.get("phase")))
+            remaining = snapshot.get("instance_id")
+            return _wait_until_ready(record, args, avoid_instance=remaining, label="一次进行中的操作")
         _log("[main] 所有者拒绝了重启请求（%s）：当前操作 operation_id=%s、阶段 %s"
              % (exc.reason, snapshot.get("operation_id"), snapshot.get("phase")))
         _log("[main]    → 等它完成，或停止整个所有者："
@@ -2468,34 +2724,7 @@ def _restart_owner(record, args) -> int:
     operation = receipt.get("operation_id") or operation
     _log("[main] 已受理重启请求 operation_id=%s（原 instance_id=%s）"
          % (operation, old_instance or "-"))
-    deadline = time.monotonic() + _orphan_wait(args)
-    last_note = 0.0
-    while True:
-        if not _pid_alive(int(record.get("owner_pid") or 0)):
-            _log("[main] 所有者已退出：本次重启没有完成，服务当前不在运行。")
-            return EXIT_BUSY
-        current = {}
-        try:
-            current = client.status()
-        except Exception:  # noqa: BLE001 - 换代空档里问不到很正常
-            current = {}
-        phase = current.get("phase")
-        if phase == "ready" and current.get("instance_id") != old_instance:
-            _log("[main] 新一代已就绪：instance_id=%s（第 %s 代）"
-                 % (current.get("instance_id"), current.get("generation")))
-            _print_endpoints(record.get("host") or "127.0.0.1", port)
-            return EXIT_OK
-        now = time.monotonic()
-        if last_note == 0.0 or now - last_note >= 1.0:
-            last_note = now
-            _log("[main]   %s · 剩余 %s 个请求、%s 个后台任务 · operation_id=%s"
-                 % (_phase_word(phase), current.get("active_requests"),
-                    current.get("active_jobs"), operation))
-        if now > deadline:
-            _log("[main] 重启仍在进行（没有强退）。稍后查看："
-                 "python main.py --status --port %d" % port)
-            return EXIT_BUSY
-        time.sleep(0.5)
+    return _wait_until_ready(record, args, avoid_instance=old_instance)
 
 
 def _report_existing(record, args) -> int:
@@ -2516,9 +2745,9 @@ def _report_existing(record, args) -> int:
         _log("[main]   进行中的操作 operation_id=%s（剩余 %s 个请求、%s 个后台任务）"
              % (operation, (snapshot or {}).get("active_requests"),
                 (snapshot or {}).get("active_jobs")))
+    _log("[main]   重启到最新: python main.py（不带参数即可）")
     _log("[main]   停止服务  : python main.py --stop --port %d" % port)
-    _log("[main]   重启 worker: python main.py --restart --port %d" % port)
-    _log("[main] 未启动新的实例。")
+    _log("[main] --serve 只负责启动：既有实例不动，未启动新的实例。")
     if phase == "ready":
         return EXIT_OK
     return EXIT_BUSY
@@ -2575,6 +2804,131 @@ def _handle_busy_port(host: str, port: int, force: bool = False) -> int:
     return EXIT_PORT_FOREIGN
 
 
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _tail_new_lines(path: Path, offset: int) -> tuple[list, int]:
+    """读 path 从 offset 之后**完整的**新增行，返回 (行列表, 新 offset)。
+
+    只吃到最后一个是换行的位置：多字节字符被截在中间时宁可下一轮再读，
+    也不要把半截中文打进控制台。文件被轮转/截断时自动从头开始。
+    """
+    size = _file_size(path)
+    if size < offset:  # 被截断（重启时清过日志）
+        offset = 0
+    if size <= offset:
+        return [], offset
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read()
+    except OSError:
+        return [], offset
+    cut = chunk.rfind(b"\n")
+    if cut < 0:
+        return [], offset
+    body = chunk[:cut + 1]
+    text = body.decode("utf-8", "replace")
+    return [line for line in text.splitlines() if line.strip()], offset + len(body)
+
+
+def _start_detached(host: str, port: int, args) -> int:
+    """没有所有者时：后台拉起服务，等到 ready 再把命令行还给你。
+
+    为什么不在前台启动：`--restart` / `--reload` 是手动「重载服务」的命令，
+    敲完就该拿回提示符。旧行为在没有活实例时退化成常驻前台 supervisor，
+    现场表现就是「这条命令卡住不动、只有 Ctrl+C 才回来」，而服务其实早就起来了。
+    拉起方式与 scripts/daemon.ps1 一致：脱离当前会话 + 输出落 logs\\service.*.log。
+    """
+    out_log = LOGS / "service.out.log"
+    err_log = LOGS / "service.err.log"
+    # 必须带 --serve：否则孩子会按默认语义再走一次「没有所有者 → 后台拉起」，
+    # 一层层套下去就是进程爆炸。--serve 是唯一「就地常驻」的入口。
+    command = [PY, str(ROOT / "main.py"), "--serve", "--port", str(port)]
+    if host:
+        command += ["--host", str(host)]
+    kwargs: dict = {"cwd": str(ROOT), "env": _child_env(), "close_fds": True}
+    try:
+        with open(out_log, "a", encoding="utf-8", errors="replace") as stdout_handle, \
+                open(err_log, "a", encoding="utf-8", errors="replace") as stderr_handle:
+            # _spawn_detached：先试 CREATE_BREAKAWAY_FROM_JOB，把服务从当前终端
+            # 的 Job 对象里摘出去 —— 否则用户关掉这个 cmd，服务会被一起收走。
+            popen, _flags = _spawn_detached(
+                command, stdout=stdout_handle, stderr=stderr_handle, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - 拉不起来要给可读原因
+        _log("[main] ❌ 后台拉起失败：%s" % exc)
+        return EXIT_FAILURE
+
+    _log("[main] 没有运行中的所有者：改为后台拉起（pid %d，不占用当前窗口）"
+         % popen.pid)
+    _print_endpoints(host or "127.0.0.1", port)
+    # 从这里开始把子进程的启动日志实时转显：不给它，用户只能看到「启动中…已等 N 秒」
+    # 这种什么都没有的行，完全不知道卡在哪一步。
+    _log("[main] 启动日志（同时写入 logs\\service.out.log）：")
+    offset = _file_size(out_log)
+    budget = _orphan_wait(args)
+    started = time.monotonic()
+    deadline = started + budget
+    last_note = 0.0
+    child_gone = False
+    while True:
+        lines, offset = _tail_new_lines(out_log, offset)
+        for line in lines[-30:]:
+            _log("   \u2502 " + line.rstrip())
+        record = _find_live_owner(port)
+        if record is not None:
+            # 先看登记里的 phase_hint（毫秒级），只有它说 ready 才去连控制通道复核。
+            # 反过来（每次都连管道 / 每次都冷启动 python 查状态）会让这条命令在
+            # 冷启动期间一直停在「启动中」，用户看到的就是卡住。
+            phase = str(record.get("phase_hint") or "starting")
+            if phase == "ready":
+                state, snapshot = _query_owner(record)
+                if state == "ok" and (snapshot or {}).get("phase") == "ready":
+                    _log("[main] 服务已就绪（pid %s，第 %s 代）。"
+                         % (record.get("owner_pid"),
+                            (snapshot or {}).get("generation")
+                            or record.get("generation") or "-"))
+                    _print_endpoints(record.get("host") or host or "127.0.0.1", port)
+                    return EXIT_OK
+            elif phase == "failed":
+                _log("[main] 新一代启动失败：查看 logs\\admin.log 与 logs\\service.err.log")
+                return EXIT_FAILURE
+        if popen.poll() is not None:
+            # 孩子退出不一定是失败。两种情况都算正常：
+            #   1. 另一个所有者（互斥挡住的那些）已经就绪；
+            #   2. 另一个所有者正在启动 —— 它会把服务带起来，我们接着等它。
+            # 只有「孩子没了、也没有任何所有者」才是真的失败。
+            live = _find_live_owner(port)
+            if live is not None:
+                if str(live.get("phase_hint") or "") == "ready":
+                    _log("[main] 服务已就绪（pid %s，第 %s 代）。"
+                         % (live.get("owner_pid"), live.get("generation") or "-"))
+                    _print_endpoints(live.get("host") or host or "127.0.0.1", port)
+                    return EXIT_OK
+                if not child_gone:
+                    child_gone = True
+                    _log("[main] 另一个所有者正在启动（pid %s）：接着等它就绪"
+                         % live.get("owner_pid"))
+            else:
+                _log("[main] 后台进程已退出（code=%s）：查看 logs\\service.err.log"
+                     % popen.returncode)
+                return EXIT_FAILURE
+        now = time.monotonic()
+        if now > deadline:
+            _log("[main] 等待就绪超时（%.0f 秒）：它仍在后台启动，稍后确认："
+                 "python main.py --status --port %d" % (budget, port))
+            return EXIT_BUSY
+        if last_note == 0.0 or now - last_note >= 10.0:
+            last_note = now
+            _log("[main]   …已等 %.0f 秒（日志见上方；Ctrl+C 只退出本次等待，"
+                 "后台启动不受影响）" % (now - started))
+        time.sleep(1.0)
+
+
 def _cmd_start(args) -> int:
     """普通启动 / --restart：先问所有者状态，再决定是报状态、重启还是启动。"""
     # 真正启动时才写 .env（--status / --stop 不碰用户文件），且只写带 @new 的分节。
@@ -2589,17 +2943,23 @@ def _cmd_start(args) -> int:
         _log("[main] 提示：模板里有 %d 个新配置分节尚未写入 .env，"
              "查看：python main.py --env-diff" % len(_ENV_PENDING))
     host, port = _resolve_host_port(args)
+    serve = bool(getattr(args, "serve", False))
     live = _find_live_owner(port)
     if live is not None:
-        if bool(getattr(args, "restart", False)):
-            return _restart_owner(live, args)
-        return _report_existing(live, args)
+        if serve:
+            # 启动器语义（守护脚本 / systemd）：已经在跑就只报告，绝不打断。
+            return _report_existing(live, args)
+        # 默认语义：把正在跑的那份换成最新 .env 与磁盘上的代码，幂等。
+        return _restart_owner(live, args)
     removed = _clear_stale_registries(port)
     if removed:
         _log("[main] 清理了已退出的所有者登记：%s" % ", ".join(removed))
         _clean_stale_pidfile()
-    origin = "restart" if bool(getattr(args, "restart", False)) else "start"
-    outcome = _drain_orphan(port, origin=origin, wait=_orphan_wait(args))
+    if not serve:
+        # 默认语义且当前没实例：后台拉起，等到就绪再把提示符还给你。
+        # 前台常驻只留给 --serve（守护脚本 / systemd），手动命令不该占着窗口。
+        return _start_detached(host, port, args)
+    outcome = _drain_orphan(port, origin="start", wait=_orphan_wait(args))
     if outcome == "unreachable":
         _print_manual_recovery(
             None, port,
@@ -2630,6 +2990,19 @@ def _cmd_start(args) -> int:
         _log("⚠️  未配置 ADMIN_USERNAME / ADMIN_PASSWORD，后台登录将返回 503。")
         _log("    请在 .env 中设置这两项后重启（已不再提供 admin/admin123 默认口令）。")
 
+    # 最后一道防重复：进程级互斥。同一部署同一端口只允许一个所有者活着，
+    # 否则 owner.json 会被后来者覆盖，旧的那个既不在登记里又还在跑。
+    if not _acquire_owner_mutex(port):
+        # 锁只有「活着的另一个主人」才有意义。登记里查不到活的所有者时，
+        # 说明这是残留句柄（进程被杀 / 句柄没关干净），此时宁可放弃互斥也要
+        # 把服务拉起来 —— 因为「起不来」比「理论上可能重复」严重得多。
+        if _find_live_owner(port) is not None:
+            _log("[main] 本部署端口 %d 已有所有者进程：本次不重复启动。" % port)
+            _log("[main]   查看状态 : python main.py --status --port %d" % port)
+            _log("[main]   重启到最新: python main.py")
+            return EXIT_OK
+        _log("[main] 发现残留的所有者互斥锁（没有活的所有者）：忽略它继续启动")
+
     supervisor = Supervisor(host=host, port=port, app_target=_app_target(), args=args)
     _log("[main] 单端口服务启动中：")
     _print_endpoints(host, port)
@@ -2642,8 +3015,8 @@ def _print_duplicate_running(record) -> int:
     port = int(record.get("port") or _default_port())
     _log("[main] 既有实例正在运行（pid %s，端口 %d）：本次不启动新实例。"
          % (record.get("owner_pid"), port))
+    _log("[main]   重启到最新 : python main.py（默认行为就是重启）")
     _log("[main]   停止服务   : python main.py --stop --port %d" % port)
-    _log("[main]   重载 worker: python main.py --restart --port %d" % port)
     _log("[main]   查看状态   : python main.py --status --port %d" % port)
     return EXIT_OK
 
@@ -2659,8 +3032,8 @@ def _early_duplicate_exit(argv) -> int | None:
     """
     argv = list(argv or [])
     # 这些模式要对既有实例做事，必须走完整路径，不能被当成「重复启动」
-    passthrough = {"--status", "--stop", "--restart", "--force", "--clean-stale",
-                   "--env-sync", "--env-diff", "-h", "--help"}
+    passthrough = {"--status", "--stop", "--restart", "--reload", "--force",
+                   "--clean-stale", "--env-sync", "--env-diff", "-h", "--help"}
     if any(arg in passthrough for arg in argv):
         return None
     raw_port = None
@@ -2683,11 +3056,14 @@ def _early_duplicate_exit(argv) -> int | None:
 
 
 def main(argv=None) -> int:
-    # 重复启动的快速出口：必须放在依赖自检之前（见 _early_duplicate_exit 注释）
     early_argv = list(sys.argv[1:] if argv is None else argv)
-    duplicate = _early_duplicate_exit(early_argv)
-    if duplicate is not None:
-        return duplicate
+    # 重复启动的快速出口只在 --serve（守护脚本 / systemd）下有意义：那时「再启动
+    # 一次」是误操作，必须几百毫秒内说完就退。默认模式（什么参数都不给）的语义
+    # 是「让服务跑到最新」，本来就要读登记、走控制通道，不能在这里被拦掉。
+    if "--serve" in early_argv:
+        duplicate = _early_duplicate_exit(early_argv)
+        if duplicate is not None:
+            return duplicate
     # 依赖自检：当前解释器缺包则自动切换到带依赖的虚拟环境
     # （修复系统 Python 缺 pymysql 导致启动即崩退出）
     py = _interpreter_with_deps()
@@ -2710,9 +3086,13 @@ def main(argv=None) -> int:
                     help="监听地址（默认取 ADMIN_HOST，再默认 0.0.0.0）")
     ap.add_argument("--port", type=int, default=None,
                     help="服务端口（默认取 ADMIN_PORT，再默认 8790）")
+    ap.add_argument("--serve", action="store_true",
+                    help="前台常驻启动（守护脚本 / systemd 用）。不给它就是"
+                         "「让服务以最新 .env 与代码跑起来，然后交还命令行」")
     ap.add_argument("--restart", action="store_true",
-                    help="对运行中的本项目实例请求正常重启（旧代排空退出后再开下一代）；"
-                         "没有实例时等价于普通启动")
+                    help="重启的显式写法。默认行为已经是重启，保留它只为兼容旧脚本")
+    ap.add_argument("--reload", action="store_true",
+                    help="--restart 的别名，同样只为兼容旧脚本")
     ap.add_argument("--force", action="store_true",
                     help="强制：启动时结束占用端口的进程；与 --stop 一起用时需要 --confirm")
     ap.add_argument("--confirm", action="store_true",
@@ -2732,6 +3112,9 @@ def main(argv=None) -> int:
     ap.add_argument("--wait-timeout", type=float, default=0.0,
                     help="等待排空/重启的最长秒数；0（默认）表示不限，绝不自动强退")
     args = ap.parse_args(argv)
+    # --reload 与 --restart 完全同一路径：只是让人按「重载」的语义去用。
+    if getattr(args, "reload", False):
+        args.restart = True
 
     if args.stop:
         return _cmd_stop(args)

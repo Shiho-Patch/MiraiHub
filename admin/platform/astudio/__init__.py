@@ -123,3 +123,14 @@ def install() -> None:
 
 
 install()
+
+
+def mount_routers() -> list:
+    """管理接口（框架按注册表统一挂载，见 `admin/platform/mount.py`）。
+
+    多挂一个 `billing`：客户端 `turnBillingApi` 直连
+    `/v1/billing/turns/complete`，不挂就没有「消息下面那 N 积分」。
+    """
+    from admin.platform.astudio.routers import accounts, billing
+
+    return [accounts.router, billing.router]

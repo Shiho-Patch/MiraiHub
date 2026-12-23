@@ -70,7 +70,8 @@ class _FakeDB:
 
 class RiskBackoffTests(unittest.TestCase):
     ENV_VARS = (gateway.RISK_BACKOFF_ENV, gateway.RISK_BACKOFF_THRESHOLD_ENV,
-                gateway.RISK_HIT_WINDOW_ENV)
+                gateway.RISK_HIT_WINDOW_ENV,
+                gateway.RISK_ACC_STREAK_ENV, gateway.RISK_ACC_COOL_ENV)
 
     def setUp(self) -> None:
         # 每个用例都从「没有退避、没有 env 覆盖」开始。
@@ -243,6 +244,62 @@ class RiskBackoffTests(unittest.TestCase):
         self.assertIs(result, self._call["result"])
         self.assertEqual(gateway.risk_hits(), 0)
         self.assertEqual(gateway.risk_backoff_remaining(), 0)
+
+    # -- ⑤ 单账号熔断：坏号不能再吃 min() 头名 --------------------------
+    def test_account_breaker_only_after_streak(self) -> None:
+        """同一个号连续撞满阈值才摘它；此前每一次的 `cool_seconds` 都必须是 0。
+
+        2026-12-23 acc=542 形态：该号 100% 回 4100404，另一个号全 200。
+        旧实现让它一直吃 `min()` 排序的头名，连撞 5 次就把整站拖进退避窗口。
+        """
+        self._install_pool()
+        self._call["error"] = _risk_error()
+        for _ in range(gateway.RISK_ACC_STREAK):
+            with self.assertRaises(shared.PlatformRejected):
+                self._attempt()
+
+        cools = [call["cool_seconds"] for call in self.note_calls]
+        self.assertEqual(
+            cools,
+            [0] * (gateway.RISK_ACC_STREAK - 1) + [gateway.RISK_ACC_COOL_SECONDS],
+            "阈值之前就摘号（一次偶发就把好号停掉），或撞满后没摘号")
+        account = self.accounts[0]
+        self.assertIsNotNone(account.cool_until, "撞满阈值却没写冷却窗口")
+        self.assertEqual(account.cool_kind, "risk_control")
+        self.assertEqual(gateway.risk_control_streak(account.id),
+                         gateway.RISK_ACC_STREAK)
+
+    def test_account_breaker_resets_after_success(self) -> None:
+        """成功一次 ⇒ 该账号连击归零：阈值判的是**连续**，不是历史累计。"""
+        self._install_pool()
+        self._call["error"] = _risk_error()
+        for _ in range(gateway.RISK_ACC_STREAK - 1):
+            with self.assertRaises(shared.PlatformRejected):
+                self._attempt()
+        self.assertEqual(gateway.risk_control_streak(self.accounts[0].id),
+                         gateway.RISK_ACC_STREAK - 1)
+
+        self._call["error"] = None
+        self._attempt()
+        account = self.accounts[0]
+        self.assertEqual(gateway.risk_control_streak(account.id), 0)
+        self.assertIsNone(account.cool_until, "成功一次却还留着冷却窗口")
+
+        self._call["error"] = _risk_error()
+        with self.assertRaises(shared.PlatformRejected):
+            self._attempt()
+        self.assertEqual(self.note_calls[-1]["cool_seconds"], 0,
+                         "清零没生效：撞一次又直接摘号了")
+
+    def test_account_breaker_is_env_tunable(self) -> None:
+        """阈值与摘号时长都能用 env 覆盖（运维现场只改环境变量）。"""
+        with mock.patch.dict(os.environ, {gateway.RISK_ACC_STREAK_ENV: "1",
+                                          gateway.RISK_ACC_COOL_ENV: "60"}):
+            self._install_pool()
+            self._call["error"] = _risk_error()
+            with self.assertRaises(shared.PlatformRejected):
+                self._attempt()
+        self.assertEqual(self.note_calls[0]["cool_seconds"], 60)
 
 
 if __name__ == "__main__":

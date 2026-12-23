@@ -85,7 +85,7 @@ CLIENT_UA = "AsyncOpenAI/Python 2.32.0"
 #: 业务接口 UA
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Marvis/1.60.3300.408 Chrome/152.0.7977.130 "
+    "(KHTML, like Gecko) Marvis/1.60.3800.870 Chrome/152.0.7977.130 "
     "Electron/44.7.0 Safari/537.36"
 )
 
@@ -109,7 +109,16 @@ BROWSER_UA = (
 #:
 #: ⚠ 不要改回「扫描安装目录」。那会让网关在干净机器上探不到版本、
 #:    退化成一个可能已失效的兜底值，故障点还藏在客户端装没装上。
-CLIENT_VERSION_FALLBACK = "1.60.3400.35"
+#: 2026-12-23 对齐：magpie-marvis-2api v0.3.20 按官方 agent_chat 抓包重录了一组
+#: 版本值（`clientVersion 1.60.3800.870` / `clientPlatformVersion 1.60.3800.108` /
+#: `osVersion Windows-10-10.0.20348`）。我们原来发的是 1.60.3400.x 一代，
+#: 比真机（本机 `D:\Marvis` 是 1.60.3800.795 / main 1.60.38.11）落后一个版本段。
+#:
+#: 实测口径（2026-12-23 15:4x，本机）：
+#:   · 活号 624 用新值 → 200，说明上游接受；
+#:   · 死号 623 用新值 → 仍 4100404，说明版本救不了被封账号（账号级判定）。
+#: 所以这组值改的是「别自报旧机器」，不是解封手段。
+CLIENT_VERSION_FALLBACK = "1.60.3800.870"
 
 
 def _detect_client_version() -> str:
@@ -713,10 +722,12 @@ def _local_device_of(openid: str) -> str:
 #: 2026-11-18 抓包对照：osVersion 真机是 .29695（此前发 .26200，差一个大版本，
 #: 等于自报「另一台机器」）；reqScene 真机是 0；真机还带 clientPlatform /
 #: clientPlatformVersion 两个键 —— 少了它们等于只报了半台机器。
-EXT_OS_VERSION = "Windows-10-10.0.29695"
-EXT_CLIENT_VERSION = "1.60.3400.795"
+#: 2026-12-23 按 magpie-marvis-2api v0.3.20（官方 agent_chat 抓包）对齐。
+#: 上一版是 .29695 / 1.60.3400.795 / 1.60.3400.35 —— 版本段比真机旧一代。
+EXT_OS_VERSION = "Windows-10-10.0.20348"
+EXT_CLIENT_VERSION = "1.60.3800.870"
 EXT_CLIENT_PLATFORM = "Windows"
-EXT_CLIENT_PLATFORM_VERSION = "1.60.3400.35"
+EXT_CLIENT_PLATFORM_VERSION = "1.60.3800.108"
 EXT_REQ_SCENE = 0
 EXT_TASK_TYPE = "user"
 
@@ -832,6 +843,10 @@ def llm_headers(acct: dict, *, scene: str = "agent_chat",
         "X-Stainless-Runtime-Version": "3.11.9",
         "X-Stainless-Async": "async:asyncio",
         "X-Stainless-Raw-Response": "true",
+        # 官方 agent_chat 抓包里带这两个；少了它们是「同一 SDK 的另一套配置」，
+        # 属于免费的对齐项（magpie v0.3.20 补齐，2026-12-23）。
+        "X-Stainless-Read-Timeout": "600.0",
+        "X-Stainless-Retry-Count": "0",
         "Authorization": "Bearer placeholder",
         "Ual-Access-Openid": str(acct.get("openid") or ""),
         "Ual-Access-Access-Token": str(acct.get("access_token") or ""),
