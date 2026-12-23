@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import threading
 import time
@@ -3194,6 +3195,170 @@ _RETRYABLE_FIRST_EVENTS = frozenset({
     "upstream_loop",
 })
 
+#: 首输出前 prelude 预读的字节上限（借鉴 magpie-plugin-xingchi 的 MAX_PREFIX_BYTES）。
+#: 上限之内足以覆盖 created / 空壳 item / 空壳 part；超预算立即把已读字节交给
+#: _relay 原样转发，绝不在 content_gate 窗口内无限累积心跳/元数据字节。
+_MAX_PRELUDE_BYTES = 64 * 1024
+
+#: 失败判词：永久原因优先于 code=upstream_error / 5xx，避免把「模型不存在、额度耗尽、
+#: 轮次超限」这类换号也治不好的错误拿去冷却好号（语义借鉴 magpie recovery.mjs PERMANENT）。
+_FIRST_EVENT_PERMANENT_RE = re.compile(
+    r"session[_ ]?turn|turn[_ ]?limit|context[_ ]?length|maximum context|"
+    r"invalid[_ ]?(?:request|parameter|argument|model|api[_ ]?key)|authentication|"
+    r"permission|unauthori[sz]ed|not assigned to any group|"
+    r"insufficient[_ ]+(?:dedicated[_ ]+)?(?:quota|balance)|quota[_ ]?(?:exceeded|exhausted)|"
+    r"model[_ ]?(?:not[_ ]?found|unavailable|not[_ ]?available|does[_ ]?not[_ ]?exist)|"
+    r"billing|content[_ ]?filter|safety|refusal|not[_ ]?supported|client_not_allowed|"
+    r"group[_ ]?(?:deleted|key_unavailable)", re.I)
+_FIRST_EVENT_MODEL_UNAVAILABLE_RE = re.compile(
+    r"model(?:[_ ]+is)?[_ ]*(?:not[_ ]?found|unavailable|not[_ ]?available|does[_ ]?not[_ ]?exist)|"
+    r"model\s+[^:\n]{1,120}\s+(?:is|was\s+)?(?:not\s+available|unavailable|not\s+found|"
+    r"not\s+supported|does\s+not\s+exist)", re.I)
+_FIRST_EVENT_TRANSIENT_RE = re.compile(
+    r"upstream(?:[_ ](?:error|unavailable|timeout))|upstream access forbidden|"
+    r"unable to forward upstream|temporar(?:y|ily)|service unavailable|overloaded|"
+    r"bad gateway|gateway timeout", re.I)
+_FIRST_EVENT_PART_EVENTS = frozenset({
+    "response.content_part.added", "response.reasoning_summary_part.added",
+    "response.reasoning_part.added",
+})
+_FIRST_EVENT_PART_TYPES = frozenset({"output_text", "summary_text", "reasoning_text"})
+
+
+def _empty_prelude_event(event: dict) -> bool:
+    """上游开了空壳 item / part（尚无正文、工具参数）时仍是 prelude，可安全换号重试。
+
+    语义借鉴 magpie-plugin-xingchi 的 emptyPrelude：空 message 的 content=[]、
+    空文本 part 的 text="" 都不算「已经开始输出」。任何非空内容或工具调用都不算。
+    """
+    if not isinstance(event, dict):
+        return False
+    kind = str(event.get("type") or "")
+    if kind == "response.output_item.added":
+        item = event.get("item")
+        return (isinstance(item, dict) and item.get("type") == "message"
+                and isinstance(item.get("content"), list) and not item["content"])
+    if kind in _FIRST_EVENT_PART_EVENTS:
+        part = event.get("part")
+        return (isinstance(part, dict)
+                and part.get("type") in _FIRST_EVENT_PART_TYPES
+                and part.get("text") == "")
+    return False
+
+
+def _first_event_recovery_kind(chunk: bytes) -> tuple[str, str]:
+    """首块里的失败属于 "loop" / "transient" 还是不可恢复 ""。
+
+    只看真正排在任何真实输出之前的失败帧（复用 _first_event_failure 的
+    顺序约束），再按 magpie recoveryKind 的优先级判定：永久错误 > 状态码 > 回环 > 瞬时。
+    返回 (kind, code)。
+    """
+    first_code = _first_event_failure(chunk)
+    if not first_code:
+        return "", ""
+    if first_code == "upstream_loop":
+        return "loop", "upstream_loop"
+    for line in chunk.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or str(event.get("type") or "") not in _FAILURE_EVENT_TYPES:
+            continue
+        error = event.get("error")
+        response = event.get("response") if isinstance(event.get("response"), dict) else {}
+        if not isinstance(error, dict):
+            error = response.get("error") if isinstance(response.get("error"), dict) else {}
+        code = str(error.get("code") or error.get("type") or "")
+        etype = str(error.get("type") or "")
+        message = str(error.get("message") or "")
+        text = " ".join(part for part in (code, etype, message) if part)
+        if _FIRST_EVENT_PERMANENT_RE.search(text) or _FIRST_EVENT_MODEL_UNAVAILABLE_RE.search(text):
+            return "", ""
+        status = response.get("status_code") if isinstance(response.get("status_code"), int) else None
+        if status is None and isinstance(error.get("status_code"), int):
+            status = error.get("status_code")
+        if status in (401, 402, 403, 404, 422):
+            if not (status == 403 and "upstream access forbidden" in text.lower()):
+                return "", ""
+        if (_FIRST_EVENT_TRANSIENT_RE.search(text)
+                or code.lower() in _RETRYABLE_FIRST_EVENTS
+                or status in (408, 429, 500, 502, 503, 504)):
+            return "transient", code or "upstream_error"
+        return "", ""
+    return "", ""
+
+
+def _first_event_recovery_plan(state: dict, retry_after=None) -> float | None:
+    """临时失败换号重试的退避秒数（语义对齐 magpie recoveryPlan）：
+    最多补 2 次（2s、5s），尊重 Retry-After，累计退避不超过 15 秒；超限交还错误。"""
+    attempts = int(state.get("attempts") or 0)
+    if attempts >= 2:
+        return None
+    delay = (2.0, 5.0)[attempts]
+    if retry_after is not None and str(retry_after).strip():
+        secs = _retry_after_from("", str(retry_after).strip())
+        if secs is not None:
+            delay = max(delay, float(secs))
+    waited = float(state.get("waited") or 0.0)
+    if not math.isfinite(delay) or waited + delay > 15.0:
+        return None
+    return delay
+
+
+def _first_event_retry_after(resp):
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    try:
+        return headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _recovery_request_allowed(body: dict) -> bool:
+    """有服务端副作用的请求不做首输出前重放：background 任务、内置服务端工具
+    （web_search / code_interpreter / image_generation / MCP 等）即使没吐正文也可能
+    已经执行过。客户端本地工具（function / custom，如 Codex exec / apply_patch）允许重试。"""
+    if not isinstance(body, dict) or body.get("background"):
+        return False
+    tools = body.get("tools")
+    if tools is None:
+        return True
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if not isinstance(tool, dict) or str(tool.get("type") or "") not in ("function", "custom"):
+            return False
+    return True
+
+
+def _is_preheader_connection_error(exc: BaseException) -> bool:
+    """响应头到达之前的连接级中断（RST / EPIPE / 拒连 / 远端未发头即断开）。
+
+    超时（TimeoutError / 读超时）一律不算：上游可能已在生成，重放会重复计费
+    （对齐 magpie recoveryTransportFailure 排除 TimeoutError 的规则）。"""
+    from http.client import RemoteDisconnected
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return False
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                        ConnectionRefusedError, RemoteDisconnected)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ConnectionRefusedError)):
+            return True
+    low = str(exc or "").lower()
+    return any(marker in low for marker in (
+        "connection reset by peer", "connection closed by peer", "connection closed unexpectedly"))
+
+
 #: 回环失败额外允许的换号次数（在 `MAX_ATTEMPTS` 之上再加）。
 #:
 #: 站点一个分组里可能同时挂着几条坏通道，`MAX_ATTEMPTS=3` 很容易刚好全撞上。
@@ -3224,6 +3389,10 @@ def _first_event_failure(chunk: bytes) -> str:
         if not isinstance(event, dict):
             continue
         kind = str(event.get("type") or "")
+        # 同一块缓冲里若真实正文/工具事件排在失败之前，说明首块已经在出内容，
+        # 失败属于「输出后失败」，绝不能重放（magpie !scanner.started 规则）。
+        if kind in _CONTENT_EVENT_TYPES and not _empty_prelude_event(event):
+            return ""
         if kind not in ("error", "response.failed"):
             continue
         error = event.get("error")
@@ -3350,7 +3519,7 @@ def _stream_prefix_state(buffered: bytes) -> str:
         kind = str(event.get("type") or "")
         if kind in _FAILURE_EVENT_TYPES:
             return "failure"
-        if kind in _CONTENT_EVENT_TYPES:
+        if kind in _CONTENT_EVENT_TYPES and not _empty_prelude_event(event):
             state = "content"
     return state
 
@@ -3412,6 +3581,9 @@ async def _peek_first_content(resp, *, observation=None):
             return None
         if not chunk:
             # 上游 EOF：已经收到什么就交给 `_relay` 走正常收尾路径。
+            return buffered
+        if len(buffered) + len(chunk) > _MAX_PRELUDE_BYTES:
+            buffered += chunk[:max(0, _MAX_PRELUDE_BYTES - len(buffered))]
             return buffered
         buffered += chunk
         if not _has_complete_data_line(buffered):
@@ -3780,6 +3952,8 @@ async def _models_response(api_key=None):
 async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -> object:
     tried, last_error = set(), None
     first_byte_failures = 0
+    recovery_state = {"attempts": 0, "waited": 0.0}
+    transport_retried = False
     prefetch = b""
     started = time.perf_counter()
     guard = _upstream_guard()
@@ -3936,7 +4110,10 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 # 收到任何字节，换号重试是纯收益；等 `_relay` 跑起来就只能
                 # 把失败原样转给客户端了。
                 first_fault = _first_event_failure(prefetch)
-                if first_fault and _first_event_retryable(first_fault):
+                rec_kind, rec_code = _first_event_recovery_kind(prefetch) if first_fault else ("", "")
+                if rec_kind == "loop":
+                    first_fault = "upstream_loop"
+                if first_fault == "upstream_loop":
                     first_byte_failures += 1
                     last_error = first_fault
                     observe.safe(observation, "first_event_failed", first_fault,
@@ -3944,28 +4121,38 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 回环不是「这个号坏了」而是「这条通道坏了」：冷却只给 1 分钟，
                     # 把预算留给「换号再试」，别让一次通道抖动把整轮任务判死。
                     await _thread_result(
-                        _account_action, xaccounts.cooldown, acc,
-                        1 if first_fault == "upstream_loop" else 2, first_fault)
+                        _account_action, xaccounts.cooldown, acc, 1, first_fault)
                     release()
                     await close_owned()
                     logger.warning("星驰首块即失败 %s，换号重试第 %d 次 account=%s",
                                    first_fault, first_byte_failures, acc.id)
-                    if first_fault == "upstream_loop":
-                        attempt_cap = max(attempt_cap, min(
-                            MAX_ATTEMPTS + LOOP_RETRIES, attempt + LOOP_RETRIES))
-                        if attempt < attempt_cap:
-                            await asyncio.sleep(0.2)
-                            continue
-                        return failed(502, "upstream_loop",
-                                      "站点通道路由回环（%s），已连续换 %d 个号重试仍未恢复："
-                                      "这是上游通道问题，账号没有被封，稍后重发即可。"
-                                      % (_first_event_detail(prefetch) or "loop detected",
-                                         len(tried)))
-                    if first_byte_failures > FIRST_BYTE_RETRIES:
-                        return failed(502, first_fault,
-                                      "上游在返回首块时即失败（%s），已换 %d 个号重试"
-                                      % (first_fault, first_byte_failures))
-                    continue
+                    attempt_cap = max(attempt_cap, min(
+                        MAX_ATTEMPTS + LOOP_RETRIES, attempt + LOOP_RETRIES))
+                    if attempt < attempt_cap:
+                        await asyncio.sleep(0.2)
+                        continue
+                    return failed(502, "upstream_loop",
+                                  "站点通道路由回环（%s），已连续换 %d 个号重试仍未恢复："
+                                  "这是上游通道问题，账号没有被封，稍后重发即可。"
+                                  % (_first_event_detail(prefetch) or "loop detected",
+                                     len(tried)))
+                if rec_kind == "transient" and _recovery_request_allowed(body):
+                    delay = _first_event_recovery_plan(
+                        recovery_state, retry_after=_first_event_retry_after(resp))
+                    if delay is not None:
+                        recovery_state["attempts"] += 1
+                        recovery_state["waited"] += delay
+                        last_error = rec_code
+                        observe.safe(observation, "first_event_failed", rec_code,
+                                     recovery_state["attempts"])
+                        await _thread_result(
+                            _account_action, xaccounts.cooldown, acc, 2, rec_code)
+                        release()
+                        await close_owned()
+                        logger.warning("星驰首输出前临时失败 %s，%.1fs 后换号重试第 %d 次 account=%s",
+                                       rec_code, delay, recovery_state["attempts"], acc.id)
+                        await asyncio.sleep(delay)
+                        continue
             except client.UpstreamError as exc:
                 observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
@@ -4089,6 +4276,19 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
+                # 借鉴 magpie 的预头连接恢复：响应头还没到就 RST/断开时，上游通常还没
+                # 开始生成。给一次 1.2s 后的补试（不罚号 3 分钟冷却、不占换号预算）；
+                # 只补一次，避免连续坏链路把请求拖成死循环。超时错误不重放。
+                if (not transport_retried and _is_preheader_connection_error(exc)
+                        and _recovery_request_allowed(body) and path.endswith("/responses")):
+                    transport_retried = True
+                    tried.discard(acc.id)
+                    release()
+                    await close_owned()
+                    logger.warning("星驰响应头前连接中断，1.2s 后补试一次：%s", last_error)
+                    await asyncio.sleep(1.2)
+                    attempt -= 1
+                    continue
                 if _egress_id:
                     await _thread_result(_egress_note, _egress_id, ok=False,
                                          status=0, text=str(exc))
