@@ -2598,6 +2598,71 @@ def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = No
     return stats
 
 
+_LEARNED_TURN_LIMITS: dict[str, tuple[int, float]] = {}
+_ARCHIVE_ELIGIBLE_BLOCKED = {
+    "request_turn_limit_exceeded", "protected_turns_exceed_limit",
+    "protected_turns_exceed_target", "protected_calls_exceed_limit",
+    "step_quota_unavailable",
+}
+
+
+def _limit_cache_key(key: str, model: str) -> str:
+    import hashlib
+    return hashlib.sha256((str(key) + "|" + str(model)).encode()).hexdigest()
+
+
+def _remember_turn_limit(key: str, model: str, limit: int) -> None:
+    try:
+        if limit and int(limit) > 0:
+            _LEARNED_TURN_LIMITS[_limit_cache_key(key, model)] = (int(limit), time.time() + 3600)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _learned_turn_limit(key: str, model: str) -> int:
+    ck = _limit_cache_key(key, model)
+    ent = _LEARNED_TURN_LIMITS.get(ck)
+    if not ent:
+        return 0
+    limit, exp = ent
+    if time.time() > exp:
+        _LEARNED_TURN_LIMITS.pop(ck, None)
+        return 0
+    return int(limit)
+
+
+def _archive_fallback(sent: dict, stats: dict, hard_limit: int | None) -> tuple[dict, dict]:
+    """折叠被阻断或无法达到预算时，用归档折叠兜底（保留控制项与近期原生轮次）。
+
+    参考 magpie-plugin-xingchi：把最老的历史轮次原样归档成 JSON 文本，而不是
+    丢弃或拒绝；additional_tools / developer / system 永远保留原生。
+    """
+    if stats.get("blocked_reason") not in _ARCHIVE_ELIGIBLE_BLOCKED:
+        return sent, stats
+    items = sent.get("input")
+    if not isinstance(items, list) or not items:
+        return sent, stats
+    try:
+        limit = int(hard_limit) if hard_limit is not None else compaction.GATEWAY_CALL_LIMIT
+    except (TypeError, ValueError):
+        limit = compaction.GATEWAY_CALL_LIMIT
+    limit = max(1, min(limit, compaction.GATEWAY_CALL_LIMIT))
+    new_items, archived = compaction.archive_oldest_segments(
+        items, limit, metric=compaction.conservative_turn_load)
+    if archived <= 0:
+        return sent, stats
+    rebuilt = dict(sent)
+    rebuilt["input"] = new_items
+    recheck = _send_guard(rebuilt, {}, hard_limit=limit)
+    if recheck.get("blocked_reason") or compaction.validate(new_items):
+        return sent, stats
+    merged = {**stats, **recheck, "archive_fallback": True, "archived_segments": archived}
+    merged.pop("blocked_reason", None)
+    merged.pop("quota_unavailable", None)
+    merged.pop("quota_unavailable_reason", None)
+    return rebuilt, merged
+
+
 def _apply_run_pressure(body: dict, candidate: dict, stats: dict, *,
                         force: bool = False) -> tuple[dict, dict]:
     """Search bounded, reversible alternatives; certify each actual candidate."""
@@ -2640,7 +2705,10 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
                              compact_mode=compact_mode, aggressive=aggressive)
     if compact_mode == "fold" and hard_limit is None:
         sent, stats = _apply_run_pressure(prepared, sent, stats)
-    return sent, _send_guard(sent, stats, hard_limit=hard_limit)
+    stats = _send_guard(sent, stats, hard_limit=hard_limit)
+    if stats.get("blocked_reason") and compact_mode in {"fold", "flatten_all"}:
+        sent, stats = _archive_fallback(sent, stats, hard_limit)
+    return sent, stats
 
 
 def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
@@ -2659,6 +2727,23 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
         observe.safe(_PREPARATION_OBSERVER.get(), "preparation", stats)
         raise CompactionBlocked(stats["blocked_reason"])
     send_limit = compaction.GATEWAY_CALL_LIMIT
+    # 已学到的真实上限：提前归档，避免每轮先吃一次 400。
+    _learned = _learned_turn_limit(key, str(body.get("model") or ""))
+    if _learned:
+        _keep = max(1, _learned - 5)
+        _items = packed.get("input") if isinstance(packed.get("input"), list) else []
+        if compaction.conservative_turn_load(_items) > _keep:
+            _new_items, _archived = compaction.archive_oldest_segments(
+                _items, _keep, metric=compaction.conservative_turn_load)
+            if _archived > 0:
+                _cand = dict(packed)
+                _cand["input"] = _new_items
+                _recheck = _send_guard(_cand, {}, hard_limit=_keep)
+                if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
+                    logger.info("星驰按已学上限提前归档 | limit=%d 轮数=%d", _learned, _archived)
+                    packed = _cand
+                    stats = {**stats, **_recheck, "preemptive_archive": _archived}
+                    send_limit = _keep
     for attempt in range(MAX_TIGHTEN + 1):
         stats = _send_guard(packed, stats, hard_limit=send_limit)
         observe.safe(_PREPARATION_OBSERVER.get(), "preparation", stats)
@@ -2685,6 +2770,18 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                     raise
                 tighter, fresh = _apply_run_pressure(packed, packed, {}, force=True)
                 if tighter == packed or fresh.get("blocked_reason"):
+                    _keep = max(1, compaction.GATEWAY_CALL_LIMIT - 5)
+                    _items = packed.get("input") if isinstance(packed.get("input"), list) else []
+                    _new_items, _archived = compaction.archive_oldest_segments(
+                        _items, _keep, metric=compaction.conservative_turn_load)
+                    if _archived > 0:
+                        _cand = dict(packed)
+                        _cand["input"] = _new_items
+                        _recheck = _send_guard(_cand, {}, hard_limit=_keep)
+                        if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
+                            tighter, fresh = _cand, {**_recheck, "archive_fallback": True,
+                                                     "archived_segments": _archived}
+                if tighter == packed or fresh.get("blocked_reason"):
                     observe.safe(_PREPARATION_OBSERVER.get(), "preparation", {
                         **_fold_noop_stats(packed), **fresh,
                         "blocked_reason": fresh.get("blocked_reason")
@@ -2696,11 +2793,27 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
             if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
                     or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
                 raise
-            sent = _count_model_turns(packed)
-            budget = max(1, min(turn_limit, reported, sent or reported) // 2)
+            _remember_turn_limit(key, str(body.get("model") or ""), reported)
+            # 上游报的 N 是上限：保留 5 轮余量，不再腰斩；同时保证本轮一定比上次小。
+            _before_load = compaction.conservative_turn_load(packed.get("input") or [])
+            budget = max(1, min(reported - 5, _before_load - 1))
             tighter, tighter_stats = _compact_fold(body, budget, hard_limit=budget,
                 compact_mode=compact_mode, aggressive=True)
-            if tighter_stats.get("blocked_reason") or _count_model_turns(tighter) >= sent:
+            _after_load = compaction.conservative_turn_load(tighter.get("input") or [])
+            if tighter_stats.get("blocked_reason") or _after_load >= _before_load:
+                _items = packed.get("input") if isinstance(packed.get("input"), list) else []
+                _new_items, _archived = compaction.archive_oldest_segments(
+                    _items, budget, metric=compaction.conservative_turn_load)
+                if _archived > 0:
+                    _cand = dict(packed)
+                    _cand["input"] = _new_items
+                    _recheck = _send_guard(_cand, {}, hard_limit=budget)
+                    if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
+                        tighter = _cand
+                        tighter_stats = {**_recheck, "archive_fallback": True,
+                                         "archived_segments": _archived}
+                        _after_load = compaction.conservative_turn_load(_new_items)
+            if tighter_stats.get("blocked_reason") or _after_load >= _before_load:
                 raise
             packed, stats, send_limit = tighter, tighter_stats, budget
     raise RuntimeError("unreachable")
@@ -2939,6 +3052,8 @@ _COMPACTION_API_CONTRACT = {
     "fold_rich_items": True,
     "parse_upstream_reported_turns": True,
     "validate": True,
+    "archive_oldest_segments": True,
+    "conservative_turn_load": True,
 }
 
 

@@ -358,6 +358,121 @@ def is_compaction_request(items: Any) -> bool:
     return isinstance(items, list) and any(_type_of(it) == "compaction_trigger" for it in items)
 
 
+# 控制项：工具定义与系统/开发者指令。Codex Desktop 把工具定义放在 input 里的
+# additional_tools 条目（role=developer）而不是顶层 tools；历史归档/收窄
+# 绝不能把这些条目移走，否则模型收到 200 却看不到任何终端工具。
+_ARCHIVE_CONTROL_TYPES = frozenset({
+    "additional_tools", "mcp_list_tools", "configuration_update",
+    "compaction", "context_compaction", "compaction_summary",
+})
+_ARCHIVE_CONTROL_ROLES = frozenset({"system", "developer"})
+
+ARCHIVE_HEADER = (
+    "EARLIER CONVERSATION — ORIGINAL RECORDS, NOT A SUMMARY\n"
+    "The next text part is a JSON array containing the earlier part of this same "
+    "conversation. Only its transport representation has changed. No original text "
+    "was summarized or intentionally omitted. Read it together with the subsequent "
+    "native messages as one continuous conversation, in array order."
+)
+
+
+def is_archive_control(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return (_type_of(item) in _ARCHIVE_CONTROL_TYPES
+            or _role_of(item) in _ARCHIVE_CONTROL_ROLES)
+
+
+def _archive_readable(item: Any) -> Any:
+    if isinstance(item, dict) and item.get("type") == "reasoning" and "encrypted_content" in item:
+        return {k: v for k, v in item.items() if k != "encrypted_content"}
+    return item
+
+
+def _unpack_archive(item: Any):
+    if (isinstance(item, dict) and item.get("role") == "user"
+            and isinstance(item.get("content"), list) and len(item["content"]) >= 2
+            and isinstance(item["content"][0], dict)
+            and isinstance(item["content"][0].get("text"), str)
+            and item["content"][0]["text"].startswith(ARCHIVE_HEADER)
+            and isinstance(item["content"][1], dict)):
+        try:
+            arr = json.loads(item["content"][1].get("text") or "")
+            if isinstance(arr, list):
+                return arr
+        except Exception:
+            return None
+    return None
+
+
+def conservative_turn_load(items: Iterable[Any]) -> int:
+    """保守轮次估计：默认预算口径与模型片段数取大者（两者都不超过上限才安全）。"""
+    values = list(items or [])
+    return max(count_model_turns(values), count_model_runs(values))
+
+
+def _split_user_segments(items: list):
+    segments: list[list] = []
+    for item in items:
+        is_user = (isinstance(item, dict) and _role_of(item) == "user"
+                   and _type_of(item) in ("", "message"))
+        if is_user or not segments:
+            segments.append([item])
+        else:
+            segments[-1].append(item)
+    return segments
+
+
+def archive_oldest_segments(items: list, keep_turns: int, *, metric=None) -> tuple[list, int]:
+    """把最老的历史轮次原样归档成一条 JSON 文本 user 消息，近期原生轮次保留。
+
+    参考 magpie-plugin-xingchi 的归档折叠：不丢上下文、不丢控制项
+    （additional_tools / system / developer 永远原生保留）；重复归档时展开旧
+    归档合并，避免 JSON 层层嵌套。返回 (新 items, 归档的轮数)。
+    """
+    metric = metric or conservative_turn_load
+    if not isinstance(items, list) or keep_turns < 0:
+        return items, 0
+    if metric(items) <= keep_turns:
+        return items, 0
+    controls = [it for it in items if is_archive_control(it)]
+    rest = [it for it in items if not is_archive_control(it)]
+    previous_archive = []
+    if rest:
+        unpacked = _unpack_archive(rest[0])
+        if unpacked is not None:
+            previous_archive = unpacked
+            rest = rest[1:]
+    segments = _split_user_segments(rest)
+    if len(segments) <= 1:
+        return items, 0
+    tail = segments[-1]
+    head = segments[:-1]
+    probe_archive = {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "archive"}]}
+    keep_from = 0
+    while keep_from < len(head):
+        remaining = head[keep_from:] + [tail]
+        flat = controls + [probe_archive] + [it for seg in remaining for it in seg]
+        if metric(flat) <= keep_turns:
+            break
+        keep_from += 1
+    if keep_from == 0:
+        return items, 0
+    archived = previous_archive + [
+        _archive_readable(it) for seg in head[:keep_from] for it in seg]
+    archive_msg = {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": ARCHIVE_HEADER},
+            {"type": "input_text", "text": json.dumps(archived, ensure_ascii=False)},
+        ],
+    }
+    kept = [it for seg in head[keep_from:] + [tail] for it in seg]
+    return controls + [archive_msg] + kept, keep_from
+
+
 def _unknown_types(items: Iterable[Any]) -> dict[str, int]:
     seen: dict[str, int] = {}
     for item in items or []:

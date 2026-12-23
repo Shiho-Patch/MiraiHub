@@ -32,6 +32,8 @@ API_CONTRACT = {
     "fold_rich_items": True,
     "parse_upstream_reported_turns": True,
     "validate": True,
+    "archive_oldest_segments": True,
+    "conservative_turn_load": True,
 }
 
 
