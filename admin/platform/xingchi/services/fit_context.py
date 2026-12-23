@@ -38,8 +38,9 @@
     XINGCHI_CONTEXT_CHARS_PER_TOKEN=2.5  估算比例（保守值，宁多算不少算）
     XINGCHI_MAX_PROMPT_BYTES=0      额外的字节硬上限（0 = 不限，只按 token 算）
 
-估算为什么要保守：中英混排 + base64 图片在不同分词器上差 1.5~2 倍。用 2.5
+估算为什么要保守：中英混排在不同分词器上的 token 密度差距明显。用 3.0
 字符/token 意味着「估算值 ≥ 真实值」，宁可多裁一点也不会把上游喂爆。
+内联图片的 base64 长度只代表文件编码体积，不参与文本字符估算，单独按视觉预算计。
 """
 from __future__ import annotations
 
@@ -179,12 +180,49 @@ def enabled() -> bool:
 # ---------------------------------------------------------------------------
 # 估算
 # ---------------------------------------------------------------------------
+#: 每张内联图片预留的视觉 token。上游按图片切分块，不按 base64 字符数计费；
+#: 不知道具体切图算法时用固定保守预算，避免一张 1 MB 图片被虚估成几十万文本 token。
+INLINE_IMAGE_TOKEN_BUDGET = 4096
+
+
+def _is_inline_base64_image(value) -> bool:
+    """只识别内联图片 data URL；普通文本和远程 URL 仍按原字符数估算。"""
+    if not isinstance(value, str) or value[:11].lower() != "data:image/":
+        return False
+    header_end = value.find(",", 0, 256)
+    return header_end > 0 and value[:header_end].lower().endswith(";base64")
+
+
+def _inline_image_marker() -> str:
+    # 这里只构造**用于计数的副本**，绝不会写回或发送给上游。
+    return "i" * int(INLINE_IMAGE_TOKEN_BUDGET * chars_per_token())
+
+
+def _visual_estimate_value(value):
+    """把内联图片数据替换成视觉预算标记，保留其余 JSON 结构及文本。"""
+    if isinstance(value, list):
+        return [_visual_estimate_value(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    estimated = {}
+    for key, item in value.items():
+        if key == "image_url" and _is_inline_base64_image(item):
+            estimated[key] = _inline_image_marker()
+        elif (key == "image_url" and isinstance(item, dict)
+              and _is_inline_base64_image(item.get("url"))):
+            # Chat Completions 形态：image_url={"url": "data:image/...", ...}
+            estimated[key] = dict(item, url=_inline_image_marker())
+        else:
+            estimated[key] = _visual_estimate_value(item)
+    return estimated
+
+
 def _item_chars(item) -> int:
-    """一条 input 条目占多少字符（等价于序列化后的长度，但不真的序列化两次）。"""
+    """一条 input 条目的估算字符量；内联图片使用视觉预算而非 base64 长度。"""
     if isinstance(item, str):
         return len(item)
     try:
-        return len(json.dumps(item, ensure_ascii=False))
+        return len(json.dumps(_visual_estimate_value(item), ensure_ascii=False))
     except (TypeError, ValueError):
         return len(str(item))
 

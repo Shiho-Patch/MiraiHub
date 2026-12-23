@@ -51,6 +51,51 @@ def test_small_body_is_kept_untouched():
     assert stats["dropped_items"] == 0
 
 
+def test_inline_image_base64_is_not_estimated_as_text():
+    """base64 长度是图片文件体积，不是模型看到的文本 token 数。"""
+    encoded = "A" * 987_310
+    image_url = "data:image/png;base64," + encoded
+    content_variants = [
+        [{"type": "input_image", "image_url": image_url, "detail": "auto"}],
+        [{"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}],
+    ]
+    text_body = {"model": "gpt-6.3-astra",
+                 "input": [_msg("user", encoded)]}
+    assert fc.estimate_tokens(text_body) > 300_000
+    for content in content_variants:
+        body = {"model": "gpt-6.3-astra",
+                "input": [{"type": "message", "role": "user", "content": content}]}
+        assert fc.estimate_tokens(body) < 5_000
+
+
+def test_trimming_preserves_large_inline_image_tool_pair(monkeypatch):
+    """看图结果要参与视觉预算，且裁剪后调用与结果必须成对保留。"""
+    monkeypatch.setenv(fc.BUDGET_ENV, "40000")
+    encoded = "A" * 987_310
+    image_url = "data:image/png;base64," + encoded
+    call = {"type": "custom_tool_call", "call_id": "view-image-1",
+            "name": "view_image", "input": "{}"}
+    output = {"type": "custom_tool_call_output", "call_id": "view-image-1",
+              "output": [
+                  {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                  {"type": "input_image", "image_url": image_url, "detail": "auto"},
+              ]}
+    items = [_msg("developer", "You are Codex.")]
+    items.extend(_msg("user", "%02d %s" % (i, "x" * 20_000)) for i in range(6))
+    items.extend([call, output, _msg("user", "final question")])
+    body = {"model": "gpt-6.3-astra", "input": items}
+
+    fitted, stats = fc.fit(body)
+
+    assert stats["action"] == "trimmed"
+    assert stats["after_tokens"] <= 40000
+    assert call in fitted["input"]
+    assert output in fitted["input"]
+    assert fitted["input"][-1] == items[-1]
+    kept_output = next(item for item in fitted["input"] if item is output)
+    assert kept_output["output"][1]["image_url"] == image_url
+
+
 def test_oversize_body_is_trimmed_under_budget(monkeypatch):
     monkeypatch.setenv(fc.BUDGET_ENV, "40000")   # 40k token ≈ 120k 字符
     body = _big_body(items=60, chunk=10_000)     # ≈ 600 KB → 保留约 20%
