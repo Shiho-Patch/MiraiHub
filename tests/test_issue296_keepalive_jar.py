@@ -118,7 +118,7 @@ def fake_login(monkeypatch):
     saved: list[tuple[str, object]] = []
     called = {"restage": 0, "credential": 0}
 
-    monkeypatch.setattr(wb_login, "start_login", lambda: _FakeSession())
+    monkeypatch.setattr(wb_login, "start_login", lambda **_: _FakeSession())
     monkeypatch.setattr(oneid_jar, "inject", lambda cookies: cookies)
     monkeypatch.setattr(oneid_jar, "save",
                         lambda _db, uid, client: saved.append((uid, client)) or 3)
