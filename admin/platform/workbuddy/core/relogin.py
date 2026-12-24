@@ -254,7 +254,7 @@ def relogin(uid: str, cookies: list[dict], *, db=None, save_jar: bool = True,
     result: dict = {"uid": _mask(uid), "cookies": len(cookies)}
     sess = None
     try:
-        sess = wb_login.start_login()
+        sess = wb_login.start_login(prefer_v2=False)
         _apply_device_hint(sess, uid, db)
         sess.client.cookies = oneid_jar.inject(cookies)
         _restage(sess, wb_login, result)
@@ -333,7 +333,7 @@ def probe(uid: str, cookies: list[dict], *, db=None,
     result: dict = {"uid": _mask(uid), "cookies": len(cookies), "probe": True}
     sess = None
     try:
-        sess = wb_login.start_login()
+        sess = wb_login.start_login(prefer_v2=False)
         _apply_device_hint(sess, uid, db)
         sess.client.cookies = oneid_jar.inject(cookies)
         _restage(sess, wb_login, result)

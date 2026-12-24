@@ -83,6 +83,8 @@ _logger = logging.getLogger("admin.wb_login")
 HOST = "https://www.workbuddy.cn"
 #: OneID（腾讯统一账号）域，短信接口在这里。
 OAUTH2 = "https://oauth2.account.tencent.com"
+#: 2026-12 上游新版登录页（SPA）对应的 auth-v2 signin 接口前缀。
+SIGNIN_V2 = f"{HOST}/auth-v2/realms/copilot/signin"
 
 #: OneID 在 codebuddy 应用上的 client_id（第 4 步返回的 authorize 里带的）。
 ONEID_CLIENT_ID = "ztPxdKSUDy6sAUE7azhv5g0v"
@@ -346,6 +348,10 @@ class PhoneLoginSession:
     #: 设备授权 state（换取客户端凭证的钥匙）。
     plugin_state: str = ""
     plugin_auth_url: str = ""
+    #: 新版 auth-v2 signin 的 session_state；非空表示这次会话走新版短信链路。
+    signin_state: str = ""
+    #: 新版链路里 OneID 选号等场景的中间 ticket。
+    signin_ticket: str = ""
     #: Keycloak 侧中间态。
     kc_url: str = ""
     broker_url: str = ""
@@ -743,10 +749,34 @@ def _envelope_data(obj: dict, step: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def start_login() -> PhoneLoginSession:
+def _start_signin_v2_session(sess: PhoneLoginSession) -> bool:
+    """开启新版 auth-v2 signin 的短信登录会话（2026-12 登录页改版后）。"""
+    try:
+        r = sess.client.get(
+            f"{SIGNIN_V2}/phone/login",
+            params={"platform": "workbuddy"},
+            headers=sess._headers({"Accept": "application/json"}),
+        )
+        obj = _upstream_json(r)
+        state = str(obj.get("session_state") or "")
+        if not state:
+            _logger.warning("wb_login: auth-v2 phone/login 未返回 session_state: %s",
+                            str(obj)[:200])
+            return False
+        sess.signin_state = state
+        _logger.info("wb_login: auth-v2 signin 会话已建立 sid=%s", sess.sid[:8])
+        return True
+    except Exception as exc:                                   # noqa: BLE001
+        _logger.warning("wb_login: auth-v2 signin 启动失败，回退旧链路：%s", exc)
+        return False
+
+
+def start_login(*, prefer_v2: bool = True) -> PhoneLoginSession:
     """第 1-5 步：建会話、拿设备 state、把 Keycloak/OneID 授权链铺到 OneID 首页。
 
-    返回的会话已经可以直接发短信，因此这一步对用户是「瞬时」的。
+    `prefer_v2=True`（默认）：优先走 2026-12 新版 auth-v2 signin（SPA 登录页）的
+    短信链路；失败再回退旧 Keycloak/OneID 授权链。`prefer_v2=False` 仅供
+    relogin/probe 这类明确依赖旧 Keycloak 中间态的调用使用。
     """
     sess = _new_session()
     try:
@@ -767,6 +797,11 @@ def start_login() -> PhoneLoginSession:
             login_session=sess.sid)
         if not sess.plugin_state:
             raise WbLoginError("上游未返回设备授权 state", step="auth_state")
+
+        # 2) 新版 auth-v2 signin 链路（SPA 登录页）；成功则不再走 Keycloak 旧页
+        if prefer_v2 and _start_signin_v2_session(sess):
+            _register_session(sess)
+            return sess
 
         # 2) /console/auth/login → Keycloak（同时下发 console 会话 Cookie）
         r = sess.client.get(
@@ -848,6 +883,41 @@ def send_sms(sess: PhoneLoginSession, mobile: str, country_code: str = "86") -> 
         return _send_sms_locked(sess, mobile, country_code)
 
 
+def _send_sms_v2_locked(sess: PhoneLoginSession, mobile: str, country_code: str) -> dict:
+    """新版 auth-v2 signin：POST /phone/sms 发送验证码（无需 OneID 旧链）。"""
+    phone = f"+{country_code}{mobile}"
+    r = sess.client.post(
+        f"{SIGNIN_V2}/phone/sms",
+        json={"session_state": sess.signin_state, "phone": phone},
+        headers=sess._headers({"Content-Type": "application/json",
+                               "Accept": "application/json"}))
+    obj = _upstream_json(r)
+    if r.status_code >= 400 or (obj.get("error") and not obj.get("status")):
+        msg = str(obj.get("error_description") or obj.get("message")
+                  or obj.get("error") or "发送验证码失败")
+        if str(obj.get("errno") or "") in ("rate_limited", "too_many_requests"):
+            raise WbLoginError("请求验证码过于频繁，请稍后再试", step="sms_send",
+                               upstream=obj)
+        raise WbLoginError(msg, step="sms_send", upstream=obj)
+    status = str(obj.get("status") or "")
+    if status == "captcha_required":
+        raise WbLoginError(
+            "该手机号短时间内请求验证码次数过多，需要完成安全验证。"
+            "请稍后再试，或改用其他手机号/官方页授权。",
+            step="sms_send", reason="need_captcha", upstream=obj)
+    if status not in ("ok", "cooldown"):
+        raise WbLoginError("发送验证码失败（上游返回状态异常）",
+                           step="sms_send", upstream=obj)
+    sess.mobile = mobile
+    sess.country_code = country_code
+    sess.code_sent_at = time.time()
+    if not sess.qimei_hint and sess.device_profile:
+        sess.qimei_hint = str(sess.device_profile.get("qimei36") or "")
+    _logger.info("wb_login: 已发验证码(auth-v2) sid=%s mobile=%s***",
+                 sess.sid[:8], mobile[:3])
+    return {"expires_in": int(obj.get("retry_after") or 60)}
+
+
 def _send_sms_locked(sess: PhoneLoginSession, mobile: str, country_code: str) -> dict:
     """第 6 步：发短信验证码。
 
@@ -862,8 +932,11 @@ def _send_sms_locked(sess: PhoneLoginSession, mobile: str, country_code: str) ->
     """
     country_code = country_code.lstrip("+").strip()
     mobile = normalize_mobile(mobile, country_code)
-    if sess.sms_state_token and (sess.mobile != mobile or sess.country_code != country_code):
+    if (sess.sms_state_token or sess.signin_state) and sess.mobile and (
+            sess.mobile != mobile or sess.country_code != country_code):
         raise WbLoginError("当前会话正在等待验证码，请完成验证后再更换号码", step="mobile")
+    if sess.signin_state:
+        return _send_sms_v2_locked(sess, mobile, country_code)
 
     r = sess.client.post(
         f"{OAUTH2}/v1/auth/sms/code/send",
@@ -1058,7 +1131,7 @@ def verify_sms(sess: PhoneLoginSession, code: str) -> dict:
         if sess.result_cache is not None:
             return sess.result_cache
 
-        if not sess.sms_state_token:
+        if not sess.sms_state_token and not sess.signin_state:
             raise WbLoginError("请先获取验证码", step="code")
 
         result = _verify_sms_locked(sess, code)
@@ -1086,18 +1159,43 @@ def select_account(sess: PhoneLoginSession, index: int) -> dict:
         picks = _choice_rows(sess.accounts)
         if index < 0 or index >= len(picks):
             raise WbLoginError("请选择列表里的账号", step="account_select")
-        account_id = str(sess.accounts[index].get("account_id")
-                         or sess.accounts[index].get("id") or "")
-        if not account_id:
-            raise WbLoginError("这个账号缺少 ID，无法选择，请重新登录", step="account_select")
+        if sess.signin_ticket:
+            # 新版 auth-v2 的账号选择（/signin/account/select）
+            result = _select_signin_account(sess, sess.accounts[index])
+        else:
+            account_id = str(sess.accounts[index].get("account_id")
+                             or sess.accounts[index].get("id") or "")
+            if not account_id:
+                raise WbLoginError("这个账号缺少 ID，无法选择，请重新登录", step="account_select")
 
-        oneid_code = _select_oneid_code(sess, account_id)
-        result = _finish_with_code(sess, oneid_code)
+            oneid_code = _select_oneid_code(sess, account_id)
+            result = _finish_with_code(sess, oneid_code)
         sess.awaiting_choice = False
         sess.result_cache = result
         sess.consumed = True
         sess.consumed_at = time.time()
         return result
+
+
+def _select_signin_account(sess: PhoneLoginSession, account: dict) -> dict:
+    """auth-v2 signin：从 account_select_required 的候选里选一个账号。"""
+    params = {"ticket": sess.signin_ticket}
+    enterprise_id = str(account.get("enterprise_id") or account.get("enterpriseId") or "")
+    user_id = str(account.get("user_id") or account.get("uid") or "")
+    if enterprise_id:
+        params["enterprise_id"] = enterprise_id
+    if user_id:
+        params["user_id"] = user_id
+    r = sess.client.get(f"{SIGNIN_V2}/account/select", params=params,
+                        headers=sess._headers({"Accept": "application/json"}))
+    obj = _upstream_json(r)
+    ticket = str(obj.get("ticket") or "")
+    if r.status_code >= 400 or not ticket:
+        raise WbLoginError(
+            str(obj.get("error_description") or obj.get("message")
+                or "选择登录账号失败"),
+            step="account_select", upstream=obj)
+    return _finish_with_signin_ticket(sess, ticket)
 
 
 def _choice_rows(accounts: list) -> list[dict]:
@@ -1110,10 +1208,13 @@ def _choice_rows(accounts: list) -> list[dict]:
     for item in accounts or []:
         if not isinstance(item, dict):
             continue
-        account_id = str(item.get("account_id") or item.get("id") or "").strip()
+        account_id = str(item.get("account_id") or item.get("id")
+                         or item.get("user_id") or "").strip()
         if not account_id:
             continue
-        name = str(item.get("nickname") or item.get("name") or "").strip()
+        name = str(item.get("nickname") or item.get("name")
+                   or item.get("display_name") or item.get("username")
+                   or "").strip()
         hints: list[str] = []
         for entry in item.get("account_idps") or []:
             idp = (entry or {}).get("idp") if isinstance(entry, dict) else None
@@ -1180,8 +1281,87 @@ def _select_oneid_code(sess: PhoneLoginSession, account_id: str) -> str:
     return code
 
 
+def _verify_sms_v2_locked(sess: PhoneLoginSession, code: str) -> dict:
+    """新版 auth-v2 signin：校验验证码 → finalize 换 token → 生成凭证。"""
+    phone = f"+{sess.country_code}{sess.mobile}"
+    r = sess.client.post(
+        f"{SIGNIN_V2}/phone/verify",
+        json={"session_state": sess.signin_state, "phone": phone,
+              "sms_code": code},
+        headers=sess._headers({"Content-Type": "application/json",
+                               "Accept": "application/json"}))
+    obj = _upstream_json(r)
+    if r.status_code >= 400 or (obj.get("error") and not obj.get("status")):
+        errno = str(obj.get("errno") or "")
+        desc = str(obj.get("error_description") or obj.get("message") or "")
+        if errno == "invalid_sms_code" or "sms code" in desc.lower():
+            raise WbLoginError("验证码错误或已过期，请重新输入",
+                               step="sms_verify", upstream=obj)
+        raise WbLoginError(desc or "验证码校验失败", step="sms_verify",
+                           upstream=obj)
+
+    status = str(obj.get("status") or "")
+    if status == "confirm_bind":
+        confirm_token = str(obj.get("confirm_token") or "")
+        r = sess.client.post(
+            f"{SIGNIN_V2}/phone/confirm",
+            json={"session_state": sess.signin_state,
+                  "confirm_token": confirm_token},
+            headers=sess._headers({"Content-Type": "application/json",
+                                   "Accept": "application/json"}))
+        obj = _upstream_json(r)
+        if r.status_code >= 400 or obj.get("error"):
+            raise WbLoginError(
+                str(obj.get("error_description") or "确认登录失败"),
+                step="sms_verify", upstream=obj)
+        status = str(obj.get("status") or "")
+
+    if status == "ready_to_login":
+        return _finish_with_signin_ticket(sess, str(obj.get("ticket") or ""))
+
+    if status == "oneid_required":
+        # 手机号已验过，但上游还要求经 OneID 账号体系授权/选号。
+        sess.sms_state_token = str(obj.get("state_token") or "")
+        try:
+            accounts, oneid_code = _fetch_login_accounts(sess)
+        except WbLoginError as exc:
+            raise WbLoginError(
+                "该账号需要完成 OneID 验证，请改用「官方页授权（免验证码）」登录",
+                step="sms_verify", upstream=exc.upstream or obj) from exc
+        sess.accounts = accounts
+        if len(accounts) > 1:
+            sess.awaiting_choice = True
+            return {"needs_choice": True, "accounts": _choice_rows(accounts)}
+        if not oneid_code:
+            account_id = str((accounts[0] or {}).get("account_id")
+                             or (accounts[0] or {}).get("id") or "") if accounts else ""
+            oneid_code = _select_oneid_code(sess, account_id or "codebuddy@")
+        if not oneid_code:
+            raise WbLoginError("未能取得 OneID 授权码", step="account_select",
+                               upstream=obj)
+        return _finish_with_code(sess, oneid_code)
+
+    if status == "account_select_required":
+        accounts = [a for a in (obj.get("accounts") or []) if isinstance(a, dict)]
+        if not accounts:
+            raise WbLoginError("上游要求选择登录账号，但候选列表为空",
+                               step="sms_verify", upstream=obj)
+        sess.accounts = accounts
+        sess.signin_ticket = str(obj.get("ticket") or "")
+        if len(accounts) > 1:
+            sess.awaiting_choice = True
+            return {"needs_choice": True, "accounts": _choice_rows(accounts)}
+        return _select_signin_account(sess, accounts[0])
+
+    raise WbLoginError(
+        f"上游未返回可用的登录状态（status={status or '空'}）",
+        step="sms_verify", upstream=obj)
+
+
 def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
     """`verify_sms` 的实际流程（调用方必须已持 `sess.lock`）。"""
+    if sess.signin_state:
+        return _verify_sms_v2_locked(sess, code)
     # 7) 校验验证码
     r = sess.client.post(
         f"{OAUTH2}/v1/auth/sms/code/verify",
@@ -1220,8 +1400,65 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
     return _finish_with_code(sess, oneid_code)
 
 
+def _finish_with_token(sess: PhoneLoginSession, token: dict) -> dict:
+    """拿 auth-v2 签发的 token 直接组装凭证（无需 plugin state / console cookie）。"""
+    account = _fetch_account_by_token(token)
+    built = build_credential_json(token, account,
+                                  qimei_hint=sess.qimei_hint,
+                                  login_path="sms",
+                                  device_profile=sess.device_profile)
+    built = _refresh_personal_sentinel(built, sess)
+    check = validate_credential(built)
+    if not check.ok:
+        raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")
+    _logger.info("wb_login: 登录成功(auth-v2) sid=%s uid=%s",
+                 sess.sid[:8], check.meta.get("uid"))
+    return {"credential": built, "meta": check.meta, "raw_token": token}
+
+
+def _finish_with_signin_ticket(sess: PhoneLoginSession, ticket: str) -> dict:
+    """auth-v2 finalize（response_type=token）换 accessToken → 组装凭证。"""
+    if not ticket:
+        raise WbLoginError("上游未返回登录凭据（ticket）", step="finalize")
+    r = sess.client.get(
+        f"{SIGNIN_V2}/finalize",
+        params={"ticket": ticket, "response_type": "token",
+                "session_state": sess.signin_state},
+        headers=sess._headers({"Accept": "application/json"}))
+    obj = _upstream_json(r)
+    if r.status_code >= 400 or not obj.get("access_token"):
+        msg = str(obj.get("error_description") or obj.get("message")
+                  or obj.get("error") or "换取登录凭证失败")
+        if obj.get("status") == "mfa_required" or "mfa" in msg.lower():
+            msg = "该账号需要二次验证，请改用「官方页授权（免验证码）」登录"
+        raise WbLoginError(msg, step="finalize", upstream=obj)
+    token = {
+        "accessToken": str(obj.get("access_token") or ""),
+        "refreshToken": str(obj.get("refresh_token") or ""),
+        "expiresIn": obj.get("expires_in") or 0,
+        "refreshExpiresIn": obj.get("refresh_expires_in") or 0,
+        "tokenType": str(obj.get("token_type") or "Bearer"),
+        "enterpriseId": str(obj.get("enterprise_id") or ""),
+        "sessionState": sess.signin_state,
+    }
+    return _finish_with_token(sess, token)
+
+
 def _finish_with_code(sess: PhoneLoginSession, oneid_code: str) -> dict:
     """拿到 OneID 授权码之后的收尾：换 console 会话 → 绑定设备 → 取凭证。"""
+    if sess.signin_state:
+        r = sess.client.get(
+            f"{SIGNIN_V2}/oneid/exchange",
+            params={"session_state": sess.signin_state, "code": oneid_code},
+            headers=sess._headers({"Accept": "application/json"}))
+        obj = _upstream_json(r)
+        ticket = str(obj.get("ticket") or "")
+        if r.status_code >= 400 or not ticket:
+            msg = str(obj.get("error_description") or obj.get("message")
+                      or "OneID 授权码换取登录凭据失败")
+            raise WbLoginError(msg, step="account_select", upstream=obj)
+        return _finish_with_signin_ticket(sess, ticket)
+
     # 9-10) 用 code 完成 broker 登录并绑定设备 state
     _exchange_code_for_session(sess, oneid_code)
     _bind_device_state(sess)
