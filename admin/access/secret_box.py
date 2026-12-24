@@ -104,7 +104,7 @@ def _key() -> bytes:
         # 生产环境绝不退化到硬编码回退串（2026-11-28 审查）：
         # 否则「漏配密钥」会静默变成所有人都可复现的固定加密根。
         # 非生产（本地开发/单测）保留 dev 回退，保证零配置能跑。
-        from admin.runtime import env_guard
+        from admin import env_guard
 
         if env_guard.IS_PROD:
             raise RuntimeError(

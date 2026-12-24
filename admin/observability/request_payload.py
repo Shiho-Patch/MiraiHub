@@ -42,7 +42,7 @@ import threading
 import time
 
 from admin.config import settings
-from admin.observability.request_metrics import current
+from admin.request_metrics import current
 
 logger = logging.getLogger(__name__)
 

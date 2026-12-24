@@ -428,9 +428,18 @@ def patch_schedule(sid: int, body: SchedulePatch, _: bool = Depends(require_admi
     if body.name is not None:
         s.name = clean_display_name(body.name, s.name)
     if body.task is not None:
-        if body.task not in TASK_CHOICES:
+        # 必须用 `_task_allowed`（内建 + **平台声明**），不能只查写死的 TASK_CHOICES：
+        # 前端编辑时永远整表提交 `task`，只认 11 个内建名会让**任何平台定时任务**
+        # 一点保存就 400「未知任务类型」—— 表现为「平台任务改不动」。
+        if not _task_allowed(body.task):
             raise HTTPException(status_code=400, detail="未知任务类型")
         s.task = body.task
+        # 任务名换了，归属平台要跟着走，否则调度器去别的平台找 runner，
+        # 结果是「未注册此任务」静默不执行。
+        if body.platform is None:
+            s.platform = _normalize_platform(_task_owner(body.task))
+    if body.platform is not None:
+        s.platform = _normalize_platform(body.platform)
     if body.interval_minutes is not None:
         s.interval_minutes = max(1, body.interval_minutes)
         # 保活只改间隔：必须真的按间隔跑，否则又是一个假设置（#190）。
@@ -491,20 +500,79 @@ def run_now(sid: int, _: bool = Depends(require_admin), db: Session = Depends(ge
         return {"id": s.id, "result": result}
     if s.task == "run_growth_plan":
         return {"id": s.id, "result": start_growth_plan(s, db)}
+    # 面板「执行」= 手动：让保活之类的任务按手动口径跑（永远真刷、覆盖禁用号）。
+    # 用 `sys.modules` 拿模块对象而不是 `from admin import scheduler`：单测会把
+    # `admin.scheduler` 换成桩模块，属性缺失时必须静默降级，不能把「执行」按钮
+    # 打成 500。
+    import sys as _sys
+
+    _sched = _sys.modules.get("admin.scheduler")
+    _cur = getattr(_sched, "_current", None)
+    previous_manual = bool(getattr(_cur, "manual", False)) if _cur is not None else False
+    if _cur is not None:
+        _cur.manual = True
     try:
-        _run = run_task(s.task, db, s)
-        s.last_result = _dump_result(_run)
-    except Exception as e:
-        # 手动执行失败同样要落库，否则界面还显示上一次的成功结果，
-        # 用户会以为这次也成功了。
-        _run = {"ok": False, "error": str(e)}
-        s.last_result = _dump_result(_run)
+        try:
+            _run = run_task(s.task, db, s)
+            s.last_result = _dump_result(_run)
+        except Exception as e:
+            # 手动执行失败同样要落库，否则界面还显示上一次的成功结果，
+            # 用户会以为这次也成功了。
+            _run = {"ok": False, "error": str(e)}
+            s.last_result = _dump_result(_run)
+    finally:
+        if _cur is not None:
+            _cur.manual = previous_manual
     s.last_run_at = now
     s.next_run_at = (now + timedelta(minutes=1) if s.task == "keepalive_tokens"
                      and _run.get("retry_pending") else _next_task_run_at(
                          s, now, _run, completed_at=datetime.utcnow()))
     db.commit()
     return {"id": s.id, "result": _run}
+
+
+@router.post("/sync-builtins")
+def sync_builtin_schedules(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    """一键补齐内置定时任务（**只 insert / 只启用，不覆盖用户改过的行**）。
+
+    ## 为什么需要这个入口
+
+    以前补种只有三条路：进程启动、调度线程每 900s 兜底、以及
+    `POST /api/accounts/import-async` 成功之后。20 个平台自己的账号写入端点
+    （扫描本机 / 授权登录 / 批量注册）都没有 hook，于是新部署与「换了一批号」之后
+    平台任务长期缺失，而且**界面上没有任何办法手动补** —— 用户只能一条条「新建任务」，
+    还要自己填周期。这就是「很多平台的定时任务不存在、也同步不进来」。
+
+    现在：点一下就补齐。幂等 —— 已存在的 (task, platform) 一律不动，
+    只把「因为当时没有账号而被置灰」的行启用。
+    """
+    from admin.scheduler import (ensure_platform_schedules, ensure_schedule_titles,
+                                 bootstrap_schedules)
+
+    created: list[str] = []
+    try:
+        # 全量 bootstrap（含 WorkBuddy 全局任务 + 平台任务 + 标题本地化）。
+        # `require_account=False`（默认）：没有账号的平台也建行，只是置灰。
+        bootstrap_schedules()
+    except Exception as exc:  # noqa: BLE001 - 补齐失败要给可读原因，而不是 500
+        raise HTTPException(status_code=500, detail="同步内置任务失败：%s" % exc)
+
+    try:
+        created = ensure_platform_schedules(db) or []
+        ensure_schedule_titles(db)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="同步内置任务失败：%s" % exc)
+
+    rows = db.query(Schedule).order_by(Schedule.platform.asc(), Schedule.task.asc()).all()
+    disabled = ["%s/%s" % (r.platform, r.task) for r in rows if not r.enabled]
+    return {
+        "ok": True,
+        "created": created,
+        "total": len(rows),
+        "enabled": sum(1 for r in rows if r.enabled),
+        # 置灰的大多是「该平台还没有账号」—— 前端据此提示，而不是当成失败。
+        "disabled": disabled[:50],
+    }
 
 
 @router.delete("/{sid}")

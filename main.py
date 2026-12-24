@@ -13,8 +13,12 @@
 子进程输出实时 tee 到控制台 + logs/ 日志；Ctrl+C / 关闭终端优雅关闭。
 
 用法:
-  python main.py                  # 默认：让服务跑到最新（有实例就换代，没有就后台拉起），
-                                  # 命令会返回。.env / 代码改动用它就生效。
+  python main.py                  # 默认：让服务跑到最新（有实例就换代，没有就拉起）。
+                                  # 在终端里敲时是**前台常驻**：worker 日志实时显示在
+                                  # 这个窗口，Ctrl+C 停止（先排空在途请求）。
+                                  # .env / 代码改动用它就生效。
+  python main.py --detach         # 同上，但后台拉起、等到就绪就还回命令行（不占窗口）
+  python main.py --logs           # 不启动不重启，只在本窗口跟随 logs\admin.log
   python main.py --serve          # 前台常驻启动（守护脚本 / systemd 用；手动调试看日志）
   python main.py --port 8790
   python main.py --host 127.0.0.1
@@ -61,6 +65,105 @@ ROOT = Path(__file__).resolve().parent
 PY = sys.executable  # 用运行本脚本的同一个解释器（venv / 系统都可）
 LOGS = ROOT / "logs"
 LOGS.mkdir(exist_ok=True)
+
+
+def _install_console_utf8() -> None:
+    """把本进程的控制台与标准流统一到 UTF-8（Windows 必做）。
+
+    现场症状：Windows 控制台默认 CP936。子进程（supervisor / worker）把日志写进
+    `logs\\service.out.log` 时用的是**本地编码**，而本进程按 UTF-8 读回来转发到
+    当前窗口 —— 中文整段变成 `���˿ڷ��������У�` 这种乱码，关键启动日志根本
+    没法看。这里两头一起治：
+
+    1. 控制台输出码页切到 65001（本进程打印的中文才不会被 CP936 吞掉）；
+    2. `sys.stdout/stderr` 重新绑定为 UTF-8（写文件/管道时字节一致）。
+
+    子进程那一半由 `_child_env()` 注入 `PYTHONIOENCODING` / `PYTHONUTF8` 保证。
+    全部失败也不能挡住启动，所以整段吞异常。
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:  # noqa: BLE001 - 没有控制台 / ctypes 不可用都无所谓
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - 只影响显示，不影响启动
+            pass
+
+
+def _install_child_no_window() -> None:
+    """本进程没有控制台时，给所有子进程默认加 `CREATE_NO_WINDOW`。
+
+    现场症状：启动时 cmd 黑框一闪一闪。根因是「无控制台的进程再起控制台子进程」
+    —— Windows 会给每个子进程（`icacls` / `netstat` / `powershell` / 平台探针）
+    分配一个新控制台窗口。`admin/managed_worker.py` 已经给 worker 装了一份同样的
+    补丁（`admin/subprocess_quiet.py`），但**监督器自己**（`python main.py --serve`，
+    由后台拉起、没有控制台）没装：它导入 `admin.lifecycle_control`，后者在建控制
+    目录时会跑 `icacls`，于是每次换代都闪一下。
+
+    这里刻意**不 import admin**（`admin/__init__.py` 会把平台模块树拉进来，而
+    启动器必须在依赖自检之前保持零业务依赖），所以自己打一份等价补丁。
+
+    只改缺省值：显式传了 `creationflags` 的调用只是被按位或上标志，行为不变。
+    当前进程**有**控制台（人在 cmd 里直接跑）时不装 —— 那时子进程继承控制台，
+    本来就不闪，装了反而可能把子进程的调试输出藏起来。
+    `WB_CHILD_CONSOLE=1` 可强制不装（需要看子进程窗口时用）。
+    """
+    if os.name != "nt":
+        return
+    if os.getenv("WB_CHILD_CONSOLE"):
+        return
+    flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not flag:
+        return
+    try:
+        if sys.stdout is not None and sys.stdout.isatty():
+            return  # 有控制台：子进程继承，不会新开窗口
+    except Exception:  # noqa: BLE001 - 判断不了就按无控制台处理（宁可安静）
+        pass
+
+    original_popen = subprocess.Popen
+    original_run = subprocess.run
+    original_call = subprocess.call
+
+    class _NoWindowPopen(original_popen):  # type: ignore[misc,valid-type]
+        """必须是**类**，不能是函数：`asyncio.windows_utils.Popen` 在导入期就写
+        `class Popen(subprocess.Popen)`。把它换成函数会直接
+        `TypeError: function() argument 'code' must be code, not str` ——
+        监督器随后 import uvicorn/asyncio 就崩，表现为「启动即缺依赖」。
+        """
+
+        def __init__(self, *args, **kwargs):
+            kwargs["creationflags"] = int(kwargs.get("creationflags") or 0) | flag
+            super().__init__(*args, **kwargs)
+
+    def _with_flag(kwargs: dict) -> dict:
+        kwargs["creationflags"] = int(kwargs.get("creationflags") or 0) | flag
+        return kwargs
+
+    def _run(*args, **kwargs):
+        return original_run(*args, **_with_flag(kwargs))
+
+    def _call(*args, **kwargs):
+        return original_call(*args, **_with_flag(kwargs))
+
+    subprocess.Popen = _NoWindowPopen  # type: ignore[misc]
+    subprocess.run = _run              # type: ignore[assignment]
+    subprocess.call = _call            # type: ignore[assignment]
+
+
+#: 越早越好：`_load_control()` 一旦导入 admin，平台模块与 icacls 就可能起子进程。
+_install_console_utf8()
+_install_child_no_window()
+
 
 #: 运行目录覆盖点（多实例 / 回归测试）：登记文件与每代控制端点都放这里下面。
 RUN_DIR_ENV = "WB_RUN_DIR"
@@ -184,6 +287,11 @@ def _child_env(extra: dict | None = None) -> dict:
     """
     env = os.environ.copy()
     env.update(_dotenv_snapshot())
+    # 子进程的 stdout/stderr 会被重定向到 logs\*.log（不是控制台），此时 Python 按
+    # **本地编码**（CP936）写字节，而父进程按 UTF-8 读回来转发 —— 中文整段乱码。
+    # 强制 UTF-8 让「写日志的一方」和「读日志的一方」字节一致。
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env
@@ -1157,6 +1265,90 @@ def _remove_pidfile() -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# 运行标记（崩溃取证）
+#
+# 现场问题：「服务自己退了，日志里什么都没有」。被任务管理器 / 安装器 / 系统关机
+# 结束掉的进程不会留下任何 Python 痕迹（连 traceback 都没有），下次启动只能看到
+# 「端口没在监听」。这里给每次运行留一个标记文件：正常退出时删掉；下次启动发现
+# 「标记还在、进程已经没了」就能明确说「上一次不是正常结束」。
+# ---------------------------------------------------------------------------
+_RUN_MARKER_PREFIX = "run-"
+
+
+def _run_marker_path(role: str, pid: int) -> Path:
+    return LOGS / ("%s%s-%d.run" % (_RUN_MARKER_PREFIX, role, int(pid)))
+
+
+def _write_run_marker(role: str, *, quitting: bool = False) -> None:
+    """写/更新本进程的运行标记。失败不影响启动。"""
+    try:
+        payload = {
+            "pid": os.getpid(),
+            "role": role,
+            "started": _RUN_MARKER_STARTED,
+            "quitting": bool(quitting),
+            "argv": sys.argv[1:6],
+        }
+        _run_marker_path(role, os.getpid()).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _clear_run_marker(role: str) -> None:
+    try:
+        _run_marker_path(role, os.getpid()).unlink()
+    except Exception:
+        pass
+
+
+def _report_unended_runs() -> None:
+    """启动时报告「上次没正常结束」的运行（标记在、进程已不在）。"""
+    try:
+        markers = sorted(LOGS.glob("%s*.run" % _RUN_MARKER_PREFIX))
+    except Exception:
+        return
+    for path in markers:
+        try:
+            # utf-8-sig：手写/外部工具写下的标记可能带 BOM，json.loads 会直接抛。
+            payload = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+        except Exception:
+            payload = {}
+        pid = payload.get("pid")
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            pid = 0
+        if not pid:
+            # 内容读不出来时从文件名兜底（run-<role>-<pid>.run）：
+            # 标记文件本身就是「上次没走完收尾」的证据，不该因为内容坏了就静默跳过。
+            tail = path.stem.rsplit("-", 1)[-1]
+            pid = int(tail) if tail.isdigit() else 0
+        # 判不出「进程还在不在」时**当它还在**：宁可留着标记下次再看，
+        # 也不要误报「上次崩了」（pid 可能被复用）。
+        if not pid or _pid_alive(pid):
+            continue
+        started = payload.get("started") or "?"
+        if payload.get("quitting"):
+            _log("[main] 上一次运行（pid %d，%s 开始）**在退出过程中被中断**："
+                 "说明它收到了停止信号但没走完收尾（可能被强杀 / 断电）。" % (pid, started))
+        else:
+            _log("[main] 上一次运行（pid %d，%s 开始）**没有正常结束**："
+                 "进程是被外部结束的（任务管理器 / 安装器 / 系统关机）或崩在原生代码里，"
+                 "Python 侧不会留下 traceback。" % (pid, started))
+        _log("[main]   排查入口：logs\\admin.log（尾部）、logs\\service.err.log、"
+             "Windows「事件查看器 → 应用程序」里的 Application Error / Application Hang。")
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+#: 本进程启动时刻（写进运行标记，报告时用）。
+_RUN_MARKER_STARTED = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _port_in_use(host: str, port: int) -> bool:
     """探测端口是否已被监听（用于启动前自检，避免撞端口后疯狂重启）。"""
     import socket
@@ -1164,6 +1356,33 @@ def _port_in_use(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(1.0)
         return s.connect_ex((probe_host, port)) == 0
+
+
+def _windows_reserved_port(port: int) -> bool:
+    """Windows：端口是否落在系统保留段（Hyper-V / WSL / Docker / winnat）。
+
+    现场症状：`bind` 直接失败（`WSAEACCES 10013`），但 `netstat -ano` **什么都查不到**
+    —— 于是卡在「谁占了端口」上白排查。真实原因是这些组件把一段端口划走了，
+    任何进程都绑不上。判定只做提示用：**绝不自动换端口**（端口是部署契约）。
+    """
+    if os.name != "nt":
+        return False
+    out = _run_quiet(["netsh", "interface", "ipv4", "show",
+                      "excludedportrange", "protocol=tcp"], timeout=10.0)
+    if not out:
+        return False
+    import re as _re
+    for line in out.splitlines():
+        match = _re.search(r"(\d+)\s+(\d+)", line.strip())
+        if not match:
+            continue
+        try:
+            start, end = int(match.group(1)), int(match.group(2))
+        except ValueError:
+            continue
+        if start <= int(port) <= end:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1870,7 +2089,21 @@ class Supervisor:
 
     # -- 主循环 -------------------------------------------------------------
     def run(self) -> int:
-        self._start_control()
+        try:
+            self._start_control()
+        except PermissionError as exc:
+            # 现场：另一个所有者还活着（登记可能刚好在换代/被清），它占着控制通道的
+            # 命名管道 —— Windows 上是 `PermissionError: [WinError 5] 拒绝访问`，
+            # 原来直接抛栈到 service.err.log，看起来像网关自己崩了。这里给一句
+            # 能指导下一步的话，并按「端口被占」退出，绝不去抢那个管道。
+            _log("[main] ❌ 控制通道被占用（%s）：本端口上已经有一个所有者进程在运行。"
+                 % exc)
+            _log("    → 查看状态：python main.py --status --port %d" % self.port)
+            _log("    → 让它换代到最新代码：python main.py --restart --port %d"
+                 % self.port)
+            _log("    → 确认可以中断后再强制接管：python main.py --force --port %d"
+                 % self.port)
+            return EXIT_PORT_FOREIGN
         self.install_signals()
         self.write_registry(phase_hint="starting")
         _write_pidfile()
@@ -1956,6 +2189,11 @@ class Supervisor:
         for flags in flag_options:
             spawn: dict = {"cwd": str(ROOT), "env": env,
                            "start_new_session": True, "text": True, "bufsize": 1}
+            # 子进程现在固定按 UTF-8 写（见 _child_env 的 PYTHONIOENCODING）。
+            # 不显式指定编码，管道会被按本地 CP936 解码，中文在 admin.log 与
+            # 当前窗口里都是乱码。
+            spawn["encoding"] = "utf-8"
+            spawn["errors"] = "replace"
             if flags:
                 spawn["creationflags"] = flags
             try:
@@ -2816,6 +3054,9 @@ def _tail_new_lines(path: Path, offset: int) -> tuple[list, int]:
 
     只吃到最后一个是换行的位置：多字节字符被截在中间时宁可下一轮再读，
     也不要把半截中文打进控制台。文件被轮转/截断时自动从头开始。
+
+    解码按 UTF-8 优先、失败再退 GBK/CP936：升级前写下的旧日志是本地编码，
+    升级后新日志是 UTF-8（`_child_env` 强制），两种都得能读。
     """
     size = _file_size(path)
     if size < offset:  # 被截断（重启时清过日志）
@@ -2832,8 +3073,55 @@ def _tail_new_lines(path: Path, offset: int) -> tuple[list, int]:
     if cut < 0:
         return [], offset
     body = chunk[:cut + 1]
-    text = body.decode("utf-8", "replace")
+    text = _decode_log_bytes(body)
     return [line for line in text.splitlines() if line.strip()], offset + len(body)
+
+
+def _decode_log_bytes(body: bytes) -> str:
+    """把日志字节解成文本：UTF-8 优先，失败退 GBK/CP936，最后才 replace。"""
+    for enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return body.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return body.decode("utf-8", "replace")
+
+
+def _is_interactive() -> bool:
+    """当前进程是不是「人在终端里敲的」（stdout 是 tty）。"""
+    try:
+        return bool(sys.stdout) and sys.stdout.isatty()
+    except Exception:  # noqa: BLE001 - 判断不了就当非交互（走后台语义）
+        return False
+
+
+def _follow_log(path: Path, *, backfill_bytes: int = 8192) -> int:
+    """在当前窗口实时跟随日志，直到 Ctrl+C（不影响后台服务）。
+
+    解决的是「关键日志看不到」：`python main.py` 默认把服务交给后台所有者后
+    就返回，worker 的启动日志、平台装配结果、定时任务初始化全在
+    `logs\\admin.log` 里，没人看。这里把尾巴接上，出错也只丢行、不退出。
+    """
+    if not path.is_file():
+        _log("[main] 日志文件还不存在：%s" % path)
+        return EXIT_OK
+    size = _file_size(path)
+    offset = max(0, size - backfill_bytes)
+    lines, offset = _tail_new_lines(path, offset)
+    if offset and lines:
+        lines = lines[1:]  # 从文件中间起读时，首行可能是半截
+    for line in lines:
+        _log("   \u2502 " + line.rstrip())
+    _log("[main] 正在跟随 %s（Ctrl+C 只停止跟随，服务继续运行）" % path)
+    try:
+        while True:
+            lines, offset = _tail_new_lines(path, offset)
+            for line in lines:
+                _log("   \u2502 " + line.rstrip())
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        _log("[main] 已停止跟随（服务仍在运行）")
+        return EXIT_OK
 
 
 def _start_detached(host: str, port: int, args) -> int:
@@ -2929,6 +3217,29 @@ def _start_detached(host: str, port: int, args) -> int:
         time.sleep(1.0)
 
 
+def _wants_foreground(args) -> bool:
+    """默认语义下要不要「占住这个窗口」把服务跑起来。
+
+    判定顺序（先明确意图，再看环境）：
+
+    * `--detach`：明确要后台（守护脚本 / 计划任务 / 不想占窗口）。
+    * `--serve`：本来就是前台常驻（守护脚本用它拉起所有者）。
+    * `--restart` / `--reload`：`scripts\\restart.ps1` 等脚本靠「等就绪就返回」
+      拿退出码，保持后台语义 —— 改成前台会让这些脚本永远不返回。
+    * 其余（人在终端里敲 `python main.py`）：**前台常驻 + 实时日志**。
+      后台拉起会让窗口在服务就绪后立刻还回提示符，平台装配、定时任务初始化、
+      账号池加载这些关键启动日志只留在 `logs\\admin.log` 里 —— 这就是「关键日志
+      无法显示在这个启动的 cmd 内」的根因。
+    """
+    if getattr(args, "detach", False):
+        return False
+    if getattr(args, "serve", False):
+        return True
+    if getattr(args, "restart", False) or getattr(args, "reload", False):
+        return False
+    return _is_interactive()
+
+
 def _cmd_start(args) -> int:
     """普通启动 / --restart：先问所有者状态，再决定是报状态、重启还是启动。"""
     # 真正启动时才写 .env（--status / --stop 不碰用户文件），且只写带 @new 的分节。
@@ -2943,22 +3254,38 @@ def _cmd_start(args) -> int:
         _log("[main] 提示：模板里有 %d 个新配置分节尚未写入 .env，"
              "查看：python main.py --env-diff" % len(_ENV_PENDING))
     host, port = _resolve_host_port(args)
+    if os.name == "nt" and not _port_in_use(host, port) and _windows_reserved_port(port):
+        _log("[main] ⚠️  端口 %d 落在 Windows 保留段（Hyper-V / WSL / Docker / winnat）："
+             "现在没人监听，但绑定会直接失败（10013），netstat 也查不到占用者。" % port)
+        _log("    → 换一个端口：python main.py --port %d" % (int(port) + 1))
+        _log("    → 查看保留段：netsh interface ipv4 show excludedportrange protocol=tcp")
     serve = bool(getattr(args, "serve", False))
+    foreground = _wants_foreground(args)
     live = _find_live_owner(port)
     if live is not None:
         if serve:
             # 启动器语义（守护脚本 / systemd）：已经在跑就只报告，绝不打断。
             return _report_existing(live, args)
         # 默认语义：把正在跑的那份换成最新 .env 与磁盘上的代码，幂等。
-        return _restart_owner(live, args)
+        rc = _restart_owner(live, args)
+        if foreground and rc == EXIT_OK:
+            # 换代完成：把这个窗口接到 worker 日志上。否则「关键日志」（平台装配、
+            # 定时任务初始化、账号池加载）只落在 logs\admin.log 里，窗口直接还回
+            # 提示符，用户只能自己去翻文件。
+            return _follow_log(LOGS / "admin.log")
+        return rc
     removed = _clear_stale_registries(port)
     if removed:
         _log("[main] 清理了已退出的所有者登记：%s" % ", ".join(removed))
         _clean_stale_pidfile()
-    if not serve:
+    if not serve and not foreground:
         # 默认语义且当前没实例：后台拉起，等到就绪再把提示符还给你。
-        # 前台常驻只留给 --serve（守护脚本 / systemd），手动命令不该占着窗口。
+        # 前台常驻留给 --serve（守护脚本 / systemd）与交互式终端（见 _wants_foreground）。
         return _start_detached(host, port, args)
+    if foreground and not serve:
+        _log("[main] 交互式启动：服务在本窗口前台常驻，worker 日志实时显示。")
+        _log("[main]   后台启动并立即返回：python main.py --detach")
+        _log("[main]   只看日志不启动：python main.py --logs")
     outcome = _drain_orphan(port, origin="start", wait=_orphan_wait(args))
     if outcome == "unreachable":
         _print_manual_recovery(
@@ -3057,6 +3384,17 @@ def _early_duplicate_exit(argv) -> int | None:
 
 def main(argv=None) -> int:
     early_argv = list(sys.argv[1:] if argv is None else argv)
+    # 崩溃取证：先报告「上一次没正常结束」的运行，再登记本次运行。
+    # 只在真正会拉起/守护服务的路径上做（--status / --stop 这类查询不该写标记）。
+    _report_unended_runs()
+    _write_run_marker("supervisor")
+    try:
+        return _main_inner(early_argv, argv)
+    finally:
+        _clear_run_marker("supervisor")
+
+
+def _main_inner(early_argv: list, argv) -> int:
     # 重复启动的快速出口只在 --serve（守护脚本 / systemd）下有意义：那时「再启动
     # 一次」是误操作，必须几百毫秒内说完就退。默认模式（什么参数都不给）的语义
     # 是「让服务跑到最新」，本来就要读登记、走控制通道，不能在这里被拦掉。
@@ -3089,6 +3427,13 @@ def main(argv=None) -> int:
     ap.add_argument("--serve", action="store_true",
                     help="前台常驻启动（守护脚本 / systemd 用）。不给它就是"
                          "「让服务以最新 .env 与代码跑起来，然后交还命令行」")
+    ap.add_argument("--detach", action="store_true",
+                    help="强制后台拉起：等到服务就绪就交还命令行（不占窗口）。"
+                         "在终端里直接跑 python main.py 时默认是前台常驻 + 实时日志，"
+                         "要回到「拉起即返回」的老行为就加它")
+    ap.add_argument("--logs", action="store_true",
+                    help="不启动也不重启任何东西，只在本窗口跟随 logs\\admin.log"
+                         "（Ctrl+C 退出跟随，服务继续运行）")
     ap.add_argument("--restart", action="store_true",
                     help="重启的显式写法。默认行为已经是重启，保留它只为兼容旧脚本")
     ap.add_argument("--reload", action="store_true",
@@ -3126,6 +3471,8 @@ def main(argv=None) -> int:
         return _cmd_clean_stale(args)
     if args.status:
         return _cmd_status(args)
+    if args.logs:
+        return _follow_log(LOGS / "admin.log")
     return _cmd_start(args)
 
 if __name__ == "__main__":  # pragma: no cover - 脚本入口

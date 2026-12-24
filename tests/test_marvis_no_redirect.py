@@ -119,7 +119,7 @@ check("_NoRedirect 作为 build_opener 位置参数", _pos)
 check("有兼容降级（老版 upstream_http 也能用）",
       "accepts" in src and "inspect.signature" in src)
 
-up = open("admin/upstream_http.py", encoding="utf-8").read()
+up = open("admin/networking/upstream_http.py", encoding="utf-8").read()
 check("build_opener 支持 extra_handlers",
       "extra_handlers" in up and "for handler in extra_handlers" in up)
 

@@ -23,7 +23,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const toast = useToast()
 
-const form = reactive({ name: '', maxInFlight: null as number | null })
+const form = reactive({ name: '', maxInFlight: null as number | null, tags: '' })
 const error = ref('')
 const saving = ref(false)
 
@@ -33,6 +33,7 @@ watch(
     if (!show || !props.row) return
     form.name = props.row.name
     form.maxInFlight = props.row.raw.max_in_flight ?? null
+    form.tags = (props.row.tags || []).join(', ')
     error.value = ''
   },
   { immediate: true },
@@ -52,6 +53,11 @@ async function save(): Promise<void> {
     await patchAccount(target.id, {
       name,
       max_in_flight: form.maxInFlight === null ? null : Number(form.maxInFlight),
+      // 标签：逗号/顿号/空格分隔都行，后端统一清洗（去元字符、限长、限 8 个）。
+      tags: form.tags
+        .split(/[,，、\s]+/)
+        .map((tag) => tag.trim())
+        .filter(Boolean),
     })
     toast.success(t('page.accounts.saved', { name }))
     emit('update:show', false)
@@ -90,6 +96,14 @@ async function save(): Promise<void> {
         v-model:value="form.maxInFlight"
         :min="0"
         :placeholder="t('page.accounts.editMaxPlaceholder')"
+        clearable
+      />
+    </FormField>
+    <FormField :label="t('page.accounts.editTags')" :hint="t('page.accounts.editTagsHint')">
+      <n-input
+        v-model:value="form.tags"
+        :placeholder="t('page.accounts.editTagsPlaceholder')"
+        maxlength="120"
         clearable
       />
     </FormField>

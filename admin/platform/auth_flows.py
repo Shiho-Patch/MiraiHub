@@ -257,6 +257,18 @@ FLOWS: dict[str, dict[str, Any]] = {
             "body": {"code": "form.value"},
         },
     },
+    # ------------------------------------------------------------------ Bohrium
+    # 服务端起独立 profile 的浏览器登录，CDP 读 brmToken 落库（三档环境见 services/live.py）。
+    "bohrium": {
+        "kind": "browser",
+        "begin": {"path": "/api/bohrium/auth/start"},
+        "poll": {
+            "path": "/api/bohrium/auth/poll",
+            "query": {"session": "session.session|sid|auth_id|id"},
+        },
+        "cancel": {"path": "/api/bohrium/auth/cancel", "query": {"session": "session.session|sid"}},
+        "authorizeLabelKey": "add.method.authorize",
+    },
     # ---------------------------------------------------------------- 千问办公
     # ---------------------------------------------------------------- 百度搭子
     # 手机号 + 短信验证码（百度 passport `regphonesend` / `login`）。

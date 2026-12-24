@@ -9,9 +9,12 @@ _ALIASES = {
     'admin.account_binding': 'admin.routing.account_binding',
     'admin.account_health': 'admin.accounts.account_health',
     'admin.account_onboarding': 'admin.accounts.account_onboarding',
+    'admin.account_tags': 'admin.accounts.account_tags',
     'admin.agent': 'admin.media.agent',
     'admin.alerting': 'admin.observability.alerting',
     'admin.auth_locks': 'admin.accounts.auth_locks',
+    'admin.ban_recheck': 'admin.accounts.ban_recheck',
+    'admin.billing': 'admin.billing_services.billing',
     'admin.capacity_queue': 'admin.routing.capacity_queue',
     'admin.client_identity': 'admin.clients.client_identity',
     'admin.client_ip': 'admin.access.client_ip',
@@ -20,12 +23,17 @@ _ALIASES = {
     'admin.credential_expiry': 'admin.accounts.credential_expiry',
     'admin.credit_journal': 'admin.observability.credit_journal',
     'admin.credits': 'admin.billing_services.credits',
+    'admin.daily_activity': 'admin.platform.workbuddy.services.daily_activity',
     'admin.device_identity': 'admin.clients.device_identity',
+    'admin.dynamic_text': 'admin.platform.qoder.core.dynamic_text',
     'admin.env_guard': 'admin.runtime.env_guard',
     'admin.env_sync': 'admin.runtime.env_sync',
     'admin.export_files': 'admin.runtime.export_files',
     'admin.export_guard': 'admin.runtime.export_guard',
     'admin.gateway_limits': 'admin.routing.gateway_limits',
+    'admin.growth_center': 'admin.platform.workbuddy.services.growth_center',
+    'admin.growth_plan': 'admin.platform.workbuddy.services.growth_plan',
+    'admin.growth_plans': 'admin.platform.workbuddy.services.growth_plans',
     'admin.health': 'admin.observability.health',
     'admin.http_keepalive': 'admin.networking.http_keepalive',
     'admin.http_shared': 'admin.networking.http_shared',
@@ -60,6 +68,7 @@ _ALIASES = {
     'admin.proxy_pool': 'admin.networking.proxy_pool',
     'admin.public_auth': 'admin.access.public_auth',
     'admin.ratelimit': 'admin.access.ratelimit',
+    'admin.real_credits': 'admin.platform.workbuddy.services.real_credits',
     'admin.request_audit': 'admin.observability.request_audit',
     'admin.request_metrics': 'admin.observability.request_metrics',
     'admin.request_payload': 'admin.observability.request_payload',
@@ -72,6 +81,7 @@ _ALIASES = {
     'admin.schedule_claim': 'admin.jobs.schedule_claim',
     'admin.schedule_timing': 'admin.jobs.schedule_timing',
     'admin.scheduler': 'admin.jobs.scheduler',
+    'admin.scheduler_service': 'admin.jobs.scheduler_service',
     'admin.secret_box': 'admin.access.secret_box',
     'admin.security': 'admin.access.security',
     'admin.selection_order': 'admin.routing.selection_order',
@@ -80,6 +90,7 @@ _ALIASES = {
     'admin.sms_budget': 'admin.access.sms_budget',
     'admin.sse_frames': 'admin.media.sse_frames',
     'admin.stats_cache': 'admin.observability.stats_cache',
+    'admin.subprocess_quiet': 'admin.runtime.subprocess_quiet',
     'admin.traffic_stats': 'admin.observability.traffic_stats',
     'admin.ui_updates': 'admin.runtime.ui_updates',
     'admin.upstream_auth_guard': 'admin.networking.upstream_auth_guard',
@@ -155,4 +166,9 @@ def _legacy_platform():
         _ALIASES.update(getattr(module, "LEGACY_MODULES", {}))
 
 
-_legacy_platform()
+#: 平台旧别名是**可选**的：默认平台的包没装/装不上时，82+ 条核心别名（上面那张表）
+#: 已经随 `sys.meta_path.append(_Redirect)` 生效了，不能因为它再把整个 admin 装崩。
+try:
+    _legacy_platform()
+except Exception:  # noqa: BLE001 - 只影响平台旧路径，不影响核心别名
+    pass

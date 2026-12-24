@@ -66,7 +66,7 @@ def create_admin_token(sid: str = "") -> str:
     4 小时过期）；只有数据库不可用的测试环境才退化成无 sid 令牌，而那种令牌
     仅在"开发默认密钥 + 非生产"时被接受（见 `verify_admin_token`）。
     """
-    from admin.access import session_store
+    from admin import session_store
 
     if sid:
         return _encode(sid)
@@ -125,8 +125,7 @@ def verify_admin_token(token: str | None, request: Request | None = None,
 
     返回解码后的 payload（调用方要 `sid` 时用得上），失败抛 401。
     """
-    from admin.runtime import env_guard
-    from admin.access import session_store
+    from admin import env_guard, session_store
     from admin.db import SessionLocal
 
     payload = decode_admin_token(token)
@@ -190,7 +189,7 @@ def csrf_ok(request: Request) -> bool:
     攻击者能跨站发请求时带不上自定义头；能读 Cookie 的只有同源脚本 ——
     而到了那一步，CSP 的 `connect-src 'self'` 才是最后一道闸。
     """
-    from admin.access import session_store
+    from admin import session_store
 
     cookie = request.cookies.get(session_store.CSRF_COOKIE) or ""
     header = request.headers.get(session_store.CSRF_HEADER) or ""
@@ -341,7 +340,7 @@ def audit_secret_access(request: Request | None, action: str, target: str = "") 
     ip = sid = ua = ""
     try:
         if request is not None:
-            from admin.access.client_ip import request_ip
+            from admin.client_ip import request_ip
             ip = request_ip(request)
             ua = (request.headers.get("user-agent") or "")[:120]
             token = (request.cookies.get("admin_session")
@@ -414,7 +413,7 @@ def check_quota(key: ApiKey) -> None:
     if key.status != "active":
         raise HTTPException(status_code=403, detail={"error": {"message": "API Key 已停用", "type": "key_disabled"}})
     # 第 5 轮：金额列在 MySQL 上是 DECIMAL；NULL / Decimal 统一按 float 比较（NULL 以前 TypeError → 500）
-    from admin.billing_services.money import as_float
+    from admin.money import as_float
 
     if not key.unlimited and as_float(key.credit_used) >= as_float(key.credit_limit):
         raise HTTPException(

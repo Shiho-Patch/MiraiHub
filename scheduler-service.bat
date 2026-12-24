@@ -16,8 +16,9 @@ echo ========================================
 echo   MiraiHub Scheduler Service - Start
 echo ========================================
 echo.
-echo 把定时任务（每日签到 / 成长任务 / 保活）放到独立进程里跑，
-echo 不再和对话共用数据库连接池与事件循环。
+echo Scheduled jobs (daily check-in, growth tasks, keep-alive) run in their own
+echo process so they no longer share the database pool and event loop with chat
+echo requests.
 echo.
 %PS% -Start
 set "RC=%ERRORLEVEL%"

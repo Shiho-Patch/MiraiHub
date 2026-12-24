@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
-from typing import Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -19,6 +19,7 @@ from sqlalchemy import func, case
 
 from admin import backend, jobrunner, wb_login, upstream_errors
 from admin.account_binding import binding_owners, scope_accounts
+from admin.account_tags import add_tags, dump_tags, parse_tags, remove_tags
 from admin.credential_codec import CredentialDecodeError, encrypt_credential, normalize_credential
 from admin.config import settings
 from admin.db import SessionLocal, get_db
@@ -91,8 +92,14 @@ def _parse_backup_records(text: str, *, preserve_errors: bool = False) -> list[d
     """
     if preserve_errors:
         # Xingchi alone needs safe bad-row placeholders and wrapper expansion.
-        from admin.platform.xingchi.services.accounts import _records_of
-        return _records_of(text)
+        # 平台目录可能被裁剪掉：这里必须容错，否则「解析备份」会直接 500
+        # （无 try 的模块级 import 是删平台后最典型的崩点）。
+        try:
+            from admin.platform.xingchi.services.accounts import _records_of
+        except Exception:  # noqa: BLE001 - 平台缺失时退回通用解析
+            _logger.warning("xingchi 平台不可用：备份按通用 JSON/JSONL 解析")
+        else:
+            return _records_of(text)
     text = (text or "").strip()
     if not text:
         return []
@@ -144,6 +151,9 @@ def _platform_import_module(storage: str):
 class AccountIn(BaseModel):
     name: Optional[str] = None  # 留空则自动取真实昵称 / uid
     auth_json: str
+    #: 账号标签（企业版 / 个人版等）。数组或逗号串都收，落库前统一清洗。
+    #: 只在账号**还没有**标签时写入：重复上传凭证不该把人工打的标签冲掉。
+    tags: Optional[Any] = None
 
     @validator('name', pre=True)
     def encrypted_name_is_not_a_label(cls, value):
@@ -854,7 +864,7 @@ def _client_auth_dir() -> str:
 
 
 def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,
-                balance: dict | None = None):
+                balance: dict | None = None, tags=None):
     """把凭证里的元信息落到账号记录上。
 
     `profile` 是**上游验证时返回的真实账号信息**。它优先于凭证里声明的值：
@@ -919,6 +929,10 @@ def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,
                     or clean_display_name(meta.get("nickname"))
                     or clean_display_name(uid)
                     or "未命名")
+    # 标签：**只在账号还没有标签时**写。重复上传凭证（同一 uid 再导一次）不该把
+    # 人工打的「企业版」冲掉 —— 那是最容易让人以为标签丢了的地方。
+    if tags and not (getattr(acc, "tags", "") or "").strip():
+        acc.tags = dump_tags(tags)
 
 
 #: 「快过期积分」的判定窗口（天）。
@@ -1220,6 +1234,8 @@ def list_accounts(request: Request = None,
             "bound_key_name": owners[a.id].name if owners.get(a.id) else "",
             "balance_total": a.balance_total,
             "balance_remain": a.balance_remain,
+            # 账号标签（企业版 / 个人版…）。脏数据一律降级成空数组，绝不让列表 500。
+            "tags": parse_tags(getattr(a, "tags", "")),
             "last_sync_at": a.last_sync_at.isoformat() if a.last_sync_at else None,
             "last_used_at": a.last_used_at.isoformat() if a.last_used_at else None,
             "created_at": a.created_at.isoformat() if a.created_at else None,
@@ -1602,14 +1618,16 @@ def add_account(body: AccountIn, request: Request = None,
     if dup:
         # 重复上传 = 用新凭证覆盖 + 刷新余额（原来直接 return，
         # 于是重传一份新凭证后列表还显示旧余额，看起来「没生效」）
-        _apply_meta(dup, body.auth_json, profile=profile, balance=balance)
+        _apply_meta(dup, body.auth_json, profile=profile, balance=balance,
+                    tags=getattr(body, "tags", None))
         db.commit()
         _post_login_automation(dup.id, dup.name or dup.uid)
         return {"id": dup.id, "name": dup.name, "ok": True,
                 "duplicated": True,
                 "message": f"该账号已存在（id={dup.id}），已用新凭证覆盖更新"}
     acc = Account(name=clean_display_name(body.name)) if body.name else Account()
-    _apply_meta(acc, body.auth_json, profile=profile, balance=balance)
+    _apply_meta(acc, body.auth_json, profile=profile, balance=balance,
+                tags=getattr(body, "tags", None))
     db.add(acc)
     db.commit()
     db.refresh(acc)
@@ -1661,6 +1679,8 @@ class AccountBulkIn(BaseModel):
     """批量动作入参。"""
     action: str = ""
     ids: list[int] = []
+    #: `tag` / `untag` 动作要加/删的标签（单个或多个）。
+    tag: Optional[Any] = None
 
 
 def _platform_checkin_account(db: Session, account: Account):
@@ -1816,6 +1836,8 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
       `delete`   物理删除（不可恢复）
       `refresh`  逐个刷新额度 + token（串行，上游限速友好）
       `check`    逐个探活（只标记状态，不改凭证）
+      `tag`      批量加标签（`tag` 字段给一个或多个标签，如「企业版」）
+      `untag`    批量删标签
 
     **不按当前平台过滤**：勾选本身就是明确意图；跨平台勾选是允许的
     （例如「把所有 0 积分的号停掉」）。每个 id 单独处理，坏一个不影响其余，
@@ -1828,7 +1850,8 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
         raise HTTPException(400, "没有选中任何账号")
     if len(ids) > 2000:
         raise HTTPException(400, "单次最多操作 2000 个账号")
-    if action not in ("enable", "disable", "delete", "refresh", "check"):
+    if action not in ("enable", "disable", "delete", "refresh", "check",
+                      "tag", "untag"):
         raise HTTPException(400, "不支持的批量动作：%s" % action)
 
     rows = db.query(Account).filter(Account.id.in_(ids)).all()
@@ -1836,7 +1859,23 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
     missing = [i for i in ids if i not in found]
     affected, skipped, errors = 0, [], []
 
-    if action in ("enable", "disable"):
+    if action in ("tag", "untag"):
+        # 批量打/删标签：企业版这种「一批号一起标」的场景逐个点太慢。
+        # 标签一律过 account_tags 清洗（去元字符 / 限长 / 限个数），和 PATCH 同口径。
+        wanted = parse_tags(getattr(body, "tag", None))
+        if not wanted:
+            raise HTTPException(400, "tag / untag 需要提供 tag（单个或多个）")
+        for acc_id in ids:
+            account = found.get(acc_id)
+            if account is None:
+                continue
+            current = getattr(account, "tags", "") or ""
+            account.tags = dump_tags(add_tags(current, wanted) if action == "tag"
+                                     else remove_tags(current, wanted))
+            affected += 1
+        db.commit()
+
+    elif action in ("enable", "disable"):
         target = "active" if action == "enable" else "disabled"
         for acc_id in ids:
             account = found.get(acc_id)
@@ -1920,7 +1959,36 @@ def bulk_mutate(body: AccountBulkIn, _: bool = Depends(require_admin),
 
 
 def _refresh_one(storage: str, account: Account, db: Session) -> None:
-    """批量「刷新额度」：优先调平台自己的服务层（口径与单号刷新一致）。"""
+    """批量「刷新额度」：与**单号刷新走同一条**平台分派（registry → `account_ops().refresh`）。
+
+    ## 为什么不再用那 7 个平台的 if 链
+
+    以前这里是 `if storage == "trae" / "loomy" / "qoder" / "wps-lingxi" / "codearts" /
+    "raccoon" / "minimax"` 的硬编码链：
+
+    * 新增平台必须改这里（`admin` 根目录又要多一处平台名）；
+    * 与单号刷新（`refresh_account` → `_refresh_batch_account` → `ops.refresh`）
+      是**两套口径**，迟早漂移；
+    * 平台目录被裁剪时逐个 `from admin.platform.X import …` 都要各自容错。
+
+    现在优先走 registry 钩子；只有平台**没有** `account_ops().refresh`（返回
+    `status=skipped`）才回落历史链，老平台行为完全不变。
+    """
+    from admin.platform import registry
+
+    default_platform = (registry.DEFAULT_PLATFORM or "").strip().lower()
+    if storage and storage != default_platform:
+        result = _refresh_batch_account(db, account)
+        if result.get("ok"):
+            return
+        if result.get("status") != "skipped":
+            # 真的刷失败：抛出让批量入口记进 errors（原来会静默吞掉或用错协议）
+            raise RuntimeError(result.get("reason") or "刷新失败")
+        # 平台没提供 account_ops().refresh：回落历史实现（保持老行为）
+    else:
+        # 默认平台（WorkBuddy）：走通用余额刷新
+        _refresh_balance(account)
+        return
     if storage == "trae":
         from admin.platform.trae.services import accounts as svc
 
@@ -1956,8 +2024,10 @@ def _refresh_one(storage: str, account: Account, db: Session) -> None:
 
         svc.sync_quota(db, account)
         return
-    # 默认平台（WorkBuddy）：走通用余额刷新
-    _refresh_balance(account)
+    # 走到这里说明：不是默认平台、又没有 account_ops().refresh、也不在历史链里。
+    # 绝不能退回 `_refresh_balance()`（那是 WorkBuddy 的凭证协议，拿去刷别的平台
+    # 必然 502，还会给好号加 session_dead_fails 把健康账号标成失效）。
+    raise RuntimeError("平台 %s 没有提供额度刷新实现" % (storage or "?"))
 
 
 def _check_one(storage: str, account: Account, db: Session) -> None:
@@ -2110,13 +2180,15 @@ def _batch_add_core(body: AccountBatchIn, db: Session,
                 old = seen[uid]
                 _apply_meta(old, raw,
                             profile=profile if verify else None,
-                            balance=balance if verify else None)
+                            balance=balance if verify else None,
+                            tags=getattr(item, "tags", None))
                 _flush()
                 _post_login_automation(old.id, old.name or old.uid)
                 skipped += 1
                 continue
             acc = Account(name=clean_display_name(item.name)) if item.name else Account()
-            _apply_meta(acc, raw, profile=profile, balance=balance)
+            _apply_meta(acc, raw, profile=profile, balance=balance,
+                        tags=getattr(item, "tags", None))
             db.add(acc)
             # flush 只发 INSERT、拿回自增 id，比 refresh（多一次 SELECT）便宜得多
             db.flush()
@@ -3451,6 +3523,10 @@ def patch_account(
     if "name" in body:
         # 改名同样要清洗：这里以前是原样写库，等于给「改个名」开了同一条 XSS。
         acc.name = clean_display_name(body["name"], acc.name)
+    if "tags" in body:
+        # 标签会被原样渲染进账号行，和 name 同一条 XSS 面：统一走 account_tags 清洗
+        # （去元字符 / 限长 / 去重 / 限个数）。传 null 或 [] = 清空。
+        acc.tags = dump_tags(body["tags"])
     if "status" in body and body["status"] in ("active", "disabled"):
         acc.status = body["status"]
         if acc.status == "disabled":

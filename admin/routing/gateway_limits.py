@@ -11,7 +11,7 @@ import threading
 import time
 
 from admin.config import settings
-from admin.access.security import GatewayRejected, check_key_current
+from admin.security import GatewayRejected, check_key_current
 
 _lock = threading.Lock()
 _windows = {}
@@ -277,7 +277,7 @@ def snapshot():
 
 def _valid_key_id(token):
     from admin.db import SessionLocal
-    from admin.access.security import get_key_row
+    from admin.security import get_key_row
     with SessionLocal() as db:
         row = get_key_row(db, token)
         return str(row.id) if row and row.status == "active" else None
@@ -295,7 +295,7 @@ def _key_admission_params(token):
     if not token:
         return None, rate, g_conc
     from admin.db import SessionLocal
-    from admin.access.security import get_key_row
+    from admin.security import get_key_row
     with SessionLocal() as db:
         row = get_key_row(db, token)
         if not row or row.status != "active":
@@ -376,7 +376,7 @@ class GatewayAdmissionMiddleware:
 
     async def _admit(self, key, rate, concurrent, start_monitor=None):
         global _total_waiters
-        from admin.observability import request_metrics
+        from admin import request_metrics
         result = await self._acquire_once(key, rate, concurrent)
         if (not isinstance(result, tuple) or not self.wait_timeout
                 or getattr(result, 'reason', '') == 'requests_per_minute'):
@@ -477,7 +477,7 @@ class GatewayAdmissionMiddleware:
             return request.result()
 
         state['timed_out'] = True
-        from admin.observability import request_metrics
+        from admin import request_metrics
         request_metrics.mark_request_error('request_timeout')
         request_metrics.mark_gateway_result(504)
         record = request_metrics.current.get()
@@ -542,7 +542,7 @@ class GatewayAdmissionMiddleware:
         # per-key 并发：解析后的 concurrent 可能与全局不同，须一并传给 allow。
         key, rate, concurrent = await _finish_thread(_key_admission_params, token) if token \
             else (None, *_limits())
-        from admin.observability import request_metrics
+        from admin import request_metrics
         record = request_metrics.current.get()
         if key is not None:
             try:
@@ -551,8 +551,8 @@ class GatewayAdmissionMiddleware:
                 pass
             identities = scope.get('_client_identities', [])
             if identities:
-                from admin.clients.client_identity import remember_request
-                from admin.access.client_ip import request_ip
+                from admin.client_identity import remember_request
+                from admin.client_ip import request_ip
                 from starlette.requests import Request
                 await _finish_thread(remember_request, identities, request_ip(Request(scope)), int(key))
         if record is not None and key is not None:
@@ -606,7 +606,13 @@ class GatewayAdmissionMiddleware:
         except GatewayRejected as exc:
             await stop_monitor()
             request_metrics.mark_gateway_error(exc.status_code, exc.detail)
-            return await JSONResponse(exc.payload(), status_code=exc.status_code)(scope, receive, send)
+            # 队列满 / 排队超时这类「网关侧拒绝」同样不该被 SDK 自动重试放大：
+            # 429/503 + Retry-After + X-Should-Retry: false（见上面 429 分支的说明）。
+            headers = {'X-Should-Retry': 'false'}
+            if exc.status_code in (429, 503):
+                headers['Retry-After'] = '5'
+            return await JSONResponse(exc.payload(), status_code=exc.status_code,
+                                      headers=headers)(scope, receive, send)
         except Exception:
             await stop_monitor()
             return await JSONResponse({'error': {'message': '流量控制服务暂不可用', 'type': 'gateway_unavailable'}},
@@ -627,7 +633,14 @@ class GatewayAdmissionMiddleware:
             return await JSONResponse({'error': {'message': message, 'type': 'rate_limit_exceeded',
                                                 'code': reason, 'limit': limit, 'current': count,
                                                 'retry_after': retry}},
-                                      status_code=429, headers={'Retry-After': str(retry)})(scope, receive, send)
+                                      status_code=429,
+                                      # `X-Should-Retry: false` 是给 SDK 看的：Anthropic /
+                                      # OpenAI 的官方 SDK 收到 429/503 会**自动重试**，
+                                      # 而这里被拒的原因是「这个 Key 的额度/并发满了」——
+                                      # 自动重试只会把队列再打满一遍。Retry-After 给出确切
+                                      # 的等待秒数，客户端按它退避即可。
+                                      headers={'Retry-After': str(retry),
+                                               'X-Should-Retry': 'false'})(scope, receive, send)
         owner = asyncio.current_task()
         async def renew():
             while True:

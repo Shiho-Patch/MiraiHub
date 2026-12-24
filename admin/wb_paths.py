@@ -11,6 +11,12 @@
 """
 import sys as _sys
 
-from admin.platform.workbuddy.core import wb_paths as _impl
+try:
+    from admin.platform.workbuddy.core import wb_paths as _impl
+except ImportError as exc:  # noqa: PERF203
+    raise ImportError(
+        "admin.platform.workbuddy.core.wb_paths 不可用：workbuddy 平台目录缺失或依赖未装。"
+        "本文件（admin/wb_paths.py）只是它的兼容别名。原始错误：%s" % exc
+    ) from exc
 
 _sys.modules[__name__] = _impl

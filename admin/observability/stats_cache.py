@@ -123,7 +123,7 @@ def _redis_put(key, value, ttl):
     try:
         # 第 5 轮：MySQL DECIMAL 聚合偶尔回 Decimal；default=str 会把它写成字符串 "1.23"，
         # 别的 worker 从 L2 读回来就是字符串（前端显示 / 再做加法都错）→ Decimal 转 float
-        from admin.billing_services.money import json_default
+        from admin.money import json_default
 
         payload = json.dumps(value, ensure_ascii=False, default=json_default)
         client.setex("wb:stats:" + key[0] + ":" + key[1],
@@ -147,7 +147,7 @@ def _normalize(value):
     """第 5 轮：只在未命中（compute / put）时走一遍，把 MySQL 回来的 Decimal 转 float，
     让 L1 与 L2 拿到同一种数字类型（命中路径不受影响）。"""
     try:
-        from admin.billing_services.money import floatify
+        from admin.money import floatify
 
         return floatify(value)
     except Exception:  # noqa: BLE001 - 缓存永远不能打断业务

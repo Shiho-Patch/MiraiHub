@@ -55,7 +55,7 @@ import threading
 import time
 from typing import Any, Callable, NamedTuple
 
-from admin.runtime import env_guard
+from admin import env_guard
 
 logger = logging.getLogger("admin.lifecycle")
 

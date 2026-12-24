@@ -12,8 +12,7 @@ from datetime import datetime, timezone
 import certifi
 import httpx
 import httpcore  # `_prepare_upload` 的 trace 里要按 httpcore 的网络/超时异常分类
-from admin.observability import request_metrics
-from admin.networking import upstream_dispatch
+from admin import request_metrics, upstream_dispatch
 
 _ssl_context = None
 _ssl_lock = threading.Lock()
@@ -39,6 +38,8 @@ import urllib.request  # noqa: E402  (延迟导入，仅给 urllib 系平台复�
 
 #: 按平台读出口代理的环境变量名模板：`MIRAIHUB_<PLATFORM>_PROXY`。
 PLATFORM_PROXY_ENV_TEMPLATE = "MIRAIHUB_%s_PROXY"
+#: 全局默认出口：平台级变量没配时用它（不配 = 与改动前一致，全部直连）。
+GLOBAL_PROXY_ENV = "MIRAIHUB_UPSTREAM_PROXY"
 
 
 def platform_proxy_env(platform: str) -> str:
@@ -48,8 +49,32 @@ def platform_proxy_env(platform: str) -> str:
     return PLATFORM_PROXY_ENV_TEMPLATE % name
 
 
+def global_proxy_url() -> str:
+    """全局默认出口（`MIRAIHUB_UPSTREAM_PROXY`）；没配返回空串。
+
+    ## 为什么还要一个全局开关
+
+    「这台机器本来就有个出口」是常态（Clash / 公司网关 / 云上 NAT）。
+    但**系统代理设置只对 GUI 与 WinHTTP 应用生效**：Windows 那个
+    「设置 → 代理」写的是 WinINET 注册表，浏览器和 `Invoke-WebRequest`
+    会读，网关这种服务进程不会读（Python 的 urllib 只看环境变量）。
+    于是很容易出现「我明明配了全局代理，网关还是直连超时」。
+
+    这个变量就是那个入口：**配一次，所有没单独配出口的平台都走它**。
+    平台级 `MIRAIHUB_<平台>_PROXY` 仍然优先（上游按出口 IP 做风控，
+    个别平台经常要单独一条住宅出口）。
+
+    缺省空 = 与改动前逐字节一致（直连、不读系统代理）。
+
+    > 想「完全继承系统代理/HTTP_PROXY」用 `ADMIN_UPSTREAM_TRUST_ENV=1`。
+    > 那条路会把注册表里的加速器代理也带进来（TLS 中间人，见
+    > `upstream_trust_env()`），所以默认不用它，而是给一个显式 URL。
+    """
+    return str(os.environ.get(GLOBAL_PROXY_ENV) or "").strip()
+
+
 def platform_proxy_url(platform: str) -> str:
-    """按平台读出口代理；没配返回 ""（= 维持「无代理」直连）。
+    """按平台读出口代理；平台没配则回落全局默认；都没有返回 ""（直连）。
 
     ## 为什么按平台分环境变量
 
@@ -60,6 +85,8 @@ def platform_proxy_url(platform: str) -> str:
     （直连、不读系统代理、不读全局 HTTP_PROXY），不会因为某一个平台要换
     IP 而把全站的出网路径改掉。
 
+    优先级：`MIRAIHUB_<平台>_PROXY` > `MIRAIHUB_UPSTREAM_PROXY`（全局默认）> 直连。
+
     ## 为什么不用 `proxy_endpoints` 表
 
     那张表是**按池**分的（`pool` 列 + `max_concurrency` 槽位），服务对象是
@@ -69,7 +96,8 @@ def platform_proxy_url(platform: str) -> str:
 
     代理 URL 属**部署数据**，一律走环境变量，不写进仓库。
     """
-    return str(os.environ.get(platform_proxy_env(platform)) or "").strip()
+    own = str(os.environ.get(platform_proxy_env(platform)) or "").strip()
+    return own or global_proxy_url()
 
 
 def build_opener(trust_env: bool | None = None, *extra_handlers,
@@ -216,7 +244,7 @@ def connect_timeout() -> float:
     与 httpx 侧（`http_shared.cap_timeout`）共用同一个值：`ADMIN_UPSTREAM_CONNECT_TIMEOUT`，
     默认 10 秒。
     """
-    from admin.networking import http_shared
+    from admin import http_shared
 
     return http_shared.connect_timeout()
 
@@ -615,7 +643,7 @@ def select_account(scope, account):
 async def _prepare_upload(request, scope=None):
     captured = None
     try:
-        from admin.observability.request_payload import capture_upstream
+        from admin.request_payload import capture_upstream
         captured = capture_upstream(request)
     except Exception:
         _logger.warning('Optional upstream request capture failed')
@@ -691,13 +719,34 @@ async def client(request, timeout, limits, *, retry_budget=None):
     recovery = scope.setdefault('_upstream_recovery', {'used': False})
     owned = transport is None
     state = getattr(app, 'state', None)
-    if owned and state is not None and _wb_keepalive_enabled():
+    # 重试路径（dispatch 换候选时置位）：不要复用任何已有连接池 —— HTTP/2 上被
+    # 取消的流会留在池里，重试很可能又走那条卡住的连接。给一个不保留空闲连接的
+    # 独立 transport，用完即关（magpie 的 `netproxy.Fresh` 同理）。
+    fresh = False
+    try:
+        from admin import http_shared
+
+        fresh = http_shared.fresh_upstream_requested()
+    except Exception:  # noqa: BLE001 - 读不到就按不要新连接
+        fresh = False
+    if fresh:
+        transport = None
+        owned = True
+    elif owned and state is not None and _wb_keepalive_enabled():
         # 服务器部署按账号复用连接（默认关，见 `_AccountPools`）；不归本请求所有
         transport = _account_pools(state, limits)
         owned = False
     if owned:
-        transport = httpx.AsyncHTTPTransport(limits=limits, verify=ssl_context(),
-                                             trust_env=upstream_trust_env())
+        if fresh:
+            transport = httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=limits.max_connections
+                                    if limits is not None else None,
+                                    max_keepalive_connections=0,
+                                    keepalive_expiry=0.0),
+                verify=ssl_context(), trust_env=upstream_trust_env())
+        else:
+            transport = httpx.AsyncHTTPTransport(limits=limits, verify=ssl_context(),
+                                                 trust_env=upstream_trust_env())
     kwargs['transport'] = _BorrowedTransport(transport, recovery=recovery,
                                              budget=retry_budget, limits=limits, scope=scope)
     try:

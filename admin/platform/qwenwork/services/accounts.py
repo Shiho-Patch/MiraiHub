@@ -39,6 +39,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from admin.models import Account
+from admin.account_tags import dump_tags, parse_tags
 from admin.security import clean_display_name
 from admin.platform.qwenwork.core import client, endpoints
 
@@ -216,10 +217,27 @@ def apply_context(data: dict, context: dict) -> dict:
                             or user.get("username") or "")
         data["email"] = str(data.get("email") or user.get("email") or "")
         data["tier"] = str(user.get("tier") or "")
+        # 企业版标记（`data.user.is_biz`，见 docs/qwenwork-upstream-recon.md §account-context）。
+        # 以前这里只存 tier、把 is_biz 丢了，于是号池里「企业版 / 个人版」完全分不开。
+        # 取值口径放宽：上游可能是 true / 1 / "1" / "true"，都算企业版。
+        data["is_biz"] = _truthy(user.get("is_biz"))
     plan = root.get("plan") if isinstance(root, dict) else None
     if isinstance(plan, dict):
         data["plan"] = str(plan.get("name") or plan.get("pid") or "")
     return data
+
+
+#: 企业版账号默认打的标签（与人工在后台打的同名标签一致，便于筛选/批量操作）。
+ENTERPRISE_TAG = "企业版"
+
+
+def _truthy(value) -> bool:
+    """上游布尔字段的宽松判定：True / 1 / "1" / "true" / "yes" 都算真。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +414,13 @@ def _upsert(db: Session, payload: dict) -> Account:
     existing.auth_json = json.dumps(payload, ensure_ascii=False)
     existing.status = "active"
     existing.last_sync_at = datetime.utcnow()
+    # 企业版：上游 `is_biz` 为真时写 `enterprise_id` + 默认打「企业版」标签。
+    # 标签只在**还没有**标签时写：人工在后台打的标签不能被一次重新授权冲掉。
+    if _truthy(payload.get("is_biz")):
+        if not (existing.enterprise_id or "").strip():
+            existing.enterprise_id = str(payload.get("uid") or uid or "")
+        if not (getattr(existing, "tags", "") or "").strip():
+            existing.tags = dump_tags([ENTERPRISE_TAG])
     db.commit()
     db.refresh(existing)
     # 入库后后台补刷额度：导入/授权落库原来只写凭证，余额保持 0，
@@ -498,6 +523,9 @@ def public_view(account: Account, *, usage: dict | None = None) -> dict:
         "plan": str(snapshot.get("plan") or data.get("plan") or ""),
         "balance_remain": remaining,
         "balance_total": total,
+        # 标签（企业版等）；平台自己的视图也要带上，否则平台页看不到标签。
+        "tags": parse_tags(getattr(account, "tags", "")),
+        "is_biz": _truthy(data.get("is_biz")),
         "paid_remain": float(snapshot.get("paid") or 0),
         "daily_remain": snapshot.get("daily"),
         "monthly_remain": snapshot.get("monthly"),
@@ -640,14 +668,25 @@ def credits_of(account: Account) -> dict:
 
 
 def _bad_read_result(account: Account, token: str) -> dict:
-    """钱包读数为全 0 时用权威口径兜底（不许编池分配）。"""
+    """钱包读数为全 0 时用权威口径兜底（不许编池分配）。
+
+    ## 交叉验证也读失败时 = **未知**，不是 0
+
+    以前这里 `except` 之后返回 `remaining=0.0`，上层 `sync_quota` 会把它写进
+    `accounts.balance_remain` —— 一次网络抖动就让这个号「看起来额度耗尽」，
+    被选号逻辑摘出池子（`0 不进候选`），甚至被冷却。
+
+    「读不到」和「上游明确说 0」是两回事：后者才该落库。现在读失败时标
+    `unverified=True`，上层据此**不覆盖已知余额**。
+    """
     try:
         context = client.fetch_account_context(token,
                                               account_id=int(account.id or 0))
     except client.UpstreamError as exc:
         logger.info("千问办公账号 %s 额度交叉验证失败：%s", account.id, exc.message)
         return {"total": 0.0, "paid": 0.0, "remaining": 0.0, "misread": False,
-                "source": "wallets", "verify_error": exc.message[:120]}
+                "unverified": True, "source": "wallets",
+                "verify_error": exc.message[:120]}
     remaining = _context_remaining(context)
     if remaining > MISREAD_EPSILON:
         # 坏读：总数可信，分池不可信 → 池全置 null，标 misread
@@ -735,6 +774,23 @@ def sync_quota(db: Session, account: Account) -> dict:
 
     remaining = float(credits.get("remaining") or 0)
     total = float(credits.get("total") or 0)
+    if credits.get("unverified"):
+        # 钱包全 0 且交叉验证也读失败：**未知 ≠ 0**。绝不把 0 写进余额列 ——
+        # 那会让这个号被选号逻辑当成「额度耗尽」摘出池子。保留上一次已知余额，
+        # 只更新同步时间，让下一轮再试。
+        logger.warning("千问办公账号 %s 额度读数无法交叉验证（%s）：保留已知余额，不写 0",
+                       account.id, credits.get("verify_error") or "?")
+        account.last_sync_at = datetime.utcnow()
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        return {"ok": False, "unverified": True,
+                "error": "额度读数无法交叉验证：%s" % (credits.get("verify_error") or "?"),
+                "message": "额度读数无法交叉验证（上游读失败），保留上次已知余额",
+                "retryable": True, "need_login": False,
+                "remain": float(account.balance_remain or 0),
+                "total": float(account.balance_total or 0)}
     account.balance_remain = int(round(remaining))
     account.balance_total = int(round(total))
     account.last_sync_at = datetime.utcnow()

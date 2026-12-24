@@ -6,7 +6,12 @@ from pathlib import Path
 import re
 
 
-_MESSAGES = json.loads((Path(__file__).resolve().parents[1] / 'data' / 'upstream_error_messages.json').read_text(encoding='utf-8'))
+#: 本模块已从 `admin/` 根目录迁进 `admin/networking/`，但资源仍在 `admin/data/`：
+#: `parents[1]` = admin 包根。用它而不是 `with_name('data')`，否则会去找
+#: `admin/networking/data/`（不存在，import 期直接 FileNotFoundError）。
+_ADMIN_ROOT = Path(__file__).resolve().parents[1]
+
+_MESSAGES = json.loads((_ADMIN_ROOT / 'data' / 'upstream_error_messages.json').read_text(encoding='utf-8'))
 
 
 class UpstreamError(RuntimeError):

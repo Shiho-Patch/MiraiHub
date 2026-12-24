@@ -400,7 +400,7 @@ class TimingMiddleware:
         # Keep live IPs consistent with usage logging and IP blocking.
         try:
             from starlette.requests import Request
-            from admin.access.client_ip import request_ip
+            from admin.client_ip import request_ip
             request = Request(scope)
             client_ip = request_ip(request)
             user_agent = request.headers.get('user-agent', '').strip()[:512]
@@ -432,7 +432,7 @@ class TimingMiddleware:
         # 而是被 `PlatformDispatchMiddleware` 直接转给平台网关 —— 只有 ASGI
         # 边界是两条路都经过的唯一位置。
         try:
-            from admin.observability.request_payload import capture as _capture_envelope
+            from admin.request_payload import capture as _capture_envelope
             _capture_envelope({k.decode('latin-1'): v.decode('latin-1')
                                for k, v in (scope.get('headers') or [])})
         except Exception as exc:  # noqa: BLE001 - 缓存失败不影响推理
@@ -444,7 +444,7 @@ class TimingMiddleware:
         _upload_limit = 0
         if True:  # 正文预算按请求现读（运行配置改完立刻生效）
             try:
-                from admin.observability.request_payload import body_wanted as _body_wanted
+                from admin.request_payload import body_wanted as _body_wanted
                 _upload_limit = _body_wanted()
             except Exception:  # noqa: BLE001
                 _upload_limit = 0
@@ -464,7 +464,7 @@ class TimingMiddleware:
         # 不会产生两行；它没建过才补一个。
         try:
             if not scope.get("_wb_traffic_rid"):
-                from admin.observability import traffic_stats
+                from admin import traffic_stats
                 from admin.platform import registry
 
                 _model = ""
@@ -504,7 +504,7 @@ class TimingMiddleware:
                 record['upload_complete'] = not message.get('more_body', False)
                 if record['upload_complete'] and _upload_limit:
                     try:
-                        from admin.observability.request_payload import capture_body as _capture_body
+                        from admin.request_payload import capture_body as _capture_body
                         _capture_body(b''.join(_upload), record['request_bytes'])
                     except Exception:  # noqa: BLE001 - 缓存失败不影响推理
                         pass
@@ -532,7 +532,7 @@ class TimingMiddleware:
                     # 首个响应体 = 上游已经开始回数据，面板阶段推到 streaming。
                     # 只在**第一次**推进时写一次，避免每条 SSE 分片都打 Redis。
                     try:
-                        from admin.observability import traffic_stats
+                        from admin import traffic_stats
 
                         rid = scope.get("_wb_traffic_rid")
                         if rid:
@@ -557,7 +557,7 @@ class TimingMiddleware:
                 record['outcome'] = 'interrupted'
             raise
         finally:
-            from admin.observability.request_payload import release
+            from admin.request_payload import release
             release(record)
             record['total_ms'] = round((time.perf_counter()-start)*1000, 1)
             if record['request_error'] == 'client_disconnected' and not record['upload_complete']:
@@ -594,7 +594,7 @@ class TimingMiddleware:
             # 实时流量统计：**所有** /v1 请求，包括准入拒绝、无号 503、
             # 超时与断开 —— 这些没有账本行，但用户要在面板上看到。
             try:
-                from admin.observability import traffic_stats
+                from admin import traffic_stats
                 from admin.platform import registry
                 state = scope.get('state') or {}
                 platform = state.get('platform') or registry.DEFAULT_PLATFORM
@@ -643,8 +643,8 @@ class TimingMiddleware:
                 pass
             try:
                 if self.persist and record.get('key_id'):
-                    from admin.routing.gateway_limits import _finish_thread
-                    from admin.observability.request_audit import save
+                    from admin.gateway_limits import _finish_thread
+                    from admin.request_audit import save
                     await _finish_thread(save, record)
             finally:
                 current.reset(token)
@@ -690,7 +690,7 @@ def _key_label_from_scope(scope) -> str:
     label = ""
     try:
         from admin.db import SessionLocal
-        from admin.access.security import get_key_row
+        from admin.security import get_key_row
 
         with SessionLocal() as db:
             row = get_key_row(db, raw)

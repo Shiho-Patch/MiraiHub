@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 
-from admin.access.security import GatewayRejected
+from admin.security import GatewayRejected
 
 _queues = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -35,6 +35,17 @@ class CapacityQueue:
         self.generation = 0
 
     def notify(self):
+        """有账号被释放：清掉退避并唤醒队首（**保持既有契约**）。
+
+        `tests/test_capacity_queue.py::test_shared_scope_checks_once_per_tick_and_release_wakes_immediately`
+        明确要求「一次释放就要能立刻重试」—— 全池冷却的 scope 靠这个才不会被
+        `retry_interval` 卡死。所以这里**必须**清 `retry_at` / `ready`。
+
+        已知代价（未改，见 admin/LAYOUT.md）：`notify()` 由每一次 `POOL.release`
+        触发且不区分 scope，于是「全池冷却」的 scope 会被**无关的**释放反复重新
+        武装，持续消耗那个唯一的全局 `active` 槽。要治它得把槽位按 scope 拆开
+        （`active` 从单值改成 `dict[scope, ticket]`），那是行为变更，需要单独灰度。
+        """
         self.generation += 1
         self.retry_at.clear()
         for lane in self.lanes.values():

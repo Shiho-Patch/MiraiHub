@@ -28,14 +28,22 @@ logger = logging.getLogger("admin.platform.qwenwork.platform_gateway")
 PLATFORM = qwen_accounts.PLATFORM
 
 
-def _apply_usage(account, credits: dict) -> None:
-    """把额度写回统一列（与 `sync_quota` 同口径）。
+def _apply_usage(account, credits: dict) -> bool:
+    """把额度写回统一列（与 `sync_quota` 同口径）。返回是否真的写了。
 
     `balance_remain` 只放 **monthly + longterm**（对外口径）：daily 自
     2026-11-01 起上游停发、恒 0，混进来只会让「剩余额度」看着像少了一截。
+
+    `unverified`（钱包全 0 且交叉验证读失败）时**不写**：读不到 ≠ 0，
+    写 0 会让这个号被选号逻辑当成额度耗尽摘出池子（见 services/accounts.py
+    的 `_bad_read_result`）。
     """
     from datetime import datetime
 
+    if credits.get("unverified"):
+        logger.warning("千问办公账号 %s 额度读数无法交叉验证：保留已知余额，不写 0",
+                       getattr(account, "id", "?"))
+        return False
     remaining = float(credits.get("remaining") or 0)
     total = float(credits.get("total") or 0)
     account.balance_remain = int(round(remaining))
@@ -43,6 +51,7 @@ def _apply_usage(account, credits: dict) -> None:
     account.credits_synced_at = datetime.utcnow()
     account.last_sync_at = datetime.utcnow()
     account.credits_snapshot = json.dumps(credits, ensure_ascii=False)[:20000]
+    return True
 
 
 class QwenworkAccountOps:
@@ -425,14 +434,17 @@ class QwenworkAccountOps:
         }
         try:
             credits = qwen_accounts.credits_of(account)
-            _apply_usage(account, credits)
+            applied = _apply_usage(account, credits)
             db.commit()
             stages["credits"] = {
-                "ok": True,
-                "detail": "剩余 %s / %s（%s%s）" % (
-                    credits.get("remaining"), credits.get("total"),
-                    credits.get("source"),
-                    "，坏读已交叉验证" if credits.get("misread") else ""),
+                "ok": bool(applied),
+                "detail": ("读数无法交叉验证：保留已知余额（%s）"
+                           % (credits.get("verify_error") or "上游读失败"))
+                          if not applied else
+                          "剩余 %s / %s（%s%s）" % (
+                              credits.get("remaining"), credits.get("total"),
+                              credits.get("source"),
+                              "，坏读已交叉验证" if credits.get("misread") else ""),
             }
         except client.UpstreamError as exc:
             db.rollback()

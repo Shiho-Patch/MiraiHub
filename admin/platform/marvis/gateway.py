@@ -3260,6 +3260,16 @@ def _open_frame(chunk: bytes) -> bool:
     return head.startswith(_SSE_FIELD_PREFIXES) or head[:1] in (b"{", b"[")
 
 
+async def _run_blocking_read(read, size):
+    """把一次阻塞读放到上游专用线程池；退化时回落到 `asyncio.to_thread`。"""
+    try:
+        from admin import http_shared
+
+        return await http_shared.run_blocking(read, size)
+    except Exception:  # noqa: BLE001 - 专用池不可用时不能因此不转发
+        return await asyncio.to_thread(read, size)
+
+
 async def _iter_upstream(resp):
     """把同步 `HTTPResponse` 的 read 挪到工作线程，避免卡住事件循环。
 
@@ -3296,7 +3306,14 @@ async def _iter_upstream(resp):
     read = getattr(resp, "read1", None) or resp.read
     buf = b""
     while True:
-        chunk = await asyncio.to_thread(read, _STREAM_CHUNK)
+        # 走**上游专用线程池**（`http_shared.run_blocking`，128 线程）而不是默认执行器。
+        #
+        # 原来这里是 `asyncio.to_thread(read, …)`：默认执行器只有 64 线程，而这条读
+        # 调用会**一直阻塞到上游吐数据**（最长 STREAM_IDLE_TIMEOUT=600s），客户端断开
+        # 时线程也不归还。64 条并发 Marvis 流（或 64 次取消泄漏）就把默认执行器占满，
+        # 鉴权 / 选号 / 记账 / 落库全部排队 —— 从外面看就是「Marvis 一慢，全站卡住」。
+        # `run_blocking` 同样带 contextvars，`request_metrics` 上下文不丢。
+        chunk = await _run_blocking_read(read, _STREAM_CHUNK)
         if not chunk:
             break
         buf += chunk

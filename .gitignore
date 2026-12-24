@@ -462,3 +462,16 @@ _tmp/
 wb-runtime-check-*/
 !tests/test_dumate_offline.py
 !tests/test_qwenwork_offline.py
+
+# 已安装的平台插件（zip 装进来的，升级仓库时不该被覆盖/提交）
+/plugins/
+
+
+# Local-only ops & RE probes: host-specific watchdogs and reverse-engineering notes
+# (absolute paths + research artifacts, must not enter the repo)
+_qwen/
+qwenwork-*.mjs
+qwenwork-*.md
+.tmp/
+desktop/version.json.bak-*
+scripts/mysql-watchdog.ps1

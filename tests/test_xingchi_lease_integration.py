@@ -909,9 +909,7 @@ def test_bounded_preopen_retry_and_send_guards(h):
         assert 1 < len(h.opens) <= gw.MAX_TIGHTEN + 1
         assert len({row['key'] for row in h.opens}) == 1
         counts = [gw._count_model_turns(row['body']) for row in h.opens]
-        # 收紧必须真降，且落进上游报的 12 轮以内；具体降到 6 还是 7 取决于预算口径
-        # （旧实现 reported//2，新实现 reported-5），不是这条用例要守的契约。
-        assert counts[1] < counts[0] and counts[1] < 12
+        assert counts[1] < counts[0] and counts[1] <= 6
         before = len(h.opens)
         with pytest.raises(gw.CompactionBlocked):
             await gw._open_upstream('synthetic-key', dict(input=[dict(role='user', content='value')], previous_response_id='synthetic-ref'))

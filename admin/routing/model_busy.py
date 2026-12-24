@@ -26,10 +26,9 @@ def normalize_response(models, response):
 
 
 def get_busy_levels(db, models):
-    from admin import backend
-    from admin.runtime import maintenance
+    from admin import backend, maintenance
     from admin.models import Account
-    from admin.routing.account_binding import scope_accounts
+    from admin.account_binding import scope_accounts
     from sqlalchemy import or_
 
     models = sorted(set(models))

@@ -106,11 +106,21 @@ def mount_platform_routers(app) -> dict:
     result: dict = {"packages": [], "routers": 0, "root_routes": 0,
                     "failed": {}}
     seen: set[str] = set()
+    disabled: set[str] = set()
+    try:
+        from admin.platform import plugin
+
+        disabled = plugin.disabled_ids()
+    except Exception:  # noqa: BLE001 - 读不到启停状态就按全部启用
+        disabled = set()
     for spec in registry.all_platforms(enabled_only=False):
         package = package_of(spec)
         if not package or package in seen:
             continue
         seen.add(package)
+        if package.rsplit(".", 1)[-1] in disabled:
+            logger.info("插件 %s 已停用：跳过其管理接口", package)
+            continue
         try:
             module = importlib.import_module(package)
         except Exception as exc:  # noqa: BLE001 - 目录被裁掉属可降级状态

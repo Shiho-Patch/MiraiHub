@@ -146,7 +146,7 @@ def _ban(ip: str, reason: str) -> None:
     try:
         from admin.db import SessionLocal
         from admin.models import BlockedIP
-        from admin.access.ip_access import invalidate_ip_cache
+        from admin.ip_access import invalidate_ip_cache
 
         with SessionLocal() as db:
             row = db.query(BlockedIP).filter(BlockedIP.ip == ip).first()
@@ -262,7 +262,7 @@ class AbuseGuardMiddleware:
         from fastapi import Request
         from fastapi.responses import JSONResponse
         from starlette.concurrency import run_in_threadpool
-        from admin.access.client_ip import request_ip
+        from admin.client_ip import request_ip
 
         try:
             ip = request_ip(Request(scope))

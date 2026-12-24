@@ -132,7 +132,7 @@ def guard_secret_export(request: Request | None, scope: str, want: bool) -> bool
             "confirm_header": CONFIRM_HEADER, "confirm_value": CONFIRM_VALUE,
         })
     try:
-        from admin.access.security import audit_secret_access
+        from admin.security import audit_secret_access
         audit_secret_access(request, "credential_export", scope)
     except Exception:  # noqa: BLE001 - 审计失败不挡导出（已有确认）
         pass

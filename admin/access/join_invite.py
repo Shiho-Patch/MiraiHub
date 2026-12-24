@@ -103,7 +103,7 @@ def create_invite(db: Session, *, note: str = "", max_uses: int = 1,
     code = generate_code()
     # 绑定当前代次：总闸下一次 toggle 时，这张码会随代次一起失效，
     # 不需要管理员记得手动撤销。
-    from admin.access import join_gate
+    from admin import join_gate
     row = JoinInvite(
         code_hash=_hash_code(code),
         code_prefix=code[:8],
@@ -161,7 +161,7 @@ def _active_invite(db: Session, code: str) -> Optional[JoinInvite]:
     if not code:
         return None
     now = datetime.utcnow()
-    from admin.access import join_gate
+    from admin import join_gate
     candidates = (db.query(JoinInvite)
                   .filter(JoinInvite.enabled == 1,
                           JoinInvite.epoch == join_gate.epoch(db))
@@ -185,7 +185,7 @@ def has_any_invite(db: Session) -> bool:
     保留这个函数是给后台列表展示"当前还有几张能用的码"。
     """
     now = datetime.utcnow()
-    from admin.access import join_gate
+    from admin import join_gate
     rows = (db.query(JoinInvite)
             .filter(JoinInvite.enabled == 1,
                     JoinInvite.epoch == join_gate.epoch(db))
@@ -231,7 +231,7 @@ def check_invite(db: Session, code: str) -> tuple[bool, str]:
     """
     if not code:
         return False, "missing"
-    from admin.access import join_gate
+    from admin import join_gate
     if not join_gate.is_open(db):
         # 总闸关闭时，任何码都不该通过 —— 即使库里还留着上一代的记录。
         return False, "closed"

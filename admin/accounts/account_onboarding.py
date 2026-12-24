@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 def enqueue(ids, platforms):
     from admin.db import SessionLocal
     from admin.models import Account
-    from admin.accounts.post_login import enqueue_resources
+    from admin.post_login import enqueue_resources
     with SessionLocal() as db:
         account_platforms = dict(db.query(Account.id, Account.platform).filter(Account.id.in_(ids)).all())
     remaining = set(platforms)

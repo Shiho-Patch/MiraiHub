@@ -96,7 +96,7 @@ def client_ip_from_request(request) -> str:
       1. 客户端自带假 X-Forwarded-For 首段绕过/摊薄锁定（旧 get_client_ip）；
       2. 不校验对端就信 X-Real-IP —— 任何直连攻击者都能自报 IP。
     """
-    from admin.access.client_ip import request_ip
+    from admin.client_ip import request_ip
     try:
         return request_ip(request)
     except Exception:
@@ -381,7 +381,7 @@ def _send_login_alert(count: int, distinct_ips: int, top: list) -> None:
 
     def _run():
         try:
-            from admin.observability import alerting
+            from admin import alerting
             alerting.notify(event)
         except Exception:  # noqa: BLE001 - 告警失败只记日志
             _logger.warning("后台登录失败告警发送失败", exc_info=True)

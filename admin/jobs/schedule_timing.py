@@ -56,7 +56,7 @@ def _daily_jitter_minutes(schedule) -> float:
             return max(0.0, float(override))
         except ValueError:
             pass
-    from admin.jobs.schedule_timing import timing_of  # 自身模块，保持局部可读
+    from admin.schedule_timing import timing_of  # 自身模块，保持局部可读
 
     mode = timing_of(schedule).mode
     if mode == "weekly":
@@ -80,7 +80,7 @@ def _apply_jitter(target: datetime, minutes: float) -> datetime:
 def next_run_at(schedule, now: datetime) -> datetime:
     timing = timing_of(schedule)
     if timing.mode == "preset" and schedule.task == "keepalive_tokens":
-        from admin.jobs.scheduler import _next_keepalive_at
+        from admin.scheduler import _next_keepalive_at
 
         return _next_keepalive_at(now)
     if timing.mode in ("preset", "interval"):

@@ -323,7 +323,7 @@ def configure_env_file(base: Path) -> list:
                 os.environ[key] = value
     template = _env_template_path()
     try:
-        from admin import env_sync
+        from admin.runtime import env_sync
     except Exception:  # noqa: BLE001 - 配置便利不该挡住启动
         return []
     applied: list[str] = []
@@ -454,7 +454,7 @@ def backend(port: int) -> int:
     # 运行器（admin/managed_worker.py）持有真实的 uvicorn.Server：
     # 封口 -> 等真实计数归零 -> 停服 -> 返回退出码。控制通道的目录与
     # authkey 由父进程用环境变量注入，这里不再自己生成。
-    from admin import managed_worker
+    from admin.jobs import managed_worker
     return managed_worker.serve(
         app, host="0.0.0.0", port=port, proxy_headers=False, log_level="info",
         log_config=None, access_log=False, loop="asyncio", http="h11", ws="none",
@@ -485,7 +485,7 @@ logger = logging.getLogger("desktop")
 
 def _control_module():
     """延迟导入控制通道：桌面父进程不必为了状态查询拉起整包 admin。"""
-    from admin import lifecycle_control
+    from admin.runtime import lifecycle_control
 
     return lifecycle_control
 
@@ -1897,7 +1897,7 @@ class DesktopAPI:
         return {"token": token}
 
     def startup_diagnostic(self):
-        from admin.request_metrics import safe_error_text
+        from admin.observability.request_metrics import safe_error_text
         import platform
         with self._cond:
             phase = self._phase

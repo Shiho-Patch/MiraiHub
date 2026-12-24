@@ -123,7 +123,7 @@ def main():
     from scripts.build_frontend import build_frontend
     build_frontend(ROOT)
 
-    version = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))["version"]
+    version = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8-sig"))["version"]
     if len(tuple(int(v) for v in version.split("."))) != 3:
         raise SystemExit("desktop/version.json must contain a stable x.y.z version")
 

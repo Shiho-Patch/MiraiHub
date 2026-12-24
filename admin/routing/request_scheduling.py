@@ -1,5 +1,5 @@
 """Finite pool sweeps and short database transactions for inference requests."""
-from admin.routing.account_binding import scope_accounts
+from admin.account_binding import scope_accounts
 from admin.models import Account
 
 

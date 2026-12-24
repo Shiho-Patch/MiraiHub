@@ -6,7 +6,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from admin.access.client_ip import request_ip as trusted_request_ip
+from admin.client_ip import request_ip as trusted_request_ip
 from admin.db import SessionLocal
 from admin.models import BlockedIP, ClientIdentity
 
@@ -70,8 +70,8 @@ class IPBlockMiddleware:
     async def __call__(self, scope, receive, send):
         if scope.get('type') != 'http' or not _is_public_gateway_path(scope.get('path', '')):
             return await self.app(scope, receive, send)
-        from admin.access.ip_activity import record_request
-        from admin.clients.client_identity import request_identities
+        from admin.ip_activity import record_request
+        from admin.client_identity import request_identities
         request = Request(scope)
         ip = trusted_request_ip(request)
         identities = request_identities(request)

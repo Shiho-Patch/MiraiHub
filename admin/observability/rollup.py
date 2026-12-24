@@ -574,7 +574,7 @@ def start_backfill_thread(*, interval: float = 300.0) -> None:
             if _stop_event.is_set():
                 break
             try:
-                from admin.observability import retention
+                from admin import retention
                 retention.maybe_run()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("数据保留后台任务失败：%s", exc)

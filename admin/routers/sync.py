@@ -52,6 +52,7 @@ from starlette.concurrency import run_in_threadpool
 
 from admin import client_profile as cprofile
 from admin import env_guard
+from admin.account_tags import dump_tags, parse_tags
 from admin.db import SessionLocal, get_db
 from admin.models import Account, ModelConfig, SystemSetting
 from admin.security import (audit_secret_access, clean_display_name, require_admin,
@@ -449,6 +450,8 @@ def push(
             "auth_json": a.auth_json,
             "balance_total": a.balance_total,
             "balance_remain": a.balance_remain,
+            # 标签（企业版等）：不导出的话同步过去就丢了。
+            "tags": parse_tags(getattr(a, "tags", "")),
             # 接收端按它判断「谁更新」：线上那一行更新就不覆盖（S3）。
             "updated_at": a.updated_at.isoformat() if a.updated_at else None,
         })
@@ -674,6 +677,9 @@ def _receive_apply(db: Session, raw: bytes, headers: dict):
                 existing.status = a.get("status")
             existing.balance_total = int(a.get("balance_total") or 0)
             existing.balance_remain = int(a.get("balance_remain") or 0)
+            # 标签跟着同步：不加这一行，换机/多实例同步会把人工打的「企业版」静默丢掉。
+            if "tags" in a:
+                existing.tags = dump_tags(a.get("tags"))
             if plat:
                 existing.platform = plat
             acc_updated += 1
@@ -688,6 +694,7 @@ def _receive_apply(db: Session, raw: bytes, headers: dict):
                 auth_json=a["auth_json"],
                 balance_total=int(a.get("balance_total") or 0),
                 balance_remain=int(a.get("balance_remain") or 0),
+                tags=dump_tags(a.get("tags")),
             ))
             acc_added += 1
 

@@ -238,8 +238,7 @@ def _current_schedule():
 def _platform_of(schedule) -> str:
     """该定时任务作用于哪个平台。老数据（platform 为空）按 workbuddy 处理。"""
     value = str(getattr(schedule, "platform", "") or "").strip()
-    from admin.platform.registry import DEFAULT_PLATFORM
-    return value or DEFAULT_PLATFORM
+    return value or "workbuddy"
 
 
 def _active_accounts(db, schedule=None, *, platform_only: bool = True):
@@ -259,16 +258,551 @@ def _active_accounts(db, schedule=None, *, platform_only: bool = True):
     return query.all()
 
 
-TASK_RUNNERS = {}
-_global_tasks = set()
-_platform_tasks = None
+def run_refresh_balances(db, schedule=None) -> dict:
+    """刷新余额快照 —— **只刷 stale 的，按代理槽并发，有时间预算**。
+
+    ## 为什么重写（2026-11-06 用户实测）
+
+    > 如果 1 并发查 100 个要 10 分钟，然后等下次余额刷新又是 10 分钟。
+    > 余额刷新会卡死，无限循环。
+
+    原实现三个问题叠在一起：
+
+      1. `_active_accounts(db, schedule)` **一次性读全表**并常驻内存
+         （每个 ORM 对象还带几百 KB 的 auth_json）—— 几千个号直接卡住；
+      2. 每轮都**全量重扫**，不管快照是不是刚更新过 —— 于是永远刷不完，
+         下一轮又从头开始，看起来就是「无限循环」；
+      3. 串行 + `account_slot` 的全局单飞锁，1 个 IP 上一个一个来。
+
+    现在：
+
+      · **只刷 stale**：`balance_synced_at` 落后 `stale_minutes`（默认 60）
+        或从来没刷过的号。刚刷过的直接跳过 —— 池子再大也不会重复劳动；
+      · **按主键分批**（`iter_account_batches`），不把号池读进内存；
+      · **按代理槽并发**：并发上限 = Σ(节点 max_concurrency)，
+        一个节点同时只跑它自己能承受的数量；
+      · **时间预算**（默认 8 分钟）：到点就停，剩下的下一轮接着刷。
+        **不追求一轮刷完** —— 这才是「不卡死」的正解。
+    """
+    from admin.models import Account
+    from admin.platform import shared as platform_shared
+    from admin import proxy_pool
+    from admin.routers import accounts as acc_router
+
+    started = time.monotonic()
+
+    # ---- 参数：任务显式配置 > 全局默认 > 环境变量 > 内置默认 ----
+    # 全局默认来自「定时任务 → 全局出口与并发」（SystemSetting 单键 JSON，
+    # 2026-11-07 新增）：给所有没单独配置的任务统一出口/节奏，单个任务
+    # 填了值仍然以任务自己的为准。
+    gp = _schedule_global_proxy(db)
+    stale_minutes = (int(getattr(schedule, "stale_minutes", 0) or 0)
+                     or int(gp.get("stale_minutes") or 0)
+                     or _env_int("ADMIN_BALANCE_STALE_MINUTES", 60))
+    budget_minutes = (int(getattr(schedule, "time_budget_minutes", 0) or 0)
+                      or int(gp.get("time_budget_minutes") or 0)
+                      or _env_int("ADMIN_BALANCE_BUDGET_MINUTES", 8))
+    pool_name = (str(getattr(schedule, "proxy_pool", "") or "")
+                 or str(gp.get("proxy_pool") or ""))
+    configured = (int(getattr(schedule, "concurrency", 0) or 0)
+                  or int(gp.get("concurrency") or 0))
+
+    slots = proxy_pool.slots(db, pool_name)
+    auto = len(slots) if slots else _env_int("ADMIN_BALANCE_CONCURRENCY", 4)
+    workers = configured or auto
+    workers = max(1, min(64, workers))
+
+    deadline = started + budget_minutes * 60
+    cutoff = datetime.utcnow() - timedelta(minutes=max(1, stale_minutes))
+
+    storage = (getattr(schedule, "platform", "") or "workbuddy").strip() or "workbuddy"
+    counters = {"ok": 0, "fail": 0, "skipped": 0, "stale": 0, "budget_hit": False}
+    failed_names: list[str] = []
+    skip_reasons = Counter()
+
+    # 槽位分配：每个 worker 线程按下标拿一个出口，销毁前不会变
+    # （同一线程内的所有请求走同一个 IP，比每条请求换 IP 更像真人）
+    def slot_for(index: int) -> str:
+        if not slots:
+            return ""
+        return slots[index % len(slots)]["url"]
+
+    def worker(session, account):
+        nonlocal counters
+        if time.monotonic() > deadline:
+            counters["budget_hit"] = True
+            return {"account_id": account.id, "ok": True, "skipped": "budget"}
+        reason = maintenance._reason(account)
+        if reason:
+            return {"account_id": account.id, "ok": True, "skipped": reason}
+        # 槽位按账号 id 取模：同一个号固定走同一个出口（避免「同一个号
+        # 每次换 IP」这种比不用代理更可疑的形状）
+        url = slots[account.id % len(slots)]["url"] if slots else ""
+        # **认证证据保护**（issue #196「相关的错误分类与状态写入问题」）。
+        #
+        # `accounts._refresh_balance()` 失败时会先调
+        # `_remember_upstream_error()`，它无条件重写 `last_err_at /
+        # last_err_msg / last_upstream_error`；后面的 `on_error` 钩子
+        # （`maintenance.note_failure`）还会再写一次 `last_upstream_error`。
+        # 对一个 `renew_dead` / `session_dead` 的号来说，这三样正是
+        # 「续签已被吊销」的唯一证据：余额探测一失败就被换成一句普通的
+        # 积分错误，面板再也看不出这个号需要重新登录，`_looks_login_dead()`
+        # 按时间做的判断也失去依据。
+        #
+        # `renew_dead` 的号是**会被**这里探到的：`_looks_login_dead()` 对它
+        # 显式返回 False（它还得继续出流量），所以「反正是死号不会进来」
+        # 这个假设不成立。
+        auth_dead = (getattr(account, "cool_kind", "") or "") in ("renew_dead",
+                                                                  "session_dead")
+        evidence = ((getattr(account, "last_err_msg", "") or ""),
+                    getattr(account, "last_err_at", None),
+                    getattr(account, "last_upstream_error", "") or "") if auth_dead else None
+        ok = acc_router._refresh_balance(
+            account, with_expiry=True, proxy=url,
+            on_error=lambda error: maintenance.note_failure(session, account, error))
+        if evidence is not None and not ok:
+            account.last_err_msg = (evidence[0] or account.last_err_msg or "")[:255]
+            account.last_err_at = evidence[1]
+            account.last_upstream_error = evidence[2]
+        try:
+            session.commit()
+        except Exception:  # noqa: BLE001
+            session.rollback()
+        endpoint_id = slots[account.id % len(slots)]["endpoint_id"] if slots else None
+        if ok:
+            proxy_pool.mark_ok(session, endpoint_id)
+        return {"account_id": account.id, "ok": ok,
+                "account": _account_label(account),
+                "error": "" if ok else (getattr(account, "last_err_msg", "") or "")[:120],
+                "endpoint_id": endpoint_id}
+
+    # ---- 只捞 stale 的 id，按批处理 ----
+    seen = 0
+    for batch_ids in platform_shared.iter_account_batches(
+            db, storage=storage, status="active",
+            batch=max(workers * 4, 40)):
+        if _background_stopping():
+            break
+        if time.monotonic() > deadline:
+            counters["budget_hit"] = True
+            break
+        # 过滤：只要 stale 的（`balance_synced_at` 空或早于 cutoff）。
+        #
+        # 顺便在 SQL 层就排掉「冷却 / 熔断 / 降权中」的号 —— 它们进去也是
+        # 被 `_reason()` 跳过，白白占一轮的 stale 配额。池子上千时，
+        # 光这一条就能把每轮的无效往返砍掉一大块。
+        now_utc = datetime.utcnow()
+        stale_ids = [int(row[0]) for row in
+                     (db.query(Account.id)
+                      .filter(Account.id.in_(batch_ids),
+                              Account.status == "active",
+                              or_(Account.balance_synced_at.is_(None),
+                                  Account.balance_synced_at < cutoff),
+                              or_(Account.cool_until.is_(None),
+                                  Account.cool_until <= now_utc),
+                              or_(Account.breaker_until.is_(None),
+                                  Account.breaker_until <= now_utc))
+                      .order_by(Account.id.asc()).all())]
+        if not stale_ids:
+            continue
+        counters["stale"] += len(stale_ids)
+        seen += len(stale_ids)
+        rows = platform_shared.run_account_batch(
+            stale_ids, worker, concurrency=workers, label="refresh-balances")
+        for row in rows:
+            if row.get("skipped"):
+                counters["skipped"] += 1
+                skip_reasons[str(row["skipped"])] += 1
+                continue
+            if row.get("ok"):
+                counters["ok"] += 1
+            else:
+                counters["fail"] += 1
+                if len(failed_names) < 10:
+                    failed_names.append(row.get("account") or str(row.get("account_id")))
+
+    elapsed = round(time.monotonic() - started, 1)
+    totals = db.query(
+        func.coalesce(func.sum(Account.credits_expiring), 0),
+        func.coalesce(func.sum(Account.credits_expiring_soon), 0),
+    ).filter(Account.status == "active").one()
+
+    summary = ("刷新成功 %d 个" % counters["ok"])
+    if counters["stale"]:
+        summary += "（本轮 stale %d 个" % counters["stale"]
+        if counters["budget_hit"]:
+            summary += "，到 %d 分钟预算，剩余下轮继续" % budget_minutes
+        summary += "）"
+    if counters["skipped"]:
+        summary += "，%d 个跳过" % counters["skipped"]
+    if counters["fail"]:
+        summary += "，%d 个失败：%s" % (counters["fail"], "、".join(failed_names[:3]))
+    summary += " · %s" % ("%d 个出口" % len(slots) if slots else "直连")
+    summary += " · 并发 %d · 用时 %ss" % (workers, elapsed)
+
+    return {
+        "task": "refresh_balances", "ok": True,
+        "refreshed": counters["ok"], "failed": counters["fail"],
+        "skipped": counters["skipped"], "skip_reasons": dict(skip_reasons),
+        "stale_pending": counters["stale"],
+        "budget_hit": counters["budget_hit"],
+        "concurrency": workers, "proxy_slots": len(slots),
+        "proxy_pool": pool_name or "直连",
+        "credits_expiring": int(totals[0] or 0),
+        "credits_expiring_soon": int(totals[1] or 0),
+        "failed_accounts": failed_names,
+        "elapsed_s": elapsed,
+        "summary": summary,
+    }
 
 
-def __getattr__(name):
-    # 兼容旧管理脚本引用 scheduler.run_*，执行器由平台模块维护。
-    if _platform_tasks is not None:
-        return getattr(_platform_tasks, name)
-    raise AttributeError(name)
+def _env_int(name: str, default: int) -> int:
+    import os
+
+    try:
+        return int(os.getenv(name, default) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _schedule_global_proxy(db) -> dict:
+    """「全局出口与并发」默认值（SystemSetting 单键 JSON）。
+
+    读不到 / 坏数据一律返回全零 dict —— 零值在调用侧的含义是
+    「这项没配，继续往下落（环境变量 / 内置默认）」。
+    任务执行时才查库（一条主键查询，不在请求热路径上），改完立即生效。
+    """
+    from admin.models import SystemSetting
+
+    try:
+        row = db.query(SystemSetting).filter(
+            SystemSetting.key == "schedule:global_proxy").first()
+        if not row or not row.value:
+            return {}
+        data = json.loads(row.value)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - 配置读不出来不能挡任务
+        return {}
+
+
+def run_refresh_credits(db, schedule=None) -> dict:
+    """refresh_credits（从 run_task 抽出，行为不变）。"""
+    from admin.routers import accounts as acc_router
+    from admin.models import Account
+    ok = fail = 0
+    skipped = Counter()
+    failed_names: list[str] = []
+    # 逐号重采积分包明细 → 写回到期快照。选号的「先用快过期的」这条
+    # 规则完全建立在这份快照上，所以它必须按自己的节奏刷新，
+    # 而不是搭在余额刷新里「顺便做」—— 余额刷新频率高、开销敏感，
+    # 一旦为了省钱把 with_expiry 关掉，调度依据就悄悄归零了
+    # （这个 bug 真实发生过）。
+    for a in _active_accounts(db, schedule):
+        if _background_stopping():
+            break
+        with maintenance.account_slot(a, db) as reason:
+            if reason:
+                skipped[reason] += 1
+                continue
+            try:
+                sess = None
+                try:
+                    from admin.backend import AccountSession
+                    sess = AccountSession(a.auth_json)
+                    packages = sess.fetch_credit_details()
+                    a.auth_json = sess.updated_json()
+                finally:
+                    if sess is not None:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
+                acc_router._sync_credit_snapshot(a, packages)
+                collection = getattr(packages, "metadata", None)
+                if collection and not collection["complete"]:
+                    fail += 1
+                    failed_names.append(_account_label(a))
+                else:
+                    ok += 1
+            except Exception as error:
+                maintenance.note_failure(db, a, error)
+                fail += 1
+                failed_names.append(_account_label(a))
+            db.commit()
+    rows = _active_accounts(db, schedule)
+    expiring_soon = sum(int(a.credits_expiring_soon or 0) for a in rows)
+    soonest = min((a.credits_soonest_expire_at for a in rows
+                   if a.credits_soonest_expire_at), default=None)
+    soonest_txt = ""
+    if soonest is not None:
+        import datetime as _dt
+        left = (soonest - _dt.datetime.utcnow()).total_seconds() / 86400.0
+        soonest_txt = (f"，最近一个 {int(left)} 天后到期" if left >= 1
+                       else "，最近一个 24 小时内到期")
+    return {"task": "refresh_credits", "ok": True, "refreshed": ok, "failed": fail,
+            "skipped": sum(skipped.values()), "skip_reasons": dict(skipped),
+            "credits_expiring_soon": expiring_soon,
+            "failed_accounts": failed_names[:10],
+            "summary": (f"已更新 {ok} 个账号的积分到期快照"
+                        + (f"，7 天内到期 {expiring_soon} 积分" if expiring_soon else "")
+                        + soonest_txt
+                        + (f"，{fail} 个失败：{'、'.join(failed_names[:3])}"
+                           if fail else "")
+                        + (f"，{sum(skipped.values())} 个因保护或占用跳过" if skipped else ""))}
+
+
+def run_sync_models(db, schedule=None) -> dict:
+    """sync_models（从 run_task 抽出，行为不变）。"""
+    from admin.routers import models as models_router
+    res = models_router._do_sync_models(db)
+    if isinstance(res, dict) and "summary" not in res:
+        res["summary"] = (f"新增 {res.get('added', 0)} 个、"
+                          f"更新 {res.get('updated', 0)} 个，"
+                          f"共 {res.get('total_in_db', 0)} 个模型")
+    return res
+
+
+#: 任务名 -> 执行函数。
+#:
+#: **这是给平台模块导出的注册表**：平台通过 `Gateway.task_runners()`
+#: 声明自己支持哪些任务，调度层据此分派，不再硬编码任务名。
+#:
+#: 迁移期先由 WorkBuddy 在这里登记它的全部任务；Trae 的任务
+#: （`trae_checkin`）由 `admin/trae/__init__.py` 声明。
+#: 最终形态是「每个平台自己维护一张表」，本文件只保留分派逻辑。
+TASK_RUNNERS = {
+    "refresh_balances": None,      # 下方函数定义后填入
+    "refresh_credits": None,
+    "sync_models": None,
+    "daily_checkin": None,
+    "refresh_growth_tasks": None,
+    "run_growth_tasks": None,
+    "run_growth_plan": None,
+    "keepalive_tokens": None,
+    "ban_recheck": None,
+    "daily_activity": None,
+}
+
+
+def _annotate_jar_staleness(db, uid: str, result: dict) -> dict:
+    """把 jar 新鲜度写进重登结果（**只在失败时有意义**）。
+
+    抽成公共函数是因为有两条路径会重登：保活里的临时补救
+    （`_try_jar_relogin`）和独立调度任务（`run_jar_relogin`）。两边各写一份
+    判断，迟早会有一边忘记更新 —— 而这块正好是「面板上看不出为什么失败」
+    的病灶（issue #196 A/C）。
+
+    任何异常都吞掉：新鲜度是**注释**，不能因为它拿不到就把重登结论丢了。
+    """
+    if not isinstance(result, dict) or result.get("applied"):
+        return result
+    try:
+        from admin.platform.workbuddy.core import oneid_jar
+
+        _cookies, saved_at = oneid_jar.load(db, uid)
+        result["jar_stale"] = not oneid_jar.fresh(db, uid)
+        result["jar_age_days"] = (round((time.time() - saved_at) / 86400, 1)
+                                  if saved_at else None)
+    except Exception:                                          # noqa: BLE001
+        _logger.debug("jar 新鲜度判定失败 uid=%s", uid[:8], exc_info=True)
+    return result
+
+
+def _jar_failure_label(result: dict) -> str:
+    """把重登结果压成一句**能指导下一步**的失败原因。
+
+    三种失败必须能分开，否则运维只能一律「重新登录」：
+
+      * 没有 jar      → 从来没导入过，要先导入；
+      * jar 太久没更新 → 补一次导入大概率就好（`jar_stale=True`）；
+      * jar 是新的还被拒 → 会话已被上游撤销，只能人工重登。
+
+    只输出 verdict / 计数 / 天数，**不含任何 token 或 cookie 明文**。
+    """
+    verdict = (result.get("verdict")
+               or result.get("apply_error")
+               or "?")[:120]
+    if verdict == "BACKOFF":
+        # 不是失败，是「刚试过，还没到下一次」。混进 CHAIN-ERR 会让运维
+        # 以为链路坏了，从而手动重登 —— 而手动重登恰恰是最容易被扫到的动作。
+        return "退避中（同一号 6 小时内最多 1 次、每天最多 2 次）"
+    if not result.get("jar_stale"):
+        return verdict
+    age = result.get("jar_age_days")
+    if age is None:
+        return f"{verdict}（jar 超出新鲜度窗口）"
+    return f"{verdict}（jar 已 {age} 天未更新）"
+
+
+# ---------------------------------------------------------------------------
+# 保活节奏：轮换 vs 探活（issue #296）
+# ---------------------------------------------------------------------------
+
+#: `SystemSetting` 里记录「某号上次轮换 refreshToken 的时刻」。
+#: 用键值表而不是给 `accounts` 加列：这是一条**有界**的运维台账（每号一行），
+#: 没有迁移成本，坏数据删掉即可。
+
+#: `SystemSetting` 里记录「某号上次探 jar 的时刻」。
+
+
+
+
+
+
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# jar 重登（纯 HTTP，零浏览器）
+# ---------------------------------------------------------------------------
+
+#: 同一账号两次重登的最小间隔。登录行为本身就是信号，不能一掉就狂登。
+_JAR_RELOGIN_MIN_INTERVAL = 6 * 3600
+#: 每账号每天最多重登几次（issue #296 里出现过 22:00 重登、22:32 又被 401）。
+_JAR_RELOGIN_MAX_PER_DAY = 2
+#: 进程内退避台账：uid -> [上次时间, 当日次数, 当日日期]
+_jar_relogin_state: dict[str, list] = {}
+
+
+def _jar_relogin_allowed(uid: str, now: float) -> bool:
+    state = _jar_relogin_state.get(uid)
+    if not state:
+        return True
+    last, count, day = state
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    if day != today:
+        return True
+    return (now - last) >= _JAR_RELOGIN_MIN_INTERVAL and count < _JAR_RELOGIN_MAX_PER_DAY
+
+
+def _jar_relogin_mark(uid: str, now: float) -> None:
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    last, count, day = _jar_relogin_state.get(uid, [0, 0, today])
+    if day != today:
+        last, count = 0, 0
+    _jar_relogin_state[uid] = [now, count + 1, today]
+
+
+
+
+
+
+
+def run_jar_relogin(db, schedule=None) -> dict:
+    """对**已判死**的号用登录 cookie 走一次纯 HTTP 重登（唯一能真正续命的方式）。
+
+    为什么不再给健康号做「jar 保活探链」
+    ----------------------------------
+    原实现每 12 小时对每个有 jar 的健康号跑一遍授权链（`relogin.probe`，停在拿到
+    code 就收手、不换凭证）。它对登录态**没有任何续命作用**，却持续产生授权链请求
+    —— 那是风控眼里最重的信号之一；而且当前链路本身是断的（实测一路
+    `OneID 授权地址缺少 state`），天天跑只是天天报错。参考实现没有这一层：
+    RT 死了就标 `renew_dead`，等人工重登。
+
+    现在只在**已经判死**（`renew_dead` / `session_dead`）的号上跑，且默认关闭
+    （`ADMIN_JAR_RELOGIN_ENABLED=0`）：自动重登属于「救活」，只在人工确认要救时开。
+    """
+    from admin.models import Account
+    from admin.platform.workbuddy.core import oneid_jar
+    from admin.platform.workbuddy.core.relogin import relogin
+
+    now = time.time()
+    rows = (db.query(Account)
+            .filter(Account.platform == "workbuddy")
+            .filter(Account.status.in_(("active", "disabled")))
+            .all())
+
+    ok = failed = skipped_nojar = backoff = 0
+    details: list[str] = []
+
+    for acc in rows:
+        if _background_stopping():
+            break
+        if (acc.cool_kind or "") not in ("renew_dead", "session_dead"):
+            continue
+        uid = (acc.uid or "").lower()
+        if not uid:
+            continue
+        if not _jar_relogin_allowed(uid, now):
+            backoff += 1
+            continue
+        cookies, _saved_at = oneid_jar.load(db, uid)
+        if not cookies:
+            skipped_nojar += 1
+            continue
+        _jar_relogin_mark(uid, now)
+        try:
+            result = relogin(uid, cookies, db=db, apply_credential=True)
+        except Exception as exc:                                   # noqa: BLE001
+            db.rollback()
+            failed += 1
+            details.append(f"#{acc.id}: 重登异常 {type(exc).__name__}")
+            continue
+        if result.get("applied"):
+            ok += 1
+            # 新凭证已由 relogin 落库；这里只清掉判死状态。
+            acc.status = "active"
+            acc.cool_kind = ""
+            acc.cool_until = None
+            acc.session_dead_fails = 0
+            acc.last_err_at = None
+            acc.last_err_msg = ""
+            acc.last_upstream_error = ""
+            db.commit()
+            details.append(f"#{acc.id}: 重登成功，已换发新凭证")
+        else:
+            failed += 1
+            details.append(f"#{acc.id}: 重登未成功（{_jar_failure_label(result)}）")
+
+    summary = (f"重登成功 {ok}，失败 {failed}，无 cookie {skipped_nojar}，"
+               f"退避 {backoff}")
+    return {"task": "jar_relogin", "ok": True, "relogged": ok, "failed": failed,
+            "no_jar": skipped_nojar, "backoff": backoff,
+            "checked": len(rows), "details": details[:10], "summary": summary}
+def _fill_task_runners() -> None:
+    """把已定义的函数填进 `TASK_RUNNERS`（幂等）。
+
+    这里的关键是**把签名统一成 `(db, schedule)`**：现有 runner 的签名
+    各不相同（有的只要 db、有的不接受参数、`run_growth_plan` 还有
+    关键字参数）。统一包装后，平台模块只需 `{任务名: 函数}`，
+    调度层永远按 `(db, schedule)` 调用 —— 调用方不必记各家的签名。
+
+    用延迟填表而不是直接写引用，是为了让「表」与「实现」解耦：
+    未来平台把自己的 runner 注册进来时，不需要 import 本模块的函数。
+    """
+    from admin.ban_recheck import run_ban_recheck
+    from admin.growth_plan import run_growth_plan
+
+    mapping = {
+        "refresh_balances": run_refresh_balances,
+        "refresh_credits": run_refresh_credits,
+        "sync_models": run_sync_models,
+        "daily_checkin": run_daily_checkin,
+        "refresh_growth_tasks": run_refresh_growth_tasks,
+        "run_growth_tasks": run_growth_tasks,
+        "run_growth_plan": run_growth_plan,
+        "keepalive_tokens": run_keepalive_tokens,
+        "ban_recheck": run_ban_recheck,
+        # jar 重登：对「续签已废、AT 还活着」的号，用已存的登录 cookie
+        # 纯 HTTP 换一套新凭证。排在保活之后跑，先保活判死、再重登复活。
+        "jar_relogin": run_jar_relogin,
+        # 每日让每个号真的说一句话：只刷 token 不发对话的号，
+        # 在上游眼里就是「机器在养号」，比不发请求更容易吃 11140。
+        "daily_activity": _run_daily_activity,
+    }
+    for name, fn in mapping.items():
+        if TASK_RUNNERS.get(name) is None:
+            TASK_RUNNERS[name] = _adapt_runner(fn)
+
+
+def _run_daily_activity(db, schedule=None):
+    """调度层包装：把 `run_daily_activity(db)` 的签名对齐成 `(db, schedule)`。"""
+    from admin.daily_activity import run_daily_activity
+
+    return run_daily_activity(db)
 
 
 def _adapt_runner(fn):
@@ -330,8 +864,7 @@ def run_task(task: str, db, schedule: "Schedule | None" = None) -> dict:
     # 这里先查平台注册的 runner，再查全局表 —— 平台专属优先，
     # 这样同名任务也能被平台覆盖。
     runner = _platform_runner(task, schedule)
-    from admin.platform.registry import DEFAULT_PLATFORM
-    if runner is None and (_platform_of(schedule) == DEFAULT_PLATFORM or task in _global_tasks):
+    if runner is None:
         runner = TASK_RUNNERS.get(task)
     if runner is None:
         return {"task": task, "ok": False,
@@ -343,6 +876,39 @@ def run_task(task: str, db, schedule: "Schedule | None" = None) -> dict:
         return runner(db, schedule)
     finally:
         _current.schedule = previous
+
+
+def _platform_disabled(platform: str) -> bool:
+    """该平台当前是否被**运行期禁用**（后台「网关禁用」开关）。
+
+    读不到就当作没禁用：定时任务侧绝不能因为一次读库失败就整体停摆。
+    """
+    try:
+        from admin.platform import gateway_router
+
+        from admin.db import SessionLocal
+
+        with SessionLocal() as db:
+            disabled = gateway_router.disabled_map(db) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    if not disabled:
+        return False
+    key = str(platform or "").strip().lower()
+    if key in {str(item).lower() for item in disabled}:
+        return True
+    # 任务可能绑在落库平台名（trae）而禁用表里是区级 id（trae-cn）：
+    # 按 storage 归一后再比一次。
+    try:
+        from admin.platform import registry
+
+        for pid in disabled:
+            spec = registry.get(str(pid))
+            if spec is not None and str(spec.storage()).lower() == key:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
 def _platform_runner(task: str, schedule):
@@ -365,6 +931,12 @@ def _platform_runner(task: str, schedule):
 
         platform = _platform_of(schedule)
         if not platform:
+            return None
+        # **被禁用的平台不许跑定时任务**：`registry.get()` 不看任何开关，拿到 spec
+        # 就能加载网关 —— 于是后台「禁用」某个平台之后，它的签到 / 保活 / 余额刷新
+        # 仍然按时打上游。这里补上运行期禁用闸（与网关 dispatch 同口径）。
+        if _platform_disabled(platform):
+            _logger.info("平台 %s 已被禁用：跳过定时任务 %s", platform, task)
             return None
         realm_hint = str(getattr(schedule, "realm", "") or "").strip().lower()
         spec = registry.get(platform)
@@ -433,23 +1005,847 @@ def register_task(name: str, runner) -> None:
     这里自动适配（见 `_adapt_runner`）。
     """
     TASK_RUNNERS[name] = _adapt_runner(runner)
-    _global_tasks.add(name)
 
 
-def _bootstrap_runners():
-    global _platform_tasks
-    from admin.platform.loader import BUILTIN
-    from admin.platform.registry import DEFAULT_PLATFORM
-    package = "admin.platform." + DEFAULT_PLATFORM
-    if package in BUILTIN:
-        import importlib
+def _bootstrap_runners() -> None:
+    """模块加载时把内建 runner 装进表。
+
+    必须在**所有** runner 函数定义之后调用：`_fill_task_runners`
+    引用的是模块级函数对象，此时它们才都存在。
+    """
+    try:
+        _fill_task_runners()
+    except Exception:  # noqa: BLE001 - 装表失败不该挡住模块导入
+        _logger.exception("任务 runner 装配失败")
+
+
+#: token 保活：连续多少次「session 已死」才把账号禁用。
+#: 与 proxy 的 SESSION_DEAD_THRESHOLD 同源 —— 一次 12153 只说明这次刷新失败，
+#: 可能是上游抖动；连续失败才说明这个号的登录态真的废了，需要人工重登。
+_KEEPALIVE_DEAD_THRESHOLD = 3
+
+
+#: 刷新/鉴权返回里代表「服务端会话已被删除」的标记 —— OAuth 标准语义，属**终态**。
+#: 与文案式的 12153 抖动区分开：命中这些就没有重试价值，应立即禁用并提示重登。
+
+
+
+
+
+
+
+
+
+
+def run_keepalive_tokens(db, schedule=None) -> dict:
+    """定时刷新所有活跃账号的 token，保持登录态存活（「保活」）。
+
+    为什么需要：上游的登录态有绝对有效期。如果一个账号长期没有请求，它的
+    refresh token 会在某天静默失效 —— 等到真有人来用，才在第一次请求时
+    发现要重登。用户感知就是「号池里明明有余额的号，用的时候报错」。
+
+    这也正是参考实现 internal/scheduler/scheduler.go 的 KeepaliveHours
+    （默认 [22]，即每晚 22 点）在做的事：主动 refresh 一遍所有 token。
+
+    实现要点（对齐参考实现，也贴合上游真实行为）：
+      * **串行 + 节流**：账号之间有 KEEPALIVE_ACCOUNT_GAP 秒间隔。批量并发地
+        刷新 token 是一个很明显的机器特征，节流后与真人逐个使用的节奏接近。
+      * **只刷新不调用**：不发起对话、不消耗积分、不产生对话记录。
+      * **必须真探测（本次修复的关键）**：原来只调 `get_headers()`，
+        它只在**本地** expiresAt 临近时才刷新 token —— 而登录态被上游**吊销**时，
+        本地 expiresAt 可能还有几千小时，于是保活一路报「存活 ✓」，
+        真实请求却 401。这就是「xx 个号失效了但保活说全好」的根因。
+        现在优先调余额或账号信息接口：这些接口必须接受登录态，
+        能真实回答「这个登录态上游还认不认」。模型列表只用于路由，不作为
+        自动禁用账号的唯一依据。
+      * **区分 401 与网络抖动**：401/403 是登录态废了（终态）；
+        HttpClient Stream error 之类只是抖动，**绝不能**计入失效计数，
+        否则一次网络抖动会把好号累计到阈值然后误禁。
+      * **连续计数后禁用**：失效达阈值才禁用，避免单次抖动误杀。
+      * **成功清零**：探测成功即把 `session_dead_fails` 归零。
+      * **轮换与探活分开（issue #296）**：只有到了 `KEEPALIVE_ROTATE_MIN_HOURS`
+        才真的去轮换 refreshToken，中间轮次只做可信探针。原实现每轮无条件
+        `_refresh()`，等于每号每天 6 次轮换，而官方客户端是 ~24 小时一次 ——
+        多出来的次数不延长任何有效期，只放大「一批号整齐轮换」这个时间形状。
+      * **账号级时间摊开**：各号落在窗口内自己的哈希偏移上（`keepalive_spread`），
+        不再按 id 顺序连成一条每天 6 次的单调突发。手动触发不摊开。
+
+    返回结果摘要，写入 schedules.last_result 供后台查看。
+    """
+
+    # ---- 平台分派 ----
+    #
+    # 原实现直接 `from admin.backend import AccountSession` —— 那是
+    # **WorkBuddy 的实现**。`_active_accounts` 已按平台过滤，所以对
+    # qoder / loomy 的账号会拿 WorkBuddy 协议探活 -> 必然失败。
+    #
+    # 现在非 workbuddy 平台走该平台 Gateway 的 `keepalive()`。
+    target_platform = _platform_of(schedule)
+    if target_platform and target_platform != "workbuddy":
+        from admin.platform import registry
+
+        spec = None
+        for _pid in registry.ids():
+            _item = registry.get(_pid)
+            if _item is not None and _item.storage() == target_platform:
+                spec = _item
+                break
+        if spec is not None:
+            gateway = registry.load_platform_gateway(spec, spec.realm)
+            if gateway is not None:
+                result = gateway.account_ops().keepalive(db)
+                result.setdefault("platform", target_platform)
+                return result
+
+    from admin.accounts import credential_refresh
+    from admin.models import Account
+    from admin.models import SystemSetting
+
+    # Persist only contested identities, so a one-minute retry never rotates
+    # all already-refreshed accounts again and survives a process restart.
+    pending_row = db.get(SystemSetting, "keepalive:pending")
+    batch_row = db.get(SystemSetting, "keepalive:batch_started")
+    try:
+        pending_ids = json.loads(pending_row.value) if pending_row else []
+    except (TypeError, ValueError):
+        pending_ids = []
+    try:
+        batch_started = float(batch_row.value) if batch_row else 0
+    except (TypeError, ValueError):
+        batch_started = 0
+
+    # 「手动」有两个入口：平台直调（`schedule is None`）与面板「执行」按钮
+    # （`POST /api/schedules/{id}/run`，它带着 schedule 行进来，由路由层置
+    # `_current.manual`）。手动保活永远真刷、且**覆盖禁用号** —— 禁用是自动判定，
+    # 运维点按钮问的就是「这些号到底还救不救得回来」，跳过等于不回答（参考实现
+    # `RunKeepaliveNow` 的 force=true + includeDisabled）。排程仍只看 active：
+    # 禁用号天天续期只会白烧请求。
+    manual_run = schedule is None or bool(getattr(_current, "manual", False))
+    query = db.query(Account).filter(Account.platform == "workbuddy")
+    if not manual_run:
+        query = query.filter(Account.status == "active")
+    accounts = query.order_by(Account.id.asc()).all()
+    if pending_ids and time.time() - batch_started < 20 * 3600:
+        accounts = [a for a in accounts if a.id in pending_ids]
+    else:
+        batch_started = time.time()
+    if not accounts:
+        if pending_row:
+            pending_row.value = "[]"
+            db.commit()
+        return {"task": "keepalive_tokens", "ok": True, "total": 0,
+                "msg": "没有可续期的账号" if manual_run else "没有活跃账号"}
+
+    total = len(accounts)
+    ok = 0
+    refreshed = 0
+    dead_disabled = 0
+    failed = 0
+    dead_ids: list[int] = []        # 本次判定为「登录态失效」的账号
+    errors: list[str] = []
+    # 逐号轨迹（issue #196 D）：`schedules.last_result` 每轮覆盖，所以
+    # 「连续三轮都没刷成功」在库里查不到任何痕迹。这条轨迹随本轮结果
+    # 一起进有界历史，用来区分「没执行 / 被跳过 / 执行了但失败」。
+    trace: list[dict] = []
+
+    skipped = Counter()
+    pending = []
+
+    # ---- 时间摊开（issue #296）----
+    #
+    # 全池按 `id asc` 秒级排过去，在上游看是一条单调递增的突发：每个号都在
+    # 同一相对位置被刷新，每天 6 轮。加上摊开之后，各号落在窗口内自己的偏移上
+    # （哈希确定、跨天换位），同批之间还保证最小间距。
+    #
+    # 手动触发（`schedule is None`，面板按钮 / 平台直调）**不摊开**：
+    # 用户点「立即保活」要的是马上看到结果，不是散在半小时里。
+    # 「手动」有两个入口：平台直调（`schedule is None`）与面板「执行」按钮
+    # （`POST /api/schedules/{id}/run`，它带着 schedule 行进来）。后者必须也算
+    # 手动 —— 参考实现 `RunKeepaliveNow` 的口径是：手动保活永远真刷、且覆盖禁用号
+    # （运维点按钮问的就是「这些号还救不救得回来」）。
+    #: 周期保活的**临期窗口**（小时）：只刷 access token 剩余寿命 <= 窗口的号。
+    #: 对齐参考实现 `schedule.keepalive_refresh_window`（config 默认 720h）。
+    #: 0 / 负 = 不过滤，退化成每轮全量（不推荐：等于每天全池轮换 RT）。
+    window_hours = float(getattr(settings, "KEEPALIVE_REFRESH_WINDOW_HOURS", 720) or 0)
+    plan: dict[str, float] = {}
+    if not manual_run:
         try:
-            _platform_tasks = importlib.import_module(package + ".services.tasks")
-            _platform_tasks._fill_task_runners()
-        except ImportError:
-            _logger.warning("默认平台未安装，跳过旧版任务")
+            from admin import keepalive_spread
+
+            plan = keepalive_spread.offsets(
+                "keepalive_tokens",
+                [str(a.uid or a.id) for a in accounts],
+                window_seconds=int(getattr(settings, "KEEPALIVE_SPREAD_MINUTES", 0) or 0) * 60,
+                min_gap_seconds=int(getattr(settings, "KEEPALIVE_SPREAD_MIN_GAP_SECONDS", 30) or 0))
+        except Exception:                                      # noqa: BLE001
+            _logger.debug("保活摊开计划生成失败", exc_info=True)
+            plan = {}
+    started_at = time.monotonic()
+
+    for index, a in enumerate(accounts):
+        if _background_stopping():
+            pending.extend(row.id for row in accounts[index:])
+            break
+        if plan:
+            from admin import keepalive_spread
+
+            offset = plan.get(str(a.uid or a.id))
+            if offset and not keepalive_spread.sleep_until(
+                    started_at + offset, stop_check=_background_stopping):
+                pending.extend(row.id for row in accounts[index:])
+                break
+        with maintenance.token_slot(a, db) as reason:
+            # 手动保活要覆盖禁用号：`token_slot` 对非 active 一律给 "inactive"，
+            # 这里放行（参考实现 `RunKeepaliveNow` 的 includeDisabled）。
+            if reason and not (manual_run and reason == "inactive"):
+                skipped[reason] += 1
+                _trace_keepalive(trace, a, f"skipped:{reason}")
+                if reason in ("inflight", "background_busy"):
+                    pending.append(a.id)
+                continue
+            try:
+                # ---- 临期窗口刷新（对齐参考实现 KeepaliveRefreshWindow）------
+                #
+                # 排程只刷「access token 剩余寿命 <= 窗口」的号；窗口外的号这一轮
+                # **零上游开销**地跳过 —— 每天对全池轮换 refreshToken 既不延长任何
+                # 有效期，又把「同一出口上一批号整齐轮换」的时间形状放大成倍，还多
+                # 给了 RT 被重放的机会。手动保活（`force`）永远真刷。
+                #
+                # **刷新本身就是探活**：refresh 成功 = 上游还认这个登录态。原来额外打
+                # 的余额 / 账号资料双探测既不是登录态的权威判据，又会隐式触发一次
+                # **不落库**的刷新（把上游轮换出的新 RT 扔掉，下一次刷新必撞
+                # `invalid_grant: refresh token revoked`），已随 `_trusted_token_probe`
+                # 一起去掉。
+                outcome = credential_refresh.refresh_credentials(
+                    db, a, force=manual_run,
+                    within_seconds=window_hours * 3600.0)
+                # 冷却 / 风控保护的是业务调用，凭证续期与它无关：不清也不延长。
+                protected = maintenance._reason(a) in ("waf", "account_cooling")
+
+                if outcome.alive:
+                    ok += 1
+                    if outcome.rotated:
+                        refreshed += 1
+                    # 任意成功都是「session 未死」的强证据 → 清零计数（并落盘）。
+                    if a.session_dead_fails:
+                        a.session_dead_fails = 0
+                    if not protected:
+                        a.last_err_at = None
+                        a.last_err_msg = ""
+                        # 陈旧证据一并清掉：last_upstream_error 没有时间字段、不会
+                        # 自过期，留着会让 _looks_login_dead 把健康号判死。
+                        a.last_upstream_error = ""
+                    db.commit()
+                    _trace_keepalive(
+                        trace, a,
+                        "rotated" if outcome.rotated
+                        else ("skipped_fresh"
+                              if outcome.verdict == credential_refresh.VERDICT_SKIPPED
+                              else "unchanged"),
+                        "跳过业务探针（冷却/风控）" if protected else "")
+                    continue
+
+                if outcome.verdict == credential_refresh.VERDICT_DEAD:
+                    # RT 被上游吊销 != 账号不可用：AT 没过期时 chat 仍 200（参考实现
+                    # `verify.go::SessionDeadButUsable`，issue #83 实测 29 个号里 4 个
+                    # refresh 恒 12153、AT 还有 26~333 天）。这种号只打 `renew_dead`
+                    # 标记，**不计数、不禁用**，继续出流量。
+                    at_alive = not credential_refresh.access_token_expired(
+                        outcome.auth_json or a.auth_json)
+                    if at_alive and not (a.session_dead_fails or 0):
+                        from admin.upstream_errors import refresh_dead_kind
+
+                        a.cool_kind = "renew_dead"
+                        a.cool_until = None
+                        a.last_err_at = datetime.utcnow()
+                        a.last_err_msg = (
+                            f"不可续期（{refresh_dead_kind(outcome.error)}）："
+                            f"refresh token 已失效，但 access token 仍可用，"
+                            f"继续出流量；请尽快重新登录：{outcome.error[:100]}"
+                        )[:255]
+                        db.commit()
+                        failed += 1
+                        _trace_keepalive(trace, a, "renew_dead")
+                        if len(errors) < 5:
+                            errors.append(
+                                f"#{a.id}: 续签失败但 access token 仍可用，保留（需重登）")
+                        continue
+                    # AT 也已被拒 / 已经吃过对话侧 401：按连续计数禁用。
+                    dead_ids.append(a.id)
+                    a.session_dead_fails = (a.session_dead_fails or 0) + 1
+                    a.cool_kind = "session_dead"
+                    a.last_err_at = datetime.utcnow()
+                    a.last_err_msg = (
+                        f"登录态被上游拒绝，需重新登录：{outcome.error[:150]}"
+                    )[:255]
+                    # 保活是健康提示，不是删凭证的权威：要求连续失败；共享通道故障
+                    # 绝不能把整池清空（参考实现 `NoteSessionDead` 连续 3 次）。
+                    threshold = max(3, _KEEPALIVE_DEAD_THRESHOLD)
+                    if a.session_dead_fails >= threshold:
+                        a.status = "disabled"
+                        a.cool_until = None
+                        a.breaker_until = None
+                        a.degrade_until = None
+                        dead_disabled += 1
+                    db.commit()
+                    failed += 1
+                    _trace_keepalive(
+                        trace, a,
+                        "dead_disabled" if a.status == "disabled" else "dead")
+                    if len(errors) < 5:
+                        errors.append(f"#{a.id}: 登录态失效（refresh 被上游拒绝）")
+                    continue
+
+                # inconclusive：网络 / 5xx / 429 / refresh 端点自己也被边缘拦 ——
+                # 既不判活也不判死，只记证据，**绝不喂计数**（参考实现踩过的坑：把
+                # 「refresh 也失败」一律当死号，等于在同一层再误杀一次）。
+                failed += 1
+                a.last_err_at = datetime.utcnow()
+                a.last_err_msg = f"保活未取得判词（不计死）：{outcome.error[:150]}"[:255]
+                db.commit()
+                _trace_keepalive(trace, a, "inconclusive", outcome.error[:120])
+                if len(errors) < 5:
+                    errors.append(f"#{a.id}: 保活未取得判词 {outcome.error[:90]}")
+            except Exception as e:
+                # 走到这里只剩非刷新类的意外（DB / 租约 / 配置）；刷新链路的失败已经
+                # 在上面按三态结清。
+                msg = str(e)
+                from admin.routers.proxy import _extract_http_status
+
+                http_status = getattr(e, "http_status", 0) or _extract_http_status(msg)
+                kind = maintenance.note_failure(db, a, e)
+                if kind == "session_dead":
+                    from admin.upstream_auth_guard import observe
+
+                    if observe(http_status, msg, getattr(a, "uid", "")):
+                        kind = "upstream_auth_anomaly"
+                failed += 1
+                _trace_keepalive(trace, a, f"fail:{kind}", msg[:120])
+                if len(errors) < 5:
+                    errors.append(f"#{a.id}: {kind} {msg[:90]}")
+
+    if pending_row is None:
+        pending_row = SystemSetting(key="keepalive:pending", value="[]")
+        db.add(pending_row)
+    pending_row.value = json.dumps(pending)
+    if batch_row is None:
+        batch_row = SystemSetting(key="keepalive:batch_started", value="0")
+        db.add(batch_row)
+    batch_row.value = str(batch_started)
+    db.commit()
+    # 只有「真失效」才值得告警；纯网络失败不该给人「号废了」的错觉
+    summary = f"保活成功 {ok}/{total}"
+    if refreshed:
+        summary += f"，其中 {refreshed} 个刷新了 token"
+    if dead_ids:
+        # 这里是**纯文本**摘要（直接渲染进表格单元格），不要写 markdown 星号：
+        # 前端不会解析，页面上会原样露出 `**`。
+        summary += (f"，{len(dead_ids)} 个登录态已失效"
+                    f"（{'、'.join('#' + str(i) for i in dead_ids[:5])}"
+                    f"{' 等' if len(dead_ids) > 5 else ''}，"
+                    f"{dead_disabled} 个已自动禁用，其余待人工重登）")
+    if failed and not dead_ids:
+        summary += f"，{failed} 个探测失败"
+    if pending:
+        summary += f"，{len(pending)} 个在途占用待重试（1 分钟后自动补跑）"
+    if skipped.get("inactive"):
+        summary += f"，{skipped['inactive']} 个账号已停用"
+    # 本轮结束后把逐号轨迹压进有界历史（issue #196 D）。
+    # `schedules.last_result` 只留「最近一次」，回答不了「连续三轮为什么
+    # 都没推进」；历史里带着 outcome 分类，能一眼分开
+    # 「没执行 / 被跳过 / 刷新成功但 token 没变 / 失败」。
+    _record_keepalive_history(db, {
+        "at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "total": total,
+        "alive": ok,
+        "refreshed": refreshed,
+        "dead": len(dead_ids),
+        "dead_disabled": dead_disabled,
+        "failed": failed,
+        "skipped": dict(skipped),
+        "truncated": len(trace) >= _KEEPALIVE_TRACE_MAX,
+        "accounts": trace,
+    })
+    return {"task": "keepalive_tokens", "ok": True, "total": total,
+            "alive": ok, "refreshed": refreshed, "failed": failed,
+            "skipped": sum(skipped.values()), "skip_reasons": dict(skipped),
+            "pending_ids": pending, "retry_pending": bool(pending),
+            "disabled": dead_disabled, "dead_ids": dead_ids, "errors": errors,
+            # 逐号轨迹随结果一起回给调用方/后台：它同时也是
+            # `keepalive:history` 里这一轮的正文，两边不该有两套口径。
+            "accounts": trace,
+            "jar_relogin_failed": sum(1 for row in trace
+                                      if row.get("outcome") == "jar_relogin_fail"),
+            "summary": summary}
 
 
+
+#: 执行成长任务前，若列表刚刷新过不足这个秒数，则等待补足。
+#: 上游任务定义与账号进度之间存在同步延迟，刷新列表后立刻执行会拿到
+#: 旧的任务定义/进度，导致「新任务没被识别」或「重复触发」。定时任务里
+#: 把本任务排在刷新之后几分钟，就是这个原因。
+_GROWTH_MIN_AFTER_REFRESH = 180
+
+
+def run_growth_tasks() -> dict:
+    """自动完成号池内所有账号可自动化的成长任务，并领取奖励。
+
+    与后台「批量做任务」按钮走的是同一套逻辑（growth 路由的 run_accounts），
+    因此串行执行、节流规则与「执行后自动领取」的行为完全一致。
+
+    过滤规则（与手动执行一致）：
+      - 只处理策略表里 actionable 的任务（其余为需客户端完成，跳过）
+      - 已 claimed 的跳过，保证幂等，重复跑无副作用
+      - 单次失败只记录、不重试，避免对注定失败的任务反复发请求
+    """
+    from admin.models import Account
+    from admin.routers import growth as growth_router
+
+    started = datetime.utcnow()
+    db = SchedulerSessionLocal()
+    try:
+        # 1) 先刷新任务定义，保证本轮基于最新的任务列表与进度
+        try:
+            growth_router.growth_tasks(refresh=True, db=db)
+        except Exception:
+            pass  # 刷新失败不阻断执行（可能只是网络抖动，用旧缓存继续）
+
+        # 只跑**本平台**的账号：成长任务是 WorkBuddy 专属的
+        # （每日活跃 / 签到 / 猫猫旅行 / 盲盒），拿 Trae/Qoder/Loomy 的号
+        # 去跑必然失败 —— 之前没过滤，结果里 6 个其它平台的号全在 failed。
+        accounts = (db.query(Account)
+                    .filter(Account.status == "active",
+                            Account.platform == _platform_of(_current_schedule()))
+                    .order_by(Account.id.asc()).all())
+        accounts = growth_eligible(accounts)
+        ids = [a.id for a in accounts]
+        if not ids:
+            return {"task": "run_growth_tasks", "ok": True, "accounts": 0,
+                    "msg": "没有可用账号（企业版账号没有成长任务）"}
+
+        run_res = growth_router.run_accounts(
+            ids, None, db,
+            # 整批预算：定时任务在**调度线程**里同步跑，跑多久占多久。
+            # 没有这个上限时，xx 个账号最坏能占住调度线程一个多小时，
+            # 期间整点刷新余额 / 签到 / token 保活全部停摆
+            # （表现为「定时任务卡住了」）。超出预算的账号如实记录、留待下次。
+            soft_budget=growth_router._SCHEDULE_SOFT_BUDGET)
+    except Exception as e:
+        return {"task": "run_growth_tasks", "ok": False, "error": str(e)}
+    finally:
+        db.close()
+
+    # 汇总（run_accounts 内部已逐个账号执行 + 领取，无需再单独 claim 一遍）
+    results = run_res.get("results") or []
+    credit = sum((r.get("credit") or 0) for r in results)
+    energy = sum((r.get("energy") or 0) for r in results)
+    fired = sum(1 for a in results
+                for t in (a.get("tasks") or []) if t.get("ok") and not t.get("skipped"))
+    failed_acc = [a["account_id"] for a in results if not a.get("ok")]
+
+    # 逐账号明细：失败原因同样要落到具体账号上，而不是只给一个数字
+    labels = {a.id: _account_label(a) for a in accounts}
+    detail = []
+    for r in results:
+        aid = r.get("account_id")
+        label = labels.get(aid, f"账号#{aid}")
+        credit_i = int(r.get("credit") or 0)
+        n_done = sum(1 for t in (r.get("tasks") or [])
+                     if t.get("ok") and not t.get("skipped"))
+        if r.get("ok"):
+            detail.append({"account_id": aid, "account": label,
+                           "ok": True, "credit": credit_i,
+                           "tasks_done": n_done,
+                           "reason": f"完成 {n_done} 个任务、+{credit_i} 积分"
+                           if n_done else "无待做任务"})
+        else:
+            failures = [t.get("last_error") or t.get("accept_message") or t.get("skipped")
+                        for t in r.get("tasks", []) if not t.get("ok")]
+            detail.append({"account_id": aid, "account": label,
+                           "ok": False, "credit": credit_i, "tasks_done": n_done,
+                           "reason": _short_error(r.get("msg") or r.get("error")
+                                                  or next((f for f in failures if f), None)
+                                                  or ("奖励领取失败" if r.get("claim_failed") else "未知原因"))})
+
+    result = {
+        "task": "run_growth_tasks",
+        "ok": True,
+        "accounts": len(ids),
+        "tasks_done": fired,
+        "credit": credit,
+        "energy": energy,
+        "failed_accounts": failed_acc[:10],
+        "elapsed_s": round((datetime.utcnow() - started).total_seconds(), 1),
+        "detail": detail,
+    }
+    result["summary"] = _growth_summary(result)
+    return result
+
+
+def _growth_summary(r: dict) -> str:
+    """成长任务结果的一句话摘要。"""
+    parts = []
+    done = r.get("tasks_done") or 0
+    if done:
+        parts.append(f"完成 {done} 个任务")
+    if r.get("credit"):
+        parts.append(f"+{r['credit']} 积分")
+    if r.get("energy"):
+        parts.append(f"+{r['energy']} 能量")
+    if not done:
+        parts.append("本轮无待做任务")
+    bad = [d for d in (r.get("detail") or []) if not d.get("ok")]
+    if bad:
+        who = "；".join(f"{d['account']}（{d['reason']}）" for d in bad[:3])
+        more = f" 等 {len(bad)} 个" if len(bad) > 3 else ""
+        parts.append(f"{len(bad)} 个账号失败：{who}{more}")
+    return "，".join(parts)
+
+
+
+def run_refresh_growth_tasks() -> dict:
+    """刷新成长任务定义缓存。
+
+    任务定义对所有账号一致，所以只需一个可用登录态即可（不遍历账号，
+    避免无谓的上游请求）。失败时保留旧缓存，不影响面板使用。
+    """
+    from admin.routers import growth as growth_router
+
+    try:
+        db = SchedulerSessionLocal()
+        try:
+            data = growth_router.growth_tasks(refresh=True, db=db)
+        finally:
+            db.close()
+    except Exception as e:
+        return {"task": "refresh_growth_tasks", "ok": False, "error": str(e)}
+
+    tasks = data.get("tasks") or []
+    actionable = sum(1 for t in tasks if t.get("actionable"))
+    if data.get("stale"):
+        return {"task": "refresh_growth_tasks", "ok": False, "stale": True,
+                "total": len(tasks), "actionable": actionable,
+                "synced_at": data.get("synced_at"),
+                "error": data.get("error") or "上游任务刷新失败",
+                "summary": "刷新失败，当前保留旧任务列表"}
+    return {
+        "task": "refresh_growth_tasks",
+        "ok": True,
+        "total": len(tasks),
+        "actionable": actionable,
+        "synced_at": data.get("synced_at"),
+        "source_account_id": data.get("source_account_id"),
+        "summary": f"共 {len(tasks)} 个任务，其中 {actionable} 个可自动完成",
+    }
+
+
+def growth_eligible(accounts):
+    """过滤掉**企业版账号**。
+
+    企业版（`enterpriseId` 非空）在官方客户端里没有「签到 / 成长任务 /
+    猫猫旅行」这些活动：它们属于个人版的运营玩法。用企业号去打这些接口
+    只会拿到 1002/1003 之类的"无资格"，既浪费请求、又把结果页刷成一片红。
+
+    判据与 `converter.ClientManager.is_enterprise()` 一致：读落库的
+    `enterprise_id`，不额外发请求。
+
+    同时过滤掉**非 WorkBuddy 账号**（修复批次 3 · D2）：签到 / 成长任务 /
+    猫猫旅行都是 WorkBuddy 专属玩法，调用方漏了平台条件时这里兜底。
+    """
+    from admin.platform.workbuddy import scoping as wb_scope
+
+    return [a for a in accounts
+            if not (getattr(a, "enterprise_id", "") or "").strip() and wb_scope.is_workbuddy(a)]
+
+
+def run_daily_checkin(db, schedule: "Schedule | None" = None) -> dict:
+    """遍历活跃账号执行每日签到领取积分。
+
+    风控要点：
+      - 请求只使用账号凭据和该接口实际需要的字段；不合成桌面设备令牌。
+      - 若任务配置了 stop_after（下次停止领取时间），到达后直接跳过，不再发领取请求，
+        避免活动下线后继续请求触发上游风控。
+      - 若某账号领取返回 EventEnded(1003)，自动把 stop_after 设为今天，后续不再尝试。
+
+    结果里除了计数，还逐账号记录「领到多少分 / 没领成功的原因」：
+    只给一个 `failed: 3` 等于没说 —— 用户真正想知道的是**哪个号**失败了、**为什么**。
+
+    ## 并发（2026-11-06）
+
+    这里是**纯网络等待**（每号 2 次上游 HTTP），串行时 100 个号要几分钟，
+    期间调度线程一直占着，别的任务只能排队 —— 用户看到的就是「签到一跑，
+    整个后台发卡」。现在按批取号 + 线程池并发，每个号独立 Session，
+    墙钟时间按并发度成比例下降，内存只保留在当前批。
+
+    并发度默认 `ADMIN_CHECKIN_CONCURRENCY`（缺省 6，比平台通用批处理更保守）：
+    WorkBuddy 的签到接口对同 IP 高频请求敏感，太快反而整批 429/风控。
+    """
+    from admin.models import Account
+    from admin.backend import AccountSession
+    from admin.platform import shared as platform_shared
+
+    now = datetime.utcnow()
+
+    # 停止领取时间：到达则跳过
+    if schedule is not None and schedule.stop_after is not None:
+        if now > schedule.stop_after:
+            return {"task": "daily_checkin", "ok": True,
+                    "skipped": "已超过停止领取时间，不再请求",
+                    "stop_after": schedule.stop_after.isoformat()}
+
+    storage = _platform_of(schedule)
+    # 分批取号：号池再大，内存里也只有一批对象。
+    eligible: list[int] = []
+    for ids in platform_shared.iter_account_batches(
+            db, storage=storage, status="active", batch=200):
+        rows = db.query(Account).filter(Account.id.in_(ids)).all()
+        # 企业版没有签到活动，先剔掉再判断「有没有账号」
+        eligible.extend(a.id for a in growth_eligible(rows))
+    if not eligible:
+        return {"task": "daily_checkin", "ok": True, "total": 0,
+                "msg": "没有可用账号（企业版账号不参与签到）"}
+
+    import os
+
+    def _concurrency() -> int:
+        try:
+            value = int(os.getenv("ADMIN_CHECKIN_CONCURRENCY", "6") or 6)
+        except (TypeError, ValueError):
+            value = 6
+        return max(1, min(16, value))
+
+    ended_box = {"ended": False}
+
+    def worker(session, a) -> dict:
+        """单个账号的签到（跑在线程池里，`session` 是本任务私有的）。"""
+        label = _account_label(a)
+        try:
+            with AccountSession(a.auth_json) as sess:
+                st = sess.get_checkin_status()
+                if st.get("today_checked_in"):
+                    # token 也可能在这里被刷新过，写回
+                    a.auth_json = sess.updated_json()
+                    session.commit()
+                    return {"account_id": a.id, "account": label,
+                            "ok": True, "status": "already",
+                            "credit": 0, "reason": "今日已领过"}
+                res = sess.claim_daily_checkin()
+                if res.get("ok"):
+                    credit = int(res.get("credit") or 0)
+                    from admin.growth_center import record_result
+                    reward_record = record_result(
+                        session, a.id, {"ok": True, "credit": credit},
+                        source="schedule", action="每日打卡")
+                    note = ""
+                    try:
+                        from admin.routers.accounts import _sync_credit_snapshot
+                        balance = sess.fetch_balance()
+                        a.balance_total = int(balance.get("total") or 0)
+                        a.balance_remain = int(balance.get("remain") or 0)
+                        from admin.credit_journal import attach_balance
+                        attach_balance(session, [reward_record],
+                                       a.balance_remain)
+                        a.last_sync_at = datetime.utcnow()
+                        _sync_credit_snapshot(a, sess.fetch_credit_details())
+                    except Exception as error:
+                        note = "奖励已领取，余额或到期快照刷新失败"
+                        _logger.warning(
+                            "签到后资源刷新失败 account_id=%s: %s",
+                            a.id, type(error).__name__)
+                    a.auth_json = sess.updated_json()
+                    session.commit()
+                    return {"account_id": a.id, "account": label, "ok": True,
+                            "status": "claimed", "credit": credit,
+                            "streak_days": int(res.get("streak_days") or 0),
+                            "reason": ("+%d 积分" % credit) + (
+                                "（%s）" % note if note else "")}
+                if res.get("status") == "event_ended":
+                    ended_box["ended"] = True
+                    a.auth_json = sess.updated_json()
+                    session.commit()
+                    return {"account_id": a.id, "account": label,
+                            "ok": False, "status": "event_ended",
+                            "credit": 0, "reason": "活动已结束"}
+                reason = res.get("status") or res.get("msg") or "未知原因"
+                a.auth_json = sess.updated_json()
+                session.commit()
+                return {"account_id": a.id, "account": label,
+                        "ok": False, "status": "failed", "credit": 0,
+                        "reason": str(reason)}
+        except Exception as e:  # noqa: BLE001 - 单号失败不影响其它号
+            return {"account_id": a.id, "account": label, "ok": False,
+                    "status": "error", "credit": 0,
+                    "reason": _short_error(e)}
+
+    rows = platform_shared.run_account_batch(
+        eligible, worker, concurrency=_concurrency(), label="wb-checkin")
+
+    claimed = skipped_already = failed = 0
+    total_credit = 0
+    errors: list[str] = []
+    detail: list[dict] = []
+    for row in rows:
+        status = row.get("status")
+        if status == "claimed":
+            claimed += 1
+            total_credit += int(row.get("credit") or 0)
+        elif status == "already":
+            skipped_already += 1
+        else:
+            failed += 1
+            errors.append("%s:%s" % (row.get("account") or row.get("account_id"),
+                                     row.get("reason") or ""))
+        if len(detail) < 60:
+            detail.append(row)
+
+    ended = ended_box["ended"]
+    # 发现活动已结束：自动把停止时间设为今天，防止后续继续请求
+    if ended and schedule is not None:
+        schedule.stop_after = now
+        db.commit()
+
+    result = {
+        "task": "daily_checkin",
+        "ok": True,
+        "total": len(rows),
+        "claimed": claimed,
+        "skipped_already": skipped_already,
+        "failed": failed,
+        "credit": total_credit,
+        "activity_ended": ended,
+        "errors": errors[:10],
+        "detail": detail,
+        "detail_truncated": len(rows) > len(detail),
+    }
+    result["summary"] = _checkin_summary(result)
+    return result
+
+
+def run_trae_checkin(db, schedule: "Schedule | None" = None) -> dict:
+    """Trae 每日签到（**仅国内版真实可用**）。
+
+    为什么与 `run_daily_checkin` 分开：
+      · 上游接口不同 —— 签到走 `/trae/api/v2/ug/checkin_credits/*`，
+        只在 `api.trae.cn` 上注册（打到 api.trae.com.cn 是 404）；
+      · 返回结构不同 —— 上游给 `checked_in` / `credits` / `extra_credits`，
+        没有「成长任务」那套概念；
+      · 国际版**没有签到** —— 上游返回业务错误，本函数如实记为失败，
+        绝不伪造「已签到」。
+
+    幂等：上游 `checked_in=true` 时直接算「今日已领」，不重复 claim。
+    """
+    from admin.platform.trae.core import client as trae_client
+    from admin.platform.trae.services import pool as trae_pool
+
+    realm = "cn"
+    if schedule is not None:
+        # 任务若绑定了 Trae 国际版，直接说明「该平台不支持签到」，
+        # 而不是打一次必然失败的上游请求。
+        #
+        realm = _schedule_realm(schedule) or "cn"
+    if realm == "intl":
+        return {"task": "trae_checkin", "ok": True, "total": 0,
+                "claimed": 0, "skipped_already": 0, "failed": 0, "credit": 0,
+                "detail": [],
+                "summary": "Trae 国际版没有签到接口，已跳过"}
+
+    # 并发执行：每个号一次上游 claim，串行时号池一多就慢得离谱
+    # （与 WorkBuddy 签到同一套批处理：按批取号 + 线程池 + 独立 Session）。
+    from admin.platform import shared as platform_shared
+
+    rows = trae_pool.accounts_for(db, realm)
+    active = [a.id for a in rows if (a.status or "") == "active"]
+    if not active:
+        return {"task": "trae_checkin", "ok": True, "total": 0,
+                "claimed": 0, "skipped_already": 0, "failed": 0, "credit": 0,
+                "detail": [], "summary": "没有可签到的账号"}
+
+    def worker(session, account):
+        item = {"account_id": account.id, "account": account.name or "",
+                "ok": False, "status": "", "credit": 0, "reason": ""}
+        try:
+            creds = trae_pool.credentials(session, account)
+            result = trae_client.claim_checkin(creds, realm)
+            gained = int(result.get("earned_credit") or 0)
+            item.update({
+                "ok": bool(result.get("ok")),
+                "credit": gained,
+                "status": "already" if result.get("already") else "claimed",
+                "reason": result.get("message") or "",
+            })
+        except trae_client.UpstreamError as exc:
+            item.update({"status": "failed", "reason": "%s: %s" % (
+                exc.code or exc.status, (exc.message or "")[:120])})
+        except Exception as exc:  # noqa: BLE001 - 单号失败不影响其它号
+            item.update({"status": "failed", "reason": str(exc)[:120]})
+        return item
+
+    results = platform_shared.run_account_batch(
+        active, worker, label="trae-checkin")
+
+    detail, claimed, already, failed, credit = [], 0, 0, 0, 0
+    for item in results:
+        credit += int(item.get("credit") or 0)
+        status = item.get("status")
+        if status == "already":
+            already += 1
+        elif item.get("ok"):
+            claimed += 1
+        else:
+            failed += 1
+        if len(detail) < 60:
+            detail.append(item)
+
+    bits = []
+    if claimed:
+        bits.append("签到成功 %d 个" % claimed + ("（+%d 积分）" % credit if credit else ""))
+    if already:
+        bits.append("%d 个今日已签" % already)
+    if failed:
+        bits.append("%d 个失败" % failed)
+    return {
+        "task": "trae_checkin",
+        "ok": failed == 0,
+        "total": len(active),
+        "claimed": claimed,
+        "skipped_already": already,
+        "failed": failed,
+        "credit": credit,
+        "detail": detail,
+        "summary": " · ".join(bits) or "没有可签到的账号",
+    }
+
+
+def _checkin_summary(r: dict) -> str:
+    """把签到结果写成一句人话，后台直接显示这句。"""
+    if r.get("skipped"):
+        return f"已跳过：{r['skipped']}"
+    if r.get("msg"):
+        return r["msg"]
+    parts = []
+    claimed = r.get("claimed") or 0
+    credit = r.get("credit") or 0
+    if claimed:
+        parts.append(f"今日新领 {claimed} 个账号，共 +{credit} 积分")
+    already = r.get("skipped_already") or 0
+    if already:
+        parts.append(f"{already} 个今日已领过")
+    failed = r.get("failed") or 0
+    if failed:
+        # 带上具体是哪个号、什么原因 —— 这才是用户要的信息
+        bad = [d for d in (r.get("detail") or []) if not d.get("ok")]
+        who = "；".join(f"{d['account']}（{d['reason']}）" for d in bad[:3])
+        more = f" 等 {len(bad)} 个" if len(bad) > 3 else ""
+        parts.append(f"{failed} 个未领成功：{who}{more}" if who
+                     else f"{failed} 个未领成功")
+    if r.get("activity_ended"):
+        parts.append("活动已结束，已自动停止")
+    return "，".join(parts) if parts else "无可领取账号"
+
+
+
+#: 单个任务执行异常后的退避（分钟）。原来异常冒到 `_loop` 后 next_run_at 不推进，
+#: 15 秒后同一个任务再次到期、再次全量执行 —— 对上游是热循环（审查 C-3）。
 _FAILURE_BACKOFF_MINUTES = 5
 
 
@@ -488,8 +1884,6 @@ def _run_one(s: Schedule, db, now: datetime):
             return
         if not s.enabled or (s.next_run_at is not None and s.next_run_at > now):
             return
-        if getattr(db, "expire_on_commit", True) is False:
-            db.commit()  # 已经取得认领租约，不带着复核读事务等待子任务。
         _run_one_body(s, db, now)
     except Exception as exc:  # noqa: BLE001 - 单个任务失败不影响调度循环
         _logger.exception("定时任务执行异常 id=%s task=%s（%d 分钟后重试）",
@@ -727,7 +2121,7 @@ def inproc_mode() -> bool | None:
     return None
 
 
-def _scheduler_round(db, *, background=False) -> dict:
+def _scheduler_round(db) -> dict:
     """调度器的一轮：封口后跳过新派发；真派发时整轮持有 job 租约。
 
     为什么必须这样切（优雅退出任务 2）：
@@ -756,9 +2150,6 @@ def _scheduler_round(db, *, background=False) -> dict:
             ensure_platform_schedules(db)
         except Exception:  # noqa: BLE001 - 兜底失败不能停调度
             _logger.exception("平台定时任务兜底补种失败")
-    if background:
-        from admin.jobs.dispatcher import dispatch_due
-        return dispatch_due(db, now, _run_one, stop_requested)
     schedules = db.query(Schedule).filter(Schedule.enabled == 1).all()
     # 先启动独立的成长巡检线程，再执行原有同步任务。旧的一次性
     # 成长任务可能很长，不能让它拖延已经到期的每日活跃巡检。
@@ -804,7 +2195,7 @@ def _run_loop():
         db = None
         try:
             db = SchedulerSessionLocal()
-            _scheduler_round(db, background=True)
+            _scheduler_round(db)
         except Exception:
             # 数据库短暂不可用（如 MySQL 重启）时跳过本轮，下一轮再试。
             # 原先的写法在 `SchedulerSessionLocal()` 本身抛异常时会引用未赋值的 db，
@@ -839,7 +2230,7 @@ def seed_defaults(db):
                         interval_minutes=1440, enabled=1, next_run_at=now))
         db.add(Schedule(name="每日自动做成长任务", task="run_growth_tasks",
                         interval_minutes=1440, enabled=1,
-                        next_run_at=now + timedelta(seconds=_platform_tasks._GROWTH_MIN_AFTER_REFRESH)))
+                        next_run_at=now + timedelta(seconds=_GROWTH_MIN_AFTER_REFRESH)))
         db.commit()
 
 
@@ -1002,7 +2393,7 @@ def ensure_growth_schedules(db):
     两个任务必须成对存在且有先后顺序：
       - refresh_growth_tasks：先刷新任务列表
       - run_growth_tasks：    几分钟后再执行
-    执行任务排在后面是硬性要求，见 _platform_tasks._GROWTH_MIN_AFTER_REFRESH 的说明。
+    执行任务排在后面是硬性要求，见 _GROWTH_MIN_AFTER_REFRESH 的说明。
 
     这里用 next_run_at 保证先后：刷新任务排在 now，执行任务排在 now+延迟；
     若执行任务已存在但时间早于刷新任务，直接顺延。
@@ -1024,12 +2415,12 @@ def ensure_growth_schedules(db):
         base = refresh.next_run_at or now
         db.add(Schedule(name="每日自动做成长任务", task="run_growth_tasks",
                         interval_minutes=1440, enabled=1,
-                        next_run_at=base + timedelta(seconds=_platform_tasks._GROWTH_MIN_AFTER_REFRESH)))
+                        next_run_at=base + timedelta(seconds=_GROWTH_MIN_AFTER_REFRESH)))
         changed = True
     else:
         # 已存在则校正先后：执行必须晚于刷新
         base = refresh.next_run_at or now
-        want = base + timedelta(seconds=_platform_tasks._GROWTH_MIN_AFTER_REFRESH)
+        want = base + timedelta(seconds=_GROWTH_MIN_AFTER_REFRESH)
         if timing_of(run).mode == "preset" and (run.next_run_at is None or run.next_run_at < want):
             run.next_run_at = want
             changed = True
@@ -1373,7 +2764,93 @@ _scheduler_started = False
 #: 库里有一条 Schedule 才会被调度线程执行。只种签到等于「平台接进来了，但只有
 #: 签到会跑」。这里按任务名给出默认周期，已存在的记录一律不覆盖（用户改过的
 #: 周期优先）。
-from admin.platform.registry import SCHEDULE_META as _TASK_SCHEDULE_META, SUPERSEDED_TASKS
+_TASK_SCHEDULE_META = {
+    "refresh_balances": ("整点刷新余额", 60),
+    "refresh_credits": ("积分到期快照", 360),
+    "sync_models": ("同步模型列表", 360),
+    "daily_checkin": ("每日签到", 1440),
+    "refresh_growth_tasks": ("更新成长任务", 360),
+    "run_growth_tasks": ("自动成长任务", 1440),
+    "run_growth_plan": ("成长计划", 240),
+    "keepalive_tokens": ("令牌保活", 360),
+    # 与 `_JAR_RELOGIN_MIN_INTERVAL`（单号 6 小时退避）对齐：排得更密只是空转。
+    "jar_relogin": ("登录 cookie 自动重登", 360),
+    # Marvis 的微信登录态只活约 2 小时，不能等 `*_keepalive` 后缀的 360 分钟兜底
+    # —— 那等于「掉线两小时后才补一枪」。30 分钟一轮 + 15 分钟续签窗口刚好接得上。
+    "marvis_keepalive": ("续签保活", 30),
+    "ban_recheck": ("风控封号复核", 30),
+    "daily_activity": ("每日活跃对话", 1440),
+    # WPS 灵犀：签到/保活走默认后缀规则，这里只补两条语义不同的。
+    # 活跃对话必须**每天一次**（360 默认会让一个号一天被用四次，反而更假）；
+    # 失效复检每 2 小时一轮就够，Cookie 过期本来就要人工重粘。
+    "wps_lingxi_activity": ("每日活跃对话", 1440),
+    "wps_lingxi_ban_recheck": ("失效账号复检", 120),
+    # Loomy 新手任务（一次性 10000 积分）：每天跑一次兜住半途失败，幂等。
+    "loomy_onboarding": ("新手任务领积分", 1440),
+    # KroWork：id_token 只有 **30 分钟**寿命，`*_keepalive` 的 360 分钟兜底
+    # 等于「掉线六小时后才补一枪」—— 那期间所有请求都是 401。
+    # 10 分钟一轮 + runner 内 20 分钟窗口，任何一枚票都会被续两次。
+    "krowork_keepalive": ("续签保活", 10),
+    # 积分写回 balance_* 列（账号池不再显示 0 / 0）：每小时足够，
+    # 它同时兼任「凭证是否还有效」的探针。
+    "krowork_refresh_quota": ("刷新积分", 60),
+    "krowork_refresh_catalog": ("同步模型表", 360),
+    # QuWork：签到走账号体系（daily-reward），每天一轮；额度按美元计，
+    # 每小时刷一次足够（列表接口读的是快照，不刷就会一直显示旧余额）。
+    "quwork_checkin": ("每日签到", 1440),
+    "quwork_keepalive": ("续签保活", 360),
+    "quwork_refresh_quota": ("刷新额度", 60),
+    # 星驰：余额按美元额度计，每调一次扣一点（实测 6 次请求扣 1.1~1.8），
+    # 15 分钟一轮才追得上实际消耗；它只用 access_token 读 /auth/me，
+    # 不轮换 refresh_token，所以频率高也不会把推理请求踢成 401。
+    "xingchi_refresh_balance": ("刷新额度", 15),
+    # 移动云 MobileClaw：三档活动都是「每天可领一次」，所以全程 1440。
+    # `mobileclaw_checkin` / `mobileclaw_keepalive` 走后缀默认规则
+    # （每日签到 1440 / 会话保活 360）；活动领取语义与 `_activity`
+    # （每日活跃对话）不同，必须显式给一条，否则名字会掉成英文任务名。
+    "mobileclaw_claim_activities": ("领取活动奖励（注册礼/每月礼/每日礼）", 1440),
+    # 探针只用于健康度曲线，不需要进定时任务页污染列表
+    # （它仍在 task_runners 里，可手动触发）。
+    # 星驰：签到 + 转盘 + 盲盒合成一条任务。30 分钟一轮是**刻意**的 ——
+    # 签到本身只在每日 09:00 窗口（每号 ±10 分钟）里做，其余轮次只是
+    # 读状态、有机会就把站点已经发下来的转盘/盲盒次数用掉。
+    # 周期必须是 30 分钟：窗口宽 50 分钟，间隔 30 分钟保证每小时两跳里
+    # 至少有一跳落在某个账号的 [`到点`, 09:40] 区间内，不会漏签。
+    "xingchi_rewards": ("星驰签到/转盘/宝箱", 30),
+    # 上游健康检查：5 分钟一轮的**真实探针**（/v1/models + 16 token 生成）。
+    # 2026-12-09 那次「网关活着但 /v1/responses 全是 502」说明光看账号字段
+    # 发现不了上游故障；这条任务负责尽早把它记进日志/熔断。
+    "xingchi_health": ("上游健康检查", 5),
+    # 玻尔科学空间（SciX）：任务面分三档（每日/每周/长期），外加保护与保活。
+    # 每日 = club 每日 + 积分领取 + 新手任务，一天一轮；
+    # 每周/长期没有独立上游接口，按天兜住半途失败即可（跑空是幂等 no-op）。
+    "bohrium_checkin": ("每日任务（积分/club/新手）", 1440),
+    "bohrium_daily_tasks": ("每日任务", 1440),
+    "bohrium_weekly_tasks": ("每周任务", 1440),
+    "bohrium_longterm_tasks": ("长期任务", 720),
+    "bohrium_keepalive": ("续签保活", 360),
+    "bohrium_protect": ("账号保护检查", 720),
+    "bohrium_refresh_quota": ("刷新额度", 60),
+    "bohrium_sync_models": ("同步模型与倍率", 360),
+    # 百度搭子：额度是积分（每次对话都扣），选号与面板都读 `balance_remain`
+    # —— 6 小时一轮等于「余额早就变了，池子还在按旧值挑号」。1 小时够用，
+    # 且它同时兼任「cookie 还有没有效」的探针（cookie 死 → token/get 401）。
+    "dumate_refresh_quota": ("刷新积分", 60),
+    # 千问办公：月度池 + 长期池，额度变动只有真跑对话才知道；
+    # 站点域 `/user/wallets` 是只读的，1 小时一轮不会触碰任何计费动作。
+    "qwenwork_refresh_quota": ("刷新积分", 60),
+    # 百度搭子：上游只给「这次扣了多少分」不给模型名，本地日志有模型没金额，
+    # 靠对账任务按「同账号 + 时间差 ≤120s」两边配对后补进 usage_logs。
+    # 30 分钟一轮：扣费有几十秒延迟，太密没意义，太疏日志会长时间显示空积分。
+    "dumate_reconcile": ("积分对账", 30),
+}
+
+#: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
+#:
+#: 只有「新任务把旧任务的动作全做了、而且做得更对」时才登记到这里。
+#: 现在的唯一一条是星驰：`xingchi_rewards`（30 分钟）把签到的窗口/补签
+#: 逻辑也包了，旧 `xingchi_checkin`（1440 分钟）再跑一遍只是重复打上游。
+_SUPERSEDED_TASKS = (("xingchi_checkin", "xingchi_rewards"),)
 
 
 def _retire_superseded_schedules(db) -> list[int]:
@@ -1383,7 +2860,7 @@ def _retire_superseded_schedules(db) -> list[int]:
     删了会让用户以为功能没了。停用只影响自动排期。
     """
     retired: list[int] = []
-    for old_task, new_task in SUPERSEDED_TASKS.items():
+    for old_task, new_task in _SUPERSEDED_TASKS:
         replacement = (db.query(Schedule)
                        .filter(Schedule.task == new_task, Schedule.enabled == 1)
                        .first())
@@ -1397,7 +2874,7 @@ def _retire_superseded_schedules(db) -> list[int]:
     if retired:
         db.commit()
         _logger.info("已停用被取代的定时任务 id=%s（新任务 %s 接管）",
-                     retired, [pair[1] for pair in SUPERSEDED_TASKS.items()])
+                     retired, [pair[1] for pair in _SUPERSEDED_TASKS])
     return retired
 
 
@@ -1406,14 +2883,12 @@ def _schedule_meta(task: str, label: str) -> tuple[str, int]:
 
     表里没有的任务名会把**原始 task 名**直接拼进展示名
     （`loomy_onboarding · Loomy`）—— 那就是「列表里出现英文」的成因。
-    所以新增平台任务时，务必在平台包的 `SCHEDULE_META` 里补一条中文名；
+    所以新增平台任务时，务必在 `_TASK_SCHEDULE_META` 里补一条中文名；
     漏了也只是名字难看，不影响执行。
 
     这里同时**复用前端那套中文名**（`TASK_LABELS`），并按后缀兜底，
     避免「同一个任务在定时任务页叫中文、在别处叫英文」。
     """
-    from admin.platform.loader import load_platforms
-    load_platforms()
     name = str(task)
     if name in _TASK_SCHEDULE_META:
         title, minutes = _TASK_SCHEDULE_META[name]
@@ -1484,7 +2959,7 @@ def ensure_schedule_titles(db) -> int:
     return fixed
 
 
-def ensure_platform_schedules(db):
+def ensure_platform_schedules(db, *, require_account: bool = False):
     """把**各平台**的签到 / 保活任务补进定时任务表（幂等）。
 
     为什么需要：`seed_defaults` 只种 WorkBuddy 的任务；Qoder / Loomy / Trae
@@ -1492,10 +2967,23 @@ def ensure_platform_schedules(db):
     但库里默认一条都没有 —— 看到的仍是「只有 WorkBuddy 的定时任务」。
 
     规则：
-      · 只处理 `*_checkin` / `*_keepalive`；
+      · 平台 `task_runners()` 声明的任务全部补种；
       · 同 (platform, task) 已存在则跳过（不覆盖用户改过的周期）；
       · 签到每天一次、保活每 6 小时一次；
-      · 平台没有可用账号时不建，免得列表里塞一堆必然失败的任务。
+      · **平台还没有 active 账号时也建行，但 `enabled=0`**（见下）。
+
+    ## 为什么不再「没有账号就整条不建」
+
+    旧实现遇到没有 active 账号的平台直接 `continue`。后果是新部署 / 新用户第一次
+    打开后台时，19 个平台一条任务都没有；而且因为没有任何「同步内置任务」入口，
+    后续只能等账号导入后的兜底补种 —— 用户看到的就是「很多平台的定时任务不存在，
+    也同步不进来」。
+
+    现在改成「先建行、置灰」：任务清单是**平台能力**，与有没有号无关；账号出现后
+    （900s 兜底 / 导入 hook / 手动点「同步内置任务」）自动置为启用。这样列表里能
+    看到全部平台的内置任务，也不会塞一堆必然失败的空跑任务。
+
+    `require_account=True` 保留旧口径（只给有号的平台建），给仍然想要旧行为的调用方。
     """
     from admin.models import Account
     from admin.platform import registry
@@ -1506,13 +2994,25 @@ def ensure_platform_schedules(db):
     except Exception:  # noqa: BLE001
         return []
     created = []
+    activated = []
     now = datetime.utcnow()
     seen_storage = set()
+    # 被**运行期禁用**的平台不补种：补了也是白跑（`_platform_runner` 会跳过），
+    # 只会让任务列表多一堆永远「未执行」的行。
+    try:
+        from admin.platform import gateway_router as _gw_router
+
+        disabled_ids = {str(item).lower() for item in (_gw_router.disabled_map(db) or {})}
+    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用
+        disabled_ids = set()
     for platform_id in registry.ids():
         spec = registry.get(platform_id)
         if spec is None or not spec.enabled:
             continue
         storage = str(spec.storage()).lower()
+        if disabled_ids and (str(platform_id).lower() in disabled_ids
+                             or storage in disabled_ids):
+            continue
         # 同一 storage 的多个区只种一次（trae-cn / trae-intl 共用 runner）
         if storage in seen_storage:
             continue
@@ -1525,7 +3025,7 @@ def ensure_platform_schedules(db):
         has_account = (db.query(Account.id)
                        .filter(Account.platform == storage,
                                Account.status == "active").first()) is not None
-        if not has_account:
+        if not has_account and require_account:
             continue
         # 平台 `task_runners()` 声明的任务**全部**补种（不只是签到/保活）：
         # 各平台只声明自己的任务，不会把 WorkBuddy 的成长任务带进来。
@@ -1539,6 +3039,14 @@ def ensure_platform_schedules(db):
                       .filter(Schedule.task == name,
                               Schedule.platform == storage).first())
             if exists is not None:
+                # 之前因为「没有账号」被置灰的行，账号出现后自动启用。
+                # 只动 `enabled=0` 的行，绝不覆盖用户手动停用的（那种行无法区分，
+                # 所以只在 `enabled=0` 且 `last_run_at` 为空时启用 —— 从没跑过的
+                # 才是被 seed 置灰的，跑过又停用的是用户自己关的）。
+                if has_account and not exists.enabled and exists.last_run_at is None:
+                    exists.enabled = 1
+                    exists.next_run_at = now + timedelta(minutes=15)
+                    activated.append("%s/%s" % (storage, name))
                 continue
             title, minutes = _schedule_meta(name, spec.label)
             is_checkin = name.endswith("_checkin")
@@ -1547,15 +3055,19 @@ def ensure_platform_schedules(db):
                 task=name,
                 platform=storage,
                 interval_minutes=minutes,
-                enabled=1,
+                # 没有账号 = 置灰：任务清单要可见，但不空跑。
+                enabled=1 if has_account else 0,
                 # 签到错开 5 分钟先跑；其余 15 分钟后排队，避免启动瞬间并发
                 next_run_at=now + (timedelta(minutes=5) if is_checkin
                                    else timedelta(minutes=15)),
             ))
             created.append("%s/%s" % (storage, name))
-    if created:
+    if created or activated:
         db.commit()
-        _logger.info("已补种平台定时任务：%s", ", ".join(created))
+        if created:
+            _logger.info("已补种平台定时任务：%s", ", ".join(created))
+        if activated:
+            _logger.info("平台已有账号，启用内置任务：%s", ", ".join(activated))
     # 补种之后再看有没有「被新任务取代」的旧任务：`created` 为空也要跑 ——
     # 老库里两条任务都已经存在，只补种是永远治不好「双跑」的。
     try:
@@ -1634,16 +3146,15 @@ def bootstrap_schedules() -> None:
     db = None
     try:
         db = SchedulerSessionLocal()
-        if _platform_tasks is not None:
-            seed_defaults(db)
-            ensure_daily_checkin(db)
-            ensure_growth_schedules(db)
-            ensure_keepalive_schedule(db)
-            ensure_credit_schedule(db)
-            ensure_ban_recheck_schedule(db)
-            ensure_jar_relogin_schedule(db)
-            ensure_growth_plan_schedule(db)
-            ensure_daily_activity_schedule(db)
+        seed_defaults(db)
+        ensure_daily_checkin(db)
+        ensure_growth_schedules(db)
+        ensure_keepalive_schedule(db)
+        ensure_credit_schedule(db)
+        ensure_ban_recheck_schedule(db)
+        ensure_jar_relogin_schedule(db)
+        ensure_growth_plan_schedule(db)
+        ensure_daily_activity_schedule(db)
         # 各平台（Qoder / Loomy / Trae）的签到与会话保活：缺就补一条
         try:
             ensure_platform_schedules(db)
@@ -1659,9 +3170,8 @@ def bootstrap_schedules() -> None:
         db.query(Schedule).filter(Schedule.task.in_(("claim_benefits", "claim_compensation"))).delete(
             synchronize_session=False)
         db.commit()
-        if _platform_tasks is not None:
-            from admin.growth_center import import_last_run
-            import_last_run(db)
+        from admin.growth_center import import_last_run
+        import_last_run(db)
     except Exception:  # noqa: BLE001 - 播种失败不能挡住调度线程，但必须留痕
         _logger.exception("定时任务播种 / 补种失败（调度线程照常启动）")
     finally:

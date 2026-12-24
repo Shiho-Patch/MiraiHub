@@ -9,10 +9,10 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from admin.runtime import maintenance
+from admin import backend, maintenance
 from admin.config import settings
 from admin.models import Account, ModelConfig
-from admin.routing.pool import POOL
+from admin.pool import POOL
 
 _logger = logging.getLogger("admin.account_health")
 
@@ -80,7 +80,7 @@ def _error_result(exc: Exception) -> dict:
     from admin.routers.proxy import _extract_http_status
 
     status = getattr(exc, "http_status", 0) or _extract_http_status(str(exc))
-    from admin.networking.upstream_errors import error_info
+    from admin.upstream_errors import error_info
     info = error_info(getattr(exc, "raw_body", "") or str(exc), status)
     return {"ok": False, "status": status or info.get("http_status") or 0,
             "code": info.get("code"),
@@ -162,7 +162,7 @@ def _conversation_probe(sess, model: str) -> dict:
                 if response.status_code >= 400:
                     detail = response.read()
                     text = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
-                    from admin.networking.upstream_errors import error_info
+                    from admin.upstream_errors import error_info
                     info = error_info(text[:65536], response.status_code)
                     return {"ok": False, "status": response.status_code,
                             "code": info.get("code"),
@@ -218,7 +218,7 @@ def _platform_health(db, account: Account) -> dict | None:
 
     # `_account_label` 只在 `check_account` 里局部导入过，这个函数原来直接用
     # 模块级名字 → 平台 health() 没回 `account` 时 NameError（整条检测 500）。
-    from admin.jobs.scheduler import _account_label
+    from admin.scheduler import _account_label
 
     try:
         from admin.platform.loader import load_platforms
@@ -320,7 +320,7 @@ def check_account(db, account: Account) -> dict:
     single check failed. A successful three-part check restores an account
     previously disabled by session-dead automation, except for manual stops.
     """
-    from admin.jobs.scheduler import _account_label
+    from admin.scheduler import _account_label
 
     label = _account_label(account)
     if (getattr(account, "ban_kind", "") or "") == "personal":
@@ -358,7 +358,6 @@ def check_account(db, account: Account) -> dict:
         if plat is not None:
             return plat
 
-        from admin.platform.workbuddy.core import backend
         sess = backend.AccountSession(
             original, enterprise_id=(getattr(account, "enterprise_id", "") or ""))
         balance_value: dict = {}

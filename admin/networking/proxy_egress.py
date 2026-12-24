@@ -194,7 +194,7 @@ def _model():
 
 def _rows(db: Session, pool: str) -> list:
     """可用节点（启用 + 不在静默期），按 id 升序。"""
-    from admin.networking import proxy_pool
+    from admin import proxy_pool
 
     return proxy_pool.available(db, pool)
 
@@ -213,7 +213,7 @@ def _next_after(rows: list, current_id: int):
 def _waf_active() -> bool:
     """上游是否已经把当前出口 IP 判成 WAF 拦截（`admin/pool.py` 的滑动窗）。"""
     try:
-        from admin.routing.pool import POOL
+        from admin.pool import POOL
 
         return bool(POOL.waf.active())
     except Exception:  # noqa: BLE001 - 拿不到闸门状态就当没拦
@@ -238,7 +238,7 @@ def _set_current(row, reason: str, force_reset: bool = False) -> None:
     `force_reset` 只重置「轮换计时」：单节点时的「轮换」等于没换，
     不重置的话每个请求都会重新走一遍轮换判断（白白查一次库）。
     """
-    from admin.access import secret_box
+    from admin import secret_box
 
     plain = ""
     try:
@@ -303,7 +303,7 @@ def resolve(db: Session | None, account=None) -> tuple[str, int]:
     bound = _account_bound_proxy(account)
     if bound:
         try:
-            from admin.networking import proxy_pool
+            from admin import proxy_pool
 
             url = proxy_pool.expand(bound)
         except Exception:  # noqa: BLE001
@@ -330,7 +330,7 @@ def resolve(db: Session | None, account=None) -> tuple[str, int]:
         _set_empty("no-nodes")
         return "", 0
 
-    from admin.networking import proxy_pool
+    from admin import proxy_pool
 
     current_id = snapshot()["endpoint_id"]
     now = time.monotonic()
@@ -447,8 +447,7 @@ def note_error(endpoint_id: int, status: int = 0, text: str = "") -> None:
     """记一次出口失败，并在「像 IP 被拉黑」时把节点打进静默期。"""
     if not endpoint_id:
         return
-    from admin.networking import proxy_pool
-    from admin.access import secret_box
+    from admin import proxy_pool, secret_box
 
     try:
         message = secret_box.scrub(str(text or ""))[:200]
@@ -554,7 +553,7 @@ def status(db: Session) -> dict:
 
 def _total_slots(db: Session, pool: str) -> int:
     try:
-        from admin.networking import proxy_pool
+        from admin import proxy_pool
 
         return proxy_pool.total_slots(db, pool)
     except Exception:  # noqa: BLE001
@@ -596,7 +595,7 @@ def _extract_ip(text: str) -> str:
 
 
 def _mask_plain(url: str) -> str:
-    from admin.access import secret_box
+    from admin import secret_box
 
     try:
         return secret_box.mask(url)
@@ -624,7 +623,7 @@ def probe(url: str, timeout: float = PROBE_TIMEOUT) -> dict:
     # 库里存的是 `enc:v1:...` 密文（或 `env:NAME` 引用），所以**先解析再校验协议**。
     # 顺序反了会把每个已落库节点都判成「协议不合法」—— 面板上全红、明明是通的。
     try:
-        from admin.networking import proxy_pool
+        from admin import proxy_pool
 
         resolved = proxy_pool.expand(raw)
     except Exception as exc:  # noqa: BLE001
@@ -671,7 +670,7 @@ def probe(url: str, timeout: float = PROBE_TIMEOUT) -> dict:
 
 def _scrub_error(exc: Exception) -> str:
     """异常文案脱敏：httpx 的报错里会带完整代理 URL（含账密）。"""
-    from admin.access import secret_box
+    from admin import secret_box
 
     text = "%s: %s" % (type(exc).__name__, exc)
     try:
@@ -695,7 +694,7 @@ def test_endpoint(db: Session, endpoint_id: int) -> dict:
             row.last_ok_at = now
             row.last_error = ""
         else:
-            from admin.access import secret_box
+            from admin import secret_box
 
             row.last_error = secret_box.scrub(result.get("error") or "probe failed")[:255]
         db.commit()

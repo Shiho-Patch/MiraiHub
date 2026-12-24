@@ -15,7 +15,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NInput, type DropdownOption } from 'naive-ui'
-import { Download, RefreshCw, ScanSearch, Upload } from 'lucide-vue-next'
+import { Download, PackagePlus, RefreshCw, ScanSearch, Upload } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import {
   Btn,
@@ -40,6 +40,13 @@ import { usePlatformStore } from '@/stores/platform'
 import { ApiError, isAbortError } from '@/api/http'
 import { failureText } from '@/utils/error'
 import { listPlatforms, type PlatformSpec } from '@/api/platforms'
+import {
+  installPlugin,
+  listPlugins,
+  packUrl,
+  uninstallPlugin,
+  type PluginItem,
+} from '@/api/plugins'
 import { useI18n } from '@/i18n'
 import {
   aggregateAccounts,
@@ -93,6 +100,102 @@ const loading = ref(false)
 const loaded = ref(false)
 const loadError = ref<{ message: string; detail: string } | null>(null)
 let controller: AbortController | null = null
+
+/* ------------------------------------------------------------------ *
+ * 插件：装 zip（右上角）+ 卸载（卡片「⋯ 更多」里）。
+ * 平台包本身就是插件，这里不另开表格 —— 卡片已经说明了「这个平台是什么」。
+ * ------------------------------------------------------------------ */
+
+const plugins = ref<PluginItem[]>([])
+const pluginInput = ref<HTMLInputElement | null>(null)
+const installing = ref(false)
+
+/** 落库平台名 -> 该平台是否是「装进来的插件」（可卸载）。 */
+const uninstallableByStorage = computed(() => {
+  const map = new Map<string, PluginItem>()
+  for (const item of plugins.value) {
+    if (item.uninstallable) map.set(item.id, item)
+  }
+  return map
+})
+
+/** 打包下载地址：卡片「⋯ 更多」里直接下载 zip（改了源码就能打包分发/更新）。 */
+function packHref(card: PlatformCard): string {
+  return packUrl(card.storage)
+}
+
+async function loadPlugins(): Promise<void> {
+  try {
+    const payload = await listPlugins()
+    plugins.value = Array.isArray(payload?.items) ? payload.items : []
+  } catch {
+    // 插件列表只是「能不能卸载」的信息来源：读不到就当全是内建，不影响平台页。
+    plugins.value = []
+  }
+}
+
+function pickPlugin(): void {
+  pluginInput.value?.click()
+}
+
+async function onPluginFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || installing.value) return
+  installing.value = true
+  try {
+    try {
+      await installPlugin(file)
+    } catch (error) {
+      // 打包内建平台再导入 = 覆盖内建。后端要求显式 override，这里问一次再重试，
+      // 免得用户看到一句「请传 override」却不知道在哪点。
+      const detail = error instanceof ApiError ? String(error.detail || '') : ''
+      if (!/内建/.test(detail)) throw error
+      const ok = await confirm({
+        title: t('page.plugins.overrideTitle'),
+        message: t('page.plugins.overrideBody'),
+        okText: t('page.plugins.override'),
+      })
+      if (!ok) return
+      await installPlugin(file, true, true)
+    }
+    toast.success(t('page.plugins.installed', { name: file.name }))
+    await Promise.all([loadPlugins(), refresh()])
+  } catch (error) {
+    toast.error(failureText(t('page.plugins.installFailed'), error))
+  } finally {
+    installing.value = false
+  }
+}
+
+async function uninstallOne(card: PlatformCard): Promise<void> {
+  const item = uninstallableByStorage.value.get(card.storage)
+  if (!item) return
+  const ok = await confirm({
+    title: t('page.plugins.uninstallTitle', { name: card.label }),
+    message: t('page.plugins.uninstallBody'),
+    okText: t('page.plugins.uninstall'),
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const result = await uninstallPlugin(item.id)
+    const removed = (result?.removed || {}) as { model_configs?: number; schedules?: number }
+    toast.success(
+      t('page.plugins.uninstalled', {
+        name: card.label,
+        models: Number(removed.model_configs || 0),
+        tasks: Number(removed.schedules || 0),
+      }),
+    )
+    // 卸载是**立即生效**的（注册表已摘、模型与任务已清），所以这里直接刷新，
+    // 卡片会马上消失 —— 不需要等重启。
+    await Promise.all([loadPlugins(), refresh()])
+  } catch (error) {
+    toast.error(failureText(t('page.plugins.uninstallFailed'), error))
+  }
+}
 
 const hours = computed(() => (filters.hours === '168' ? 168 : 24))
 const firstLoading = computed(() => loading.value && !loaded.value)
@@ -417,6 +520,13 @@ function menuOptions(card: PlatformCard): DropdownOption[] {
       })
     }
   }
+  // 打包：任何平台都能打（改了内建源码 → 打包 → 右上角「安装 zip」选 override 导入即更新）。
+  options.push({ type: 'divider', key: 'divider-plugin' })
+  options.push({ label: t('page.plugins.pack'), key: 'pack-plugin' })
+  // 装进来的插件才给「卸载」：内建平台代码在仓库里，卸载等于删源码。
+  if (uninstallableByStorage.value.has(card.storage)) {
+    options.push({ label: t('page.plugins.uninstall'), key: 'uninstall-plugin' })
+  }
   return options
 }
 
@@ -436,6 +546,15 @@ function onMenuSelect(card: PlatformCard, key: string | number): void {
   }
   if (name === 'export') {
     void exportOne(card)
+    return
+  }
+  if (name === 'uninstall-plugin') {
+    void uninstallOne(card)
+    return
+  }
+  if (name === 'pack-plugin') {
+    // 浏览器直接下载：走同源 Cookie 鉴权，不需要 fetch。
+    window.location.href = packHref(card)
     return
   }
   if (name.startsWith('action:')) {
@@ -563,6 +682,7 @@ let lastSelector = platformStore.selector
 onMounted(() => {
   lastSelector = platformStore.selector
   void load()
+  void loadPlugins()
   offPlatform = platformStore.onChange((detail) => {
     if (detail.selector === lastSelector) return
     lastSelector = detail.selector
@@ -622,11 +742,16 @@ watch(
           {{ t('page.platforms.action.export') }}
         </Btn>
         <IconBtn :label="t('common.refresh')" :icon="RefreshCw" :loading="loading" @click="refresh" />
+        <Btn variant="default" :icon="PackagePlus" :loading="installing" @click="pickPlugin">
+          {{ t('page.plugins.install') }}
+        </Btn>
         <Btn variant="primary" :icon="Upload" :disabled="loading" @click="openImport()">
           {{ t('page.platforms.action.import') }}
         </Btn>
       </template>
     </PageHeader>
+
+    <input ref="pluginInput" type="file" accept=".zip" hidden @change="onPluginFile" />
 
     <ErrorBlock
       v-if="loadError && !platforms.length"

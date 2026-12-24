@@ -28,6 +28,29 @@ def unconfigured(*args, **kwargs):
     raise AssertionError('unconfigured synthetic I/O boundary')
 
 
+_LEGACY_ALIASES: dict[str, str] | None = None
+
+
+def _legacy_aliases() -> dict[str, str]:
+    """`admin/_compat.py` 的「旧路径 → 新分包」对照表。
+
+    为什么这里要自己读一遍：根目录一百来个模块已经按职责迁进
+    `admin/{accounts,jobs,routing,…}/`，应用侧仍留着 `from admin.<旧名> import`
+    的写法，靠 `admin/__init__` 装的 meta_path 重定向兜着。但本沙箱把 `admin`
+    换成了桩包（只有 `__path__`），重定向根本没装，于是按旧名取模块就会
+    `ModuleNotFoundError`。所以在 `native()` 里先按表翻译一次。
+    """
+    global _LEGACY_ALIASES
+    if _LEGACY_ALIASES is None:
+        try:
+            from admin._compat import _ALIASES
+        except Exception:  # noqa: BLE001 - 取不到就按原名导入
+            _LEGACY_ALIASES = {}
+        else:
+            _LEGACY_ALIASES = dict(_ALIASES)
+    return _LEGACY_ALIASES
+
+
 class CaptureWriter:
     def __init__(self):
         self.jobs = []
@@ -64,10 +87,15 @@ class Modules:
 
     def native(self, name):
         self._native_observation()
-        module = importlib.import_module(name)
+        target = _legacy_aliases().get(name, name)
+        module = importlib.import_module(target)
         path = Path(module.__file__).resolve()
         if not path.is_relative_to(ROOT / 'admin'):
             raise AssertionError('native module loaded outside the repository')
+        if target != name:
+            # 旧名字也挂进 sys.modules，用例里后续 `from admin.<旧名> import …`
+            # 才有东西可找。条目随 fixture 的 admin.* 快照一起回收。
+            sys.modules.setdefault(name, module)
         return module
 
     def _native_observation(self):

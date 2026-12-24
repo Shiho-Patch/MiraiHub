@@ -1279,9 +1279,15 @@ async def _tune_blocking_executor():
 
         raw = (os.getenv("ADMIN_BLOCKING_THREADS", "") or "").strip()
         try:
-            workers = int(raw) if raw else 64
+            # 64 → 128：这个默认执行器承载鉴权、选号、记账、落库、审计，
+            # 以及历史遗留的「每帧 to_thread 读上游」（Marvis 已改走专用池）与
+            # 排队闸门的轮询。64 条慢流就能把它占满，之后全站所有 to_thread 排队 ——
+            # 表现就是「一个平台慢，其它平台跟着卡」。128 只是把门槛抬高一倍，
+            # 真正的隔离靠 Marvis 走 `http_shared.run_blocking`、
+            # `upstream_dispatch` 的上下文缓存与 InFlight 的 TTL 回收。
+            workers = int(raw) if raw else 128
         except ValueError:
-            workers = 64
+            workers = 128
         workers = max(16, min(256, workers))
         asyncio.get_running_loop().set_default_executor(
             ThreadPoolExecutor(max_workers=workers,
@@ -1354,6 +1360,10 @@ app.include_router(stats.router)
 # 给 API Key 用的模型广场（/v1/model-market）：只返回该 Key 能用的模型
 app.include_router(model_market_key_router.router)
 app.include_router(credits.router)
+# 插件管理（zip 安装 / 卸载 / 启停 / 打包）。平台包本身就是插件形态，
+# 这一组接口把它变成「可装可卸可启停」——见 admin/platform/plugin.py。
+from admin.routers import plugins as plugins_router
+app.include_router(plugins_router.router)
 # 登录设备管理（多设备在线 + 踢下线 + 拉黑）
 app.include_router(sessions_router.router)
 app.include_router(maintenance.router)

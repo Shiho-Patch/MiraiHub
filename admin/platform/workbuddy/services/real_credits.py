@@ -98,7 +98,7 @@ def enqueue(log_id: int, account_id: int, auth_json: str, model: str,
     租约在**入队前**取、在任务处理完（成功 / 失败 / 跳过）后释放：排空会等队列清空，
     封口后不再接新任务 —— 与原来「一个请求一个线程」的语义一致，只是不再有线程风暴。
     """
-    from admin.jobs import jobrunner
+    from admin import jobrunner
 
     lease = jobrunner.take_job_lease()
     if lease is None:
@@ -163,7 +163,7 @@ def _worker() -> None:
             except Exception as exc:  # noqa: BLE001 - 一个账号失败不影响别的账号
                 logger.exception("真实积分回写失败 acc=%s: %s", items[0]["account_id"], exc)
             finally:
-                from admin.jobs import jobrunner
+                from admin import jobrunner
                 for item in items:
                     jobrunner.release_job_lease(item.get("lease"))
 
@@ -220,12 +220,19 @@ def match(item: dict, rows: list[dict], client_name: str):
 def process_group(items: list[dict]) -> None:
     """同一账号的一批任务：查一次上游账单（必要时补查旧窗口），逐条匹配回写。"""
     from admin.config import settings
+    from admin.accounts import credential_refresh
     from admin.platform.workbuddy.core.backend import AccountSession
 
     items = [item for item in items if item.get("auth_json")]
     if not items:
         return
-    sess = AccountSession(items[-1]["auth_json"])
+    original = items[-1]["auth_json"]
+    sess = AccountSession(original)
+    # 账单查询走 `_request_backend` → `get_headers()`，AT 过期时会 refresh：
+    # 轮换出的新 refreshToken 必须落库，否则下一次刷新必撞
+    # `invalid_grant: refresh token revoked`。
+    credential_refresh.bind_persist(
+        sess, int(items[-1].get("account_id") or 0), original)
     try:
         earliest = min(item["created_at"] for item in items)
         latest = max(item["created_at"] for item in items)
@@ -282,7 +289,7 @@ def apply_real_credits(log_id: int, real: float) -> float | None:
             acc.balance_remain = max(0, int(acc.balance_remain or 0) - int(delta))
         db.commit()
         try:
-            from admin.observability import rollup
+            from admin import rollup
             rollup.adjust_credits(db, platform=log.platform, model=log.model,
                                   created_at=log.created_at, delta=delta)
         except Exception:  # noqa: BLE001 - 汇总校正失败不影响已完成的回写

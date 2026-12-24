@@ -304,7 +304,7 @@ def save(db: Session, updates: dict) -> dict:
                 db.query(SystemSetting).filter(SystemSetting.key == key).delete()
             _set_value(attr, _ENV_DEFAULTS[attr])
             if attr == "LOG_REQUEST_PAYLOAD":
-                from admin.observability.request_payload import configure
+                from admin.request_payload import configure
                 configure(None)
             reverted.append(attr)
             continue
@@ -316,7 +316,7 @@ def save(db: Session, updates: dict) -> dict:
         if attr == "LOG_REQUEST_PAYLOAD":
             db.query(SystemSetting).filter(SystemSetting.key == key).delete()
             setattr(settings, attr, value)
-            from admin.observability.request_payload import configure
+            from admin.request_payload import configure
             configure(None)
             changed.append(attr)
             continue

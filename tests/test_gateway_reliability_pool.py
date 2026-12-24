@@ -500,11 +500,15 @@ def test_maintenance_key_matches_lease_key(global_pool):
 
 
 def test_maintenance_call_sites_use_pool_key_for():
-    """三个维护调用点必须用 POOL.key_for(account)，不再自造 "account:<id>" 键。"""
+    """三个维护调用点必须用 POOL.key_for(account)，不再自造 "account:<id>" 键。
+
+    路径跟着目录整理更新（模块已迁进分包，旧路径靠 `admin/_compat.py` 的
+    meta_path 重定向仍可 import，但**读源码**必须用新路径）。
+    """
     sources = {
-        "admin/account_health.py": 'f"account:{account.id}"',
-        "admin/ban_recheck.py": 'f"account:{acc.id}"',
-        "admin/maintenance.py": 'f"account:{account.id}"',
+        "admin/accounts/account_health.py": 'f"account:{account.id}"',
+        "admin/accounts/ban_recheck.py": 'f"account:{acc.id}"',
+        "admin/runtime/maintenance.py": 'f"account:{account.id}"',
     }
     for rel, legacy in sources.items():
         text = (ROOT / rel).read_text(encoding="utf-8")

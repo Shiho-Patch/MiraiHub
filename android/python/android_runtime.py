@@ -147,7 +147,7 @@ def start(directory: str, progress=None) -> str:
                         progress.prepareApiThread()
                     server.run(sockets=[sock])
                 except BaseException as error:
-                    from admin.request_metrics import exception_text
+                    from admin.observability.request_metrics import exception_text
                     startup_failure.append(exception_text(error))
                     logging.getLogger(__name__).exception("本地服务线程退出")
                 finally:

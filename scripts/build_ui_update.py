@@ -26,7 +26,7 @@ def build(source: Path, target: Path, version: str) -> Path:
 
 
 if __name__ == '__main__':
-    version = json.loads((ROOT / 'desktop/version.json').read_text(encoding='utf-8'))['version']
+    version = json.loads((ROOT / 'desktop/version.json').read_text(encoding='utf-8-sig'))['version']
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'dist' / f'miraihub-{version}-ui.zip')
     args = parser.parse_args()

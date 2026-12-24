@@ -387,128 +387,18 @@ def _jar_failure_label(result: dict) -> str:
 #: `SystemSetting` 里记录「某号上次轮换 refreshToken 的时刻」。
 #: 用键值表而不是给 `accounts` 加列：这是一条**有界**的运维台账（每号一行），
 #: 没有迁移成本，坏数据删掉即可。
-_ROTATED_KEY = "keepalive:rotated:{}"
 
 #: `SystemSetting` 里记录「某号上次探 jar 的时刻」。
-_JAR_PROBE_KEY = "keepalive:jar_probe:{}"
 
 
-def _rotation_due(db, account, *, force: bool = False, now: float | None = None) -> bool:
-    """这一轮该不该**真的轮换** refreshToken。
-
-    ## 为什么需要节流
-
-    保活每 4 小时跑一轮、每轮对全池强制 `_refresh()` —— 那是每号每天 6 次
-    refreshToken 轮换。上游官方客户端是**按 ~24 小时固定节奏**刷的，多出来的
-    那几次既不延长任何有效期，又给「同一出口 IP 上一批号整齐轮换」这个形状
-    添了 6 倍样本。issue #296 里 12 个号同一分钟登录、同一天被一起清退，
-    这类时间相关性是最容易被聚类的信号。
-
-    参考实现（`workbuddy2api-panel`）的做法是 `KeepaliveRefreshWindow`：
-    排程到点只刷「剩余寿命 ≤ 7 天」的号，手动「全部保活」不受限制。
-    这里按同一思路换成时间维度：**至少隔 `KEEPALIVE_ROTATE_MIN_HOURS` 小时
-    才轮换一次**，中间的轮次只探活（`fetch_balance` / 账号信息）——
-    探活同样打上游、同样让会话保持活跃，但**不动 refreshToken**。
-
-    `force=True`（面板手动保活 / 平台 keepalive 直调）永远轮换：
-    用户点按钮问的是「现在还能不能续」，被节流挡回去等于不回答。
-    """
-    if force:
-        return True
-    hours = float(getattr(settings, "KEEPALIVE_ROTATE_MIN_HOURS", 12) or 0)
-    if hours <= 0:
-        return True
-    try:
-        row = db.get(SystemSetting, _ROTATED_KEY.format(getattr(account, "id", 0)))
-        last = float(row.value) if row is not None and row.value else 0.0
-    except (TypeError, ValueError):
-        last = 0.0
-    stamp = time.time() if now is None else now
-    return (stamp - last) >= hours * 3600
 
 
-def _mark_rotation(db, account, *, now: float | None = None) -> None:
-    """记下这次轮换的时刻（写失败不影响保活：节流失效只是退回原节奏）。"""
-    key = _ROTATED_KEY.format(getattr(account, "id", 0))
-    value = str(time.time() if now is None else now)
-    try:
-        row = db.get(SystemSetting, key)
-        if row is None:
-            db.add(SystemSetting(key=key, value=value))
-        else:
-            row.value = value
-        db.commit()
-    except Exception:                                          # noqa: BLE001
-        _logger.debug("轮换时间落库失败 account=%s", getattr(account, "id", "?"),
-                      exc_info=True)
 
 
-def _jar_probe_due(db, account, *, now: float | None = None) -> bool:
-    """jar 探活是否到期（默认 12 小时一次，见 `JAR_PROBE_MIN_HOURS`）。"""
-    hours = float(getattr(settings, "JAR_PROBE_MIN_HOURS", 12) or 0)
-    if hours <= 0:
-        return True
-    try:
-        row = db.get(SystemSetting, _JAR_PROBE_KEY.format(getattr(account, "id", 0)))
-        last = float(row.value) if row is not None and row.value else 0.0
-    except (TypeError, ValueError):
-        last = 0.0
-    stamp = time.time() if now is None else now
-    return (stamp - last) >= hours * 3600
 
 
-def _mark_jar_probe(db, account, *, now: float | None = None) -> None:
-    key = _JAR_PROBE_KEY.format(getattr(account, "id", 0))
-    value = str(time.time() if now is None else now)
-    try:
-        row = db.get(SystemSetting, key)
-        if row is None:
-            db.add(SystemSetting(key=key, value=value))
-        else:
-            row.value = value
-        db.commit()
-    except Exception:                                          # noqa: BLE001
-        _logger.debug("jar 探活时间落库失败 account=%s",
-                      getattr(account, "id", "?"), exc_info=True)
 
 
-def _try_jar_relogin(db, account) -> dict:
-    """refresh 已死时，用已存的登录 cookie 走一次纯 HTTP 重登。
-
-    只在**没有 jar** 或**jar 也过期**时返回失败 —— 那才是真的需要人。
-    任何异常都吞掉：保活主流程不能因为重登失败而中断。
-
-    **必须走退避**（issue #296）：登录行为本身就是最强的一个信号。
-    原实现里保活这条路完全绕过了 `_jar_relogin_allowed` —— 240 分钟一轮、
-    每轮每个死号都重登一次，等于每天 6 次，是设计上限（6 小时 1 次、
-    每天 2 次）的 3 倍。一个池子里有几个刷不动的号，光这批「重登噪声」
-    就够把整池的登录态拖进风控。
-    """
-    try:
-        from admin.platform.workbuddy.core import oneid_jar
-        from admin.platform.workbuddy.core.relogin import relogin
-
-        uid = (getattr(account, "uid", "") or "").lower()
-        if not uid:
-            return {"applied": False, "verdict": "NO-UID"}
-        now = time.time()
-        if not _jar_relogin_allowed(uid, now):
-            return {"applied": False, "verdict": "BACKOFF"}
-        cookies, _saved_at = oneid_jar.load(db, uid)
-        if not cookies:
-            return {"applied": False, "verdict": "NO-JAR"}
-        # **jar 新鲜度与 jar 可用性是两件事**（issue #196 A）。
-        #
-        # `oneid_jar.FRESH_S` / `fresh()` 定义了「多久没续就该重新导入」的窗口，
-        # 但此前全仓没有任何调用点 —— 定义等于死代码。现在只在**失败时**
-        # 用它注释原因，不用它拦重登：jar 过了窗口也可能还能用，
-        # 拦掉等于白丢一次恢复机会。
-        _jar_relogin_mark(uid, now)
-        result = relogin(uid, cookies, db=db, apply_credential=True)
-        return _annotate_jar_staleness(db, uid, result)
-    except Exception as exc:                                   # noqa: BLE001
-        _logger.warning("jar 重登异常 id=%s: %s", getattr(account, "id", "?"), exc)
-        return {"applied": False, "apply_error": f"{type(exc).__name__}: {exc}"}
 
 
 # ---------------------------------------------------------------------------
@@ -542,65 +432,28 @@ def _jar_relogin_mark(uid: str, now: float) -> None:
     _jar_relogin_state[uid] = [now, count + 1, today]
 
 
-def _refresh_under_account_lock(db, account, session_factory):
-    """在**按 uid 的刷新锁**内重读凭证、建会话、强制刷新，返回 `(sess, changed)`。
 
-    为什么不能只把 `_refresh()` 包进锁里
-    ----------------------------------
-    上游对 refreshToken **反重放**：同一个 RT 被消费过之后再拿它去刷，
-    返回 `12153` 并且**整条 RT 链作废**，那个号从此恒 401，只能人工重登。
-    （`linguo2625469/workbuddy2api-panel` PR #217 实测；issue #296 里
-    「掉了一两天就踢下线」正是这个形态。）
 
-    所以锁内必须**重新读一次库里的凭证**再建会话：等锁期间别的路径
-    （对话请求 / 另一轮任务）可能已经刷过并落库，手里那份旧 `auth_json`
-    建出来的会话装的是**已作废的旧 RT**，锁再正确也照样撞。
 
-    为什么不用 `get_headers()`
-    -------------------------
-    它只在本地 `expiresAt` 临近时才刷。这些号的 `expiresAt` 写着 2027 年，
-    于是每天都报「成功 N/N、refreshed=0」，**一个 token 都没动过**。
-    官方客户端是按 24h 固定节奏刷的（见 10.8.1），并不看是否临近过期。
-    """
-    from admin import auth_locks
-
-    with auth_locks.account_lock(uid=getattr(account, "uid", "") or "",
-                                 account_id=getattr(account, "id", 0)):
-        try:
-            db.refresh(account)          # 锁内重读：拿到别的路径刚落库的新 token
-        except Exception:                                     # noqa: BLE001
-            pass
-        sess = session_factory(account.auth_json)
-        before = _access_token_of(sess)
-        sess.cm._refresh()
-        after = _access_token_of(sess)
-        account.auth_json = sess.updated_json()
-        db.commit()
-        return sess, bool(after and after != before)
 
 
 def run_jar_relogin(db, schedule=None) -> dict:
-    """jar 的两条腿：**保活探链**（每个有 jar 的健康号） + **真重登**（已判死的号）。
+    """对**已判死**的号用登录 cookie 走一次纯 HTTP 重登（唯一能真正续命的方式）。
 
-    为什么要有第一条腿（issue #296）
-    ------------------------------
-    原实现只在「refresh 已经死了」那一刻才去碰 jar —— 而那时 jar 往往也早就
-    因为闲置而失效了。于是「自动重登」永远在赶末班车，用户看到的就是
-    「jar 保活不可靠、401 还是 401」。
+    为什么不再给健康号做「jar 保活探链」
+    ----------------------------------
+    原实现每 12 小时对每个有 jar 的健康号跑一遍授权链（`relogin.probe`，停在拿到
+    code 就收手、不换凭证）。它对登录态**没有任何续命作用**，却持续产生授权链请求
+    —— 那是风控眼里最重的信号之一；而且当前链路本身是断的（实测一路
+    `OneID 授权地址缺少 state`），天天跑只是天天报错。参考实现没有这一层：
+    RT 死了就标 `renew_dead`，等人工重登。
 
-    真正该做的是让 jar 一直被真实使用：定期把授权链跑一遍（`relogin.probe`，
-    停在拿到 code 就收手，不换凭证），既验证「还能不能自动重登」，也把服务端
-    滚动过的会话 cookie 回存。间隔由 `JAR_PROBE_MIN_HOURS` 控制（默认 12 小时）。
-
-    第二条腿：对已判定 `renew_dead` / `session_dead` 的号走完整重登，
-    拿到一套全新签发的凭证 —— 这是唯一能真正续命的方式。
-
-    **失败不重试到底**：同一号 6 小时 1 次、每天最多 2 次（两条腿共用这套退避，
-    见 `_jar_relogin_allowed`）。issue #296 里出现过 22:00 重登、22:32 又被 401
-    的现场 —— 无节制重登只会更快被扫。
+    现在只在**已经判死**（`renew_dead` / `session_dead`）的号上跑，且默认关闭
+    （`ADMIN_JAR_RELOGIN_ENABLED=0`）：自动重登属于「救活」，只在人工确认要救时开。
     """
     from admin.models import Account
     from admin.platform.workbuddy.core import oneid_jar
+    from admin.platform.workbuddy.core.relogin import relogin
 
     now = time.time()
     rows = (db.query(Account)
@@ -609,144 +462,52 @@ def run_jar_relogin(db, schedule=None) -> dict:
             .all())
 
     ok = failed = skipped_nojar = backoff = 0
-    probed = probe_dead = 0
     details: list[str] = []
-
-    # 全池扫一遍本身也是一条时间相关信号（见 `keepalive_spread`）。
-    # 与保活同构：排程触发才摊开，手动触发要的是立刻出结果。
-    plan: dict[str, float] = {}
-    if schedule is not None:
-        try:
-            from admin import keepalive_spread
-
-            plan = keepalive_spread.offsets(
-                "jar_relogin",
-                [str(acc.uid or acc.id) for acc in rows],
-                window_seconds=int(getattr(settings, "JAR_PROBE_SPREAD_MINUTES", 0) or 0) * 60,
-                min_gap_seconds=int(getattr(settings, "KEEPALIVE_SPREAD_MIN_GAP_SECONDS", 30) or 0))
-        except Exception:                                      # noqa: BLE001
-            _logger.debug("jar 任务摊开计划生成失败", exc_info=True)
-            plan = {}
-    started_at = time.monotonic()
 
     for acc in rows:
         if _background_stopping():
             break
+        if (acc.cool_kind or "") not in ("renew_dead", "session_dead"):
+            continue
         uid = (acc.uid or "").lower()
         if not uid:
-            continue
-        if plan:
-            from admin import keepalive_spread
-
-            offset = plan.get(str(acc.uid or acc.id))
-            if offset and not keepalive_spread.sleep_until(
-                    started_at + offset, stop_check=_background_stopping):
-                break
-
-        needs_relogin = (acc.cool_kind or "") in ("renew_dead", "session_dead")
-        cookies, _saved_at = oneid_jar.load(db, uid)
-        if not cookies:
-            # 没有 jar = 只能重新导入 cookie；把结论写到面板上，别让调度空转。
-            # 只对「已经判死」的号写这条文案：健康号没有 jar 是**正常**的
-            # （官方接力 / 本机扫描进来的号天然没有），不该天天被提醒一次。
-            if needs_relogin:
-                acc.last_err_msg = ("不可续期且没有已存的登录 cookie："
-                                    "请用 scripts/grab_cookie.py 导入一次")[:255]
-                skipped_nojar += 1
-                db.commit()
-            continue
-        if not needs_relogin:
-            # ---- jar 保活（新增）--------------------------------------------
-            #
-            # 健康号也要定期让 jar 跑一遍：既验证它还能不能自动重登，
-            # 也把滚动后的会话 cookie 回存（`relogin._persist_jar`）。
-            # 不做这件事的后果是「jar 只在救火时才被用到，一用就是死的」。
-            if acc.status != "active" or not _jar_probe_due(db, acc, now=now):
-                continue
-            try:
-                from admin.platform.workbuddy.core.relogin import probe as jar_probe
-
-                probe_result = jar_probe(uid, cookies, db=db)
-            except Exception as exc:                          # noqa: BLE001
-                db.rollback()
-                details.append(f"#{acc.id}: 探活异常 {type(exc).__name__}")
-                continue
-            verdict = str(probe_result.get("verdict") or "?")
-            if verdict in ("JAR-ALIVE", "NEEDS-SMS"):
-                # 只有**拿到结论**才记时刻。链路异常（网络/页面结构变化）不记，
-                # 否则一次断网会把这一号压成 12 小时沉默，下一次真跑还不知何时。
-                _mark_jar_probe(db, acc, now=now)
-            if verdict == "JAR-ALIVE":
-                probed += 1
-                details.append(f"#{acc.id}: jar 存活（{probe_result.get('by') or '?'}，"
-                               f"回存 {probe_result.get('jar_saved') or 0} 条 cookie）")
-            elif verdict == "NEEDS-SMS":
-                probe_dead += 1
-                details.append(f"#{acc.id}: jar 已失效（OneID 会话不在）→ 需人工重新授权")
-                fresh = db.get(Account, acc.id)
-                if fresh is not None:
-                    # 只做提示，不动 status：AT 还能用，摘出池子等于提前处死。
-                    fresh.last_err_msg = (
-                        "登录 cookie 已失效（自动重登能力中断）："
-                        "access token 到期前请重新授权一次，否则无法自动续命")[:255]
-                    db.commit()
-            else:
-                # CHAIN-ERR：链路问题，不代表 jar 死了。只记明细，不写面板。
-                details.append(f"#{acc.id}: 探活未完成（{verdict}）")
             continue
         if not _jar_relogin_allowed(uid, now):
             backoff += 1
             continue
+        cookies, _saved_at = oneid_jar.load(db, uid)
+        if not cookies:
+            skipped_nojar += 1
+            continue
         _jar_relogin_mark(uid, now)
         try:
-            # 从 `admin.platform.workbuddy.core.relogin` 走，**不能依赖 `scripts/`**：
-            # Dockerfile 只 `COPY admin`，scripts 不会被带进镜像 ——
-            # 之前这里写 `from scripts.jar_probe import probe`，
-            # 在 docker 部署里会 ImportError，功能静默失效。
-            from admin.platform.workbuddy.core.relogin import relogin
             result = relogin(uid, cookies, db=db, apply_credential=True)
-            result = _annotate_jar_staleness(db, uid, result)
-        except Exception as exc:                              # noqa: BLE001
+        except Exception as exc:                                   # noqa: BLE001
             db.rollback()
             failed += 1
-            details.append(f"#{acc.id}: {type(exc).__name__}: {str(exc)[:80]}")
+            details.append(f"#{acc.id}: 重登异常 {type(exc).__name__}")
             continue
         if result.get("applied"):
             ok += 1
-            details.append(f"#{acc.id}: 重登成功")
-            continue
-        failed += 1
-        # **失败原因要落到面板上**（issue #196 C）。原来这里只 `details.append`，
-        # 而 details 只进 `schedules.last_result.details`（截断到 10 条），
-        # 号池页面看 `accounts.last_err_msg` —— 于是「为什么不自动恢复」
-        # 在真正需要它的那一页上永远是空的。
-        label = _jar_failure_label(result)
-        details.append(f"#{acc.id}: {label}")
-        if (result.get("verdict") or "") in ("NO-ONEID-SESSION", "CHAIN-ERR"):
-            message = (f"jar 重登失败（{label}）："
-                       f"登录 cookie 已失效，请重新导入")[:255]
-            # 用 `db.get` 重新取一次：`relogin` 里可能已经改过这一行，
-            # 手里这份 `acc` 是遍历开始时读的旧对象，直接写会覆盖它的结果。
-            fresh = db.get(Account, acc.id)
-            if fresh is not None:
-                fresh.last_err_msg = message
-                db.commit()
+            # 新凭证已由 relogin 落库；这里只清掉判死状态。
+            acc.status = "active"
+            acc.cool_kind = ""
+            acc.cool_until = None
+            acc.session_dead_fails = 0
+            acc.last_err_at = None
+            acc.last_err_msg = ""
+            acc.last_upstream_error = ""
+            db.commit()
+            details.append(f"#{acc.id}: 重登成功，已换发新凭证")
+        else:
+            failed += 1
+            details.append(f"#{acc.id}: 重登未成功（{_jar_failure_label(result)}）")
 
-    summary = f"jar 重登：成功 {ok} / 失败 {failed}"
-    if probed:
-        summary += f"，{probed} 个 jar 探活正常"
-    if probe_dead:
-        summary += f"，{probe_dead} 个 jar 已失效"
-    if skipped_nojar:
-        summary += f"，{skipped_nojar} 个无 cookie"
-    if backoff:
-        summary += f"，{backoff} 个退避中"
+    summary = (f"重登成功 {ok}，失败 {failed}，无 cookie {skipped_nojar}，"
+               f"退避 {backoff}")
     return {"task": "jar_relogin", "ok": True, "relogged": ok, "failed": failed,
             "no_jar": skipped_nojar, "backoff": backoff,
-            "jar_probed": probed, "jar_dead": probe_dead,
             "checked": len(rows), "details": details[:10], "summary": summary}
-
-
 def _fill_task_runners() -> None:
     """把已定义的函数填进 `TASK_RUNNERS`（幂等）。
 
@@ -795,75 +556,14 @@ _KEEPALIVE_DEAD_THRESHOLD = 3
 
 #: 刷新/鉴权返回里代表「服务端会话已被删除」的标记 —— OAuth 标准语义，属**终态**。
 #: 与文案式的 12153 抖动区分开：命中这些就没有重试价值，应立即禁用并提示重登。
-_AUTH_DEAD_MARKERS = (
-    "invalid_grant",
-    "offline user session not found",
-    "refresh token failed",
-    "session not found",
-)
 
 
-class TrustedAuthFailure(RuntimeError):
-    """Both trusted authenticated probes rejected the current credential."""
-
-    trusted_auth_failure = True
-
-    def __init__(self, errors):
-        self.errors = list(errors)
-        from admin.routers.proxy import _extract_http_status
-        self.http_status = next(
-            (_extract_http_status(str(error)) for error in self.errors
-             if _extract_http_status(str(error)) in (401, 403)),
-            0,
-        )
-        self.raw_body = str(self.errors[0])[:65536] if self.errors else ""
-        super().__init__("trusted authentication probes both failed: " + self.raw_body)
 
 
-def _access_token_of(sess) -> str:
-    """从 AccountSession 里取当前 accessToken（用于判断是否真的刷新了）。"""
-    try:
-        return ((sess.cm._session().get("auth") or {}).get("accessToken")) or ""
-    except Exception:
-        return ""
 
 
-def _access_token_alive(sess) -> bool:
-    """Check trusted authenticated endpoints after refresh fails.
-
-    The model-list route can reject a shared request shape while the bearer
-    session remains valid.  Balance and account-profile routes are the
-    authoritative probes for this decision; either one succeeding is enough.
-    """
-    try:
-        sess.fetch_balance()
-        return True
-    except Exception:
-        try:
-            sess.fetch_account_profile()
-            return True
-        except Exception:
-            return False
 
 
-def _trusted_token_probe(sess) -> None:
-    """Raise only when both trusted authenticated probes fail."""
-    errors = []
-    try:
-        sess.fetch_balance()
-        return
-    except Exception as first:
-        errors.append(first)
-    try:
-        sess.fetch_account_profile()
-        return
-    except Exception as second:
-        errors.append(second)
-    from admin.routers.proxy import _extract_http_status
-    statuses = [_extract_http_status(str(error)) for error in errors]
-    if statuses and all(status in (401, 403) for status in statuses):
-        raise TrustedAuthFailure(errors)
-    raise errors[0]
 
 
 def run_keepalive_tokens(db, schedule=None) -> dict:
@@ -926,7 +626,7 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                 result.setdefault("platform", target_platform)
                 return result
 
-    from admin.backend import AccountSession
+    from admin.accounts import credential_refresh
     from admin.models import Account
     from admin.models import SystemSetting
 
@@ -943,9 +643,14 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
     except (TypeError, ValueError):
         batch_started = 0
 
-    accounts = (db.query(Account).filter(Account.status == "active")
-                .filter(Account.platform == "workbuddy")
-                .order_by(Account.id.asc()).all())
+    # 手动保活（面板按钮 / 平台直调）覆盖禁用号：禁用是自动判定，运维点「立即
+    # 保活」就是在问「这些号到底还救不救得回来」，跳过禁用号等于不回答
+    # （参考实现 `RunKeepaliveNow` 的 force=true + includeDisabled）。排程仍只看
+    # active —— 禁用号天天续期只会白烧请求。
+    query = db.query(Account).filter(Account.platform == "workbuddy")
+    if schedule is not None:
+        query = query.filter(Account.status == "active")
+    accounts = query.order_by(Account.id.asc()).all()
     if pending_ids and time.time() - batch_started < 20 * 3600:
         accounts = [a for a in accounts if a.id in pending_ids]
     else:
@@ -980,6 +685,10 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
     # 手动触发（`schedule is None`，面板按钮 / 平台直调）**不摊开**：
     # 用户点「立即保活」要的是马上看到结果，不是散在半小时里。
     manual_run = schedule is None
+    #: 周期保活的**临期窗口**（小时）：只刷 access token 剩余寿命 ≤ 窗口的号。
+    #: 对齐参考实现 `schedule.keepalive_refresh_window`（config 默认 720h）。
+    #: 0 / 负 = 不过滤，退化成每轮全量（不推荐：等于每天全池轮换 RT）。
+    window_hours = float(getattr(settings, "KEEPALIVE_REFRESH_WINDOW_HOURS", 720) or 0)
     plan: dict[str, float] = {}
     if not manual_run:
         try:
@@ -1008,219 +717,91 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                 pending.extend(row.id for row in accounts[index:])
                 break
         with maintenance.token_slot(a, db) as reason:
-            if reason:
+            # 手动保活要覆盖禁用号：`token_slot` 对非 active 一律给 "inactive"，
+            # 这里放行（参考实现 `RunKeepaliveNow` 的 includeDisabled）。
+            if reason and not (manual_run and reason == "inactive"):
                 skipped[reason] += 1
                 _trace_keepalive(trace, a, f"skipped:{reason}")
                 if reason in ("inflight", "background_busy"):
                     pending.append(a.id)
                 continue
-            sess = None
             try:
-                # ---- 轮换 or 只探活（issue #296）-----------------------------
+                # ---- 临期窗口刷新（对齐参考实现 KeepaliveRefreshWindow）------
                 #
-                # 原实现每轮无条件 `_refresh()`：每 4 小时一轮 = 每号每天 6 次
-                # refreshToken 轮换，而官方客户端是 ~24 小时一次。多出来的次数
-                # 不延长任何有效期，只把「同一出口上整齐轮换」这个形状放大 6 倍。
+                # 排程只刷「access token 剩余寿命 <= 窗口」的号；窗口外的号这一轮
+                # **零上游开销**地跳过 —— 每天对全池轮换 refreshToken 既不延长任何
+                # 有效期，又把「同一出口上一批号整齐轮换」的时间形状放大成倍，还多
+                # 给了 RT 被重放的机会。手动保活（`force`）永远真刷。
                 #
-                # 现在按 `KEEPALIVE_ROTATE_MIN_HOURS` 节流，中间的轮次只做
-                # 可信探针（余额 / 账号信息）—— 同样打上游、同样让会话保持活跃，
-                # 但不动 refreshToken。手动保活永远轮换（`force`）。
-                rotate = _rotation_due(db, a, force=manual_run)
-                if rotate:
-                    # **在按 uid 的刷新锁内重读凭证再刷**（见 `_refresh_under_account_lock`）。
-                    # 只把 `_refresh()` 包进锁是不够的：会话是在锁外建的，
-                    # 里面装的可能是别的路径刚消费掉的旧 RT —— 拿旧 RT 再刷
-                    # 会撞上游反重放（12153），整条 RT 链作废。
-                    sess, changed = _refresh_under_account_lock(db, a, AccountSession)
-                    if changed:
-                        refreshed += 1
-                    # 只有**真的刷新成功**才记轮换时刻：失败必须下一轮继续试，
-                    # 否则一次抖动会被节流成 12 小时的沉默。
-                    _mark_rotation(db, a)
-                else:
-                    sess = AccountSession(a.auth_json)
-                    changed = False
-                # **真探测**：本地 expiresAt 不可信（登录态被吊销时它仍可能是
-                # 几千小时之后）。余额或账号信息接口才是登录态的权威判据。
-                # Save a rotated token before any optional probe can fail.
-                a.auth_json = sess.updated_json()
-                db.commit()
-                # Cooling/WAF protects business calls; credential renewal is
-                # independent and must not clear or extend those protections.
+                # **刷新本身就是探活**：refresh 成功 = 上游还认这个登录态。原来额外打
+                # 的余额 / 账号资料双探测既不是登录态的权威判据，又会隐式触发一次
+                # **不落库**的刷新（把上游轮换出的新 RT 扔掉，下一次刷新必撞
+                # `invalid_grant: refresh token revoked`），已随 `_trusted_token_probe`
+                # 一起去掉。
+                outcome = credential_refresh.refresh_credentials(
+                    db, a, force=manual_run,
+                    within_seconds=window_hours * 3600.0)
+                # 冷却 / 风控保护的是业务调用，凭证续期与它无关：不清也不延长。
                 protected = maintenance._reason(a) in ("waf", "account_cooling")
-                if not protected:
-                    _trusted_token_probe(sess)
-                # **回写刷新后的凭证**。原实现漏了这一步：刷新出来的新 token 只存在
-                # 临时文件里，`close()` 一删就没了，库里仍是旧 token ——
-                # 等于「刷新了但白刷」，下次请求还得从头再来（或直接失败）。
-                a.auth_json = sess.updated_json()
-                ok += 1
-                # 探测成功 → 清零失效连续计数
-                if a.session_dead_fails:
-                    a.session_dead_fails = 0
-                if not protected:
-                    a.last_err_at = None
-                    a.last_err_msg = ""
-                    # 陈旧证据一并清掉：last_upstream_error 没有时间字段、
-                    # 不会自过期，留着会让 _looks_login_dead 把健康号判死。
-                    a.last_upstream_error = ""
-                db.commit()
-                # 「刷成功」有两种形态，历史上都被记成 `ok`，于是查不出
-                # 「跑了但一点用没有」（issue #196 D）：上游按固定节奏签发，
-                # 同一秒内刷两次拿到同一个 AT 是完全正常的。区分它们之后，
-                # 「连续几轮 unchanged」就是「这个号其实没在往前推进」的证据。
-                _trace_keepalive(
-                    trace, a,
-                    ("rotated" if changed else "unchanged") if rotate else "probe_only",
-                    "跳过业务探针（冷却/风控）" if protected else "")
-            except Exception as e:
-                msg = str(e)
-                from admin.routers.proxy import _extract_http_status
-                # 从异常文本里抠出真实状态码再分类。
-                # 传 0 会把 401 归成 transport（网络抖动），于是失效号永远不被发现
-                # ——这正是「xx 个号失效、保活却报全好」的最后一环。
-                http_status = getattr(e, "http_status", 0) or _extract_http_status(msg)
-                trusted_failure = bool(getattr(e, "trusted_auth_failure", False))
-                if trusted_failure:
-                    # This exception is produced only after both trusted
-                    # account/balance probes rejected the credential.  Do not
-                    # send it through the shared-401 anomaly gate.
-                    from admin.upstream_errors import error_info
-                    a.last_upstream_error = json.dumps(
-                        error_info(getattr(e, "raw_body", msg), http_status),
-                        ensure_ascii=False)
-                    kind = "session_dead"
-                else:
-                    kind = maintenance.note_failure(db, a, e)
-                if kind == "session_dead" and not trusted_failure:
-                    from admin.upstream_auth_guard import observe
-                    if observe(http_status, msg, getattr(a, "uid", "")):
-                        kind = "upstream_auth_anomaly"
-                # Only explicit session failures count toward disabling. Account
-                # restrictions and WAF use the same cooling policy as conversations.
-                if kind == "session_dead":
-                    # ---- 先试 jar 重登，再谈判死 ----------------------------
-                    #
-                    # 上游吊销的是 refreshToken 对应的会话（issue #296：
-                    # `invalid_grant: refresh token revoked`）。refresh 一旦死，
-                    # 后面的 `renew_dead` / 禁用都只是「怎么记录这个坏消息」，
-                    # 号本身救不回来。
-                    #
-                    # 但我们手里有第三样东西：登录时存下的 console 会话 cookie。
-                    # 用它重新走一遍授权链，拿到的是**全新签发**的凭证 ——
-                    # 不依赖 refreshToken 是否还活着。实测 1~2 秒、零浏览器、零发码。
-                    #
-                    # 所以 refresh 失败的这一刻就是重登的最佳时机：晚一晚，
-                    # accessToken 可能已经被一起踢掉了（实测 exp 前 15 天就 401）。
-                    jar_result = _try_jar_relogin(db, a)
-                    if jar_result.get("applied"):
+
+                if outcome.alive:
+                    ok += 1
+                    if outcome.rotated:
                         refreshed += 1
-                        ok += 1
-                        if a.session_dead_fails:
-                            a.session_dead_fails = 0
+                    # 任意成功都是「session 未死」的强证据 → 清零计数（并落盘）。
+                    if a.session_dead_fails:
+                        a.session_dead_fails = 0
+                    if not protected:
                         a.last_err_at = None
                         a.last_err_msg = ""
+                        # 陈旧证据一并清掉：last_upstream_error 没有时间字段、不会
+                        # 自过期，留着会让 _looks_login_dead 把健康号判死。
                         a.last_upstream_error = ""
-                        db.commit()
-                        _trace_keepalive(trace, a, "jar_relogin_ok", "refresh 已死，重登复活")
-                        if len(errors) < 5:
-                            errors.append(f"#{a.id}: refresh 已死，jar 重登成功复活")
-                        continue
-                    jar_note = _jar_failure_label(jar_result)
-                    # `jar_note` 必须落进结论（issue #196 C）。
-                    # 原来它算出来之后就被丢掉了 —— 于是「为什么没自动恢复」
-                    # 只留在本轮的 `errors` 里，而面板读的是
-                    # `accounts.last_err_msg` 与逐号轨迹，那两处一个字都没有。
-                    _trace_keepalive(trace, a, "jar_relogin_fail", jar_note)
-                    # 权威判定：登录态被上游**明确拒绝**，重试多少次都一样。
-                    #
-                    # 两种都算权威：
-                    #   * HTTP 401/403；
-                    #   * 刷新接口返回的 `invalid_grant` /
-                    #     `Offline user session not found` —— 这是 OAuth 标准里
-                    #     「该会话已在服务端被删除」的语义，属于**终态**，
-                    #     与「文案式 12153 抖动」完全不同。
-                    authoritative = (http_status in (401, 403)
-                                     or any(m in msg.lower() for m in _AUTH_DEAD_MARKERS))
-                    # 但「续签失败」≠「号不可用」：上游吊销离线会话（refresh
-                    # invalid_grant）**不必然**吊销已签发的 access token ——
-                    # 线上实测 #18：refresh 死了 7 周，access token（60 天长效）
-                    # 的真实对话照样 200。只有 access token 实测**也被拒**时，
-                    # 这个号才真正无法出流量，才值得禁用；否则保留在池里服务，
-                    # 直到 access token 自然过期，探测失败后自会禁用。
-                    #
-                    # **`sess` 这时可能是 None**（异常在 `_refresh_under_account_lock`
-                    # 里抛出，赋值语句没执行完）。原实现直接 `_access_token_alive(None)`，
-                    # 内部两处 `sess.fetch_*` 全被 `except` 吞掉 → 恒 False →
-                    # 下面 `token_still_alive` 恒不成立，于是这段精心写的
-                    # 「保留还能出流量的号」**从来没执行过**，所有 refresh 死的号
-                    # 都直接进了 3 振禁用。这里用库里的凭证临时建一个会话来探。
-                    probe_sess = sess
-                    if probe_sess is None:
-                        try:
-                            probe_sess = AccountSession(a.auth_json)
-                        except Exception:                          # noqa: BLE001
-                            probe_sess = None
-                    try:
-                        token_still_alive = (not trusted_failure and authoritative
-                                             and probe_sess is not None
-                                             and _access_token_alive(probe_sess))
-                    finally:
-                        if probe_sess is not None and probe_sess is not sess:
-                            try:
-                                probe_sess.close()
-                            except Exception:                      # noqa: BLE001
-                                pass
-                    if token_still_alive:
-                        a.last_err_at = datetime.utcnow()
-                        # `renew_dead` = 「已经救不回来，但此刻还能出流量」。
-                        #
-                        # 原来这里写空串，于是面板与状态接口都看不出这一层：
-                        # 一个续签能力已被上游吊销的号，在界面上和健康号长得
-                        # 一模一样 —— 而 access token 一到期就是硬断服。
-                        # 落成独立状态之后，运维能按它排重登队列、算倒计时。
-                        #
-                        # **不设 cool_until**：AT 还能用，必须继续参与选号。
-                        # 给它上冷却等于提前执行死刑，把还能出流量的号踢出池子。
-                        #
-                        # 文案要避开 `_LOGIN_DEAD_MARKERS` 里的「需重新登录」：
-                        # 那是「已确认不可用、应从选号排除」的判据，这里正好相反。
+                    db.commit()
+                    _trace_keepalive(
+                        trace, a,
+                        "rotated" if outcome.rotated
+                        else ("skipped_fresh"
+                              if outcome.verdict == credential_refresh.VERDICT_SKIPPED
+                              else "unchanged"),
+                        "跳过业务探针（冷却/风控）" if protected else "")
+                    continue
+
+                if outcome.verdict == credential_refresh.VERDICT_DEAD:
+                    # RT 被上游吊销 != 账号不可用：AT 没过期时 chat 仍 200（参考实现
+                    # `verify.go::SessionDeadButUsable`，issue #83 实测 29 个号里 4 个
+                    # refresh 恒 12153、AT 还有 26~333 天）。这种号只打 `renew_dead`
+                    # 标记，**不计数、不禁用**，继续出流量。
+                    at_alive = not credential_refresh.access_token_expired(
+                        outcome.auth_json or a.auth_json)
+                    if at_alive and not (a.session_dead_fails or 0):
                         from admin.upstream_errors import refresh_dead_kind
+
                         a.cool_kind = "renew_dead"
                         a.cool_until = None
-                        # **不清零 `session_dead_fails`**：那个计数是对话侧
-                        # 真实 401 攒下来的证据。这里清零等于让一个「AT 其实
-                        # 也快不行了」的号永远攒不到阈值 —— 保活每 4 小时清一次，
-                        # 对话侧永远凑不满 3，号会长期留在池子里稳定出 401。
+                        a.last_err_at = datetime.utcnow()
                         a.last_err_msg = (
-                            f"不可续期（{refresh_dead_kind(msg)}）："
-                            f"refresh token 已失效，但 access token 实测仍可用，"
-                            f"继续出流量；请尽快重新登录：{msg[:100]}"
-                            f"｜自动重登未成功：{jar_note}"
+                            f"不可续期（{refresh_dead_kind(outcome.error)}）："
+                            f"refresh token 已失效，但 access token 仍可用，"
+                            f"继续出流量；请尽快重新登录：{outcome.error[:100]}"
                         )[:255]
                         db.commit()
                         failed += 1
-                        _trace_keepalive(trace, a, "renew_dead", jar_note)
+                        _trace_keepalive(trace, a, "renew_dead")
                         if len(errors) < 5:
-                            errors.append(f"#{a.id}: 续签失败但 token 实测可用，保留（需重登）")
+                            errors.append(
+                                f"#{a.id}: 续签失败但 access token 仍可用，保留（需重登）")
                         continue
+                    # AT 也已被拒 / 已经吃过对话侧 401：按连续计数禁用。
                     dead_ids.append(a.id)
                     a.session_dead_fails = (a.session_dead_fails or 0) + 1
                     a.cool_kind = "session_dead"
                     a.last_err_at = datetime.utcnow()
-                    if authoritative:
-                        a.last_err_msg = (
-                            f"登录态被上游拒绝（HTTP {http_status}），需重新登录：{msg[:150]}"
-                            f"｜自动重登未成功：{jar_note}"
-                        )[:255]
-                    else:
-                        a.last_err_msg = (
-                            f"{msg or 'keepalive 探测失败'}"
-                            f"｜自动重登未成功：{jar_note}"
-                        )[:255]
-                    # Keepalive is a health hint, not the authority for
-                    # deleting a credential.  Require repeated failures; a
-                    # shared route/header fault must never empty the pool.
+                    a.last_err_msg = (
+                        f"登录态被上游拒绝，需重新登录：{outcome.error[:150]}"
+                    )[:255]
+                    # 保活是健康提示，不是删凭证的权威：要求连续失败；共享通道故障
+                    # 绝不能把整池清空（参考实现 `NoteSessionDead` 连续 3 次）。
                     threshold = max(3, _KEEPALIVE_DEAD_THRESHOLD)
                     if a.session_dead_fails >= threshold:
                         a.status = "disabled"
@@ -1232,25 +813,38 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                     failed += 1
                     _trace_keepalive(
                         trace, a,
-                        "dead_disabled" if a.status == "disabled" else "dead",
-                        jar_note)
+                        "dead_disabled" if a.status == "disabled" else "dead")
                     if len(errors) < 5:
-                        errors.append(f"#{a.id}: 登录态失效（{kind}"
-                                      f"{'，HTTP ' + str(http_status) if authoritative else ''}）")
-                else:
-                    # Transport failures do not disable credentials; WAF/rate
-                    # restrictions and shared auth anomalies have already been
-                    # recorded without changing account status.
-                    failed += 1
-                    _trace_keepalive(trace, a, f"fail:{kind}", msg[:120])
-                    if len(errors) < 5:
-                        errors.append(f"#{a.id}: {kind} {msg[:90]}")
-            finally:
-                if sess is not None:
-                    try:
-                        sess.close()
-                    except Exception:
-                        pass
+                        errors.append(f"#{a.id}: 登录态失效（refresh 被上游拒绝）")
+                    continue
+
+                # inconclusive：网络 / 5xx / 429 / refresh 端点自己也被边缘拦 ——
+                # 既不判活也不判死，只记证据，**绝不喂计数**（参考实现踩过的坑：把
+                # 「refresh 也失败」一律当死号，等于在同一层再误杀一次）。
+                failed += 1
+                a.last_err_at = datetime.utcnow()
+                a.last_err_msg = f"保活未取得判词（不计死）：{outcome.error[:150]}"[:255]
+                db.commit()
+                _trace_keepalive(trace, a, "inconclusive", outcome.error[:120])
+                if len(errors) < 5:
+                    errors.append(f"#{a.id}: 保活未取得判词 {outcome.error[:90]}")
+            except Exception as e:
+                # 走到这里只剩非刷新类的意外（DB / 租约 / 配置）；刷新链路的失败已经
+                # 在上面按三态结清。
+                msg = str(e)
+                from admin.routers.proxy import _extract_http_status
+
+                http_status = getattr(e, "http_status", 0) or _extract_http_status(msg)
+                kind = maintenance.note_failure(db, a, e)
+                if kind == "session_dead":
+                    from admin.upstream_auth_guard import observe
+
+                    if observe(http_status, msg, getattr(a, "uid", "")):
+                        kind = "upstream_auth_anomaly"
+                failed += 1
+                _trace_keepalive(trace, a, f"fail:{kind}", msg[:120])
+                if len(errors) < 5:
+                    errors.append(f"#{a.id}: {kind} {msg[:90]}")
 
     if pending_row is None:
         pending_row = SystemSetting(key="keepalive:pending", value="[]")
@@ -1674,5 +1268,4 @@ def _checkin_summary(r: dict) -> str:
     if r.get("activity_ended"):
         parts.append("活动已结束，已自动停止")
     return "，".join(parts) if parts else "无可领取账号"
-
 

@@ -64,7 +64,7 @@ def record_result(db, account_id, result, *, source="schedule", action="巡检")
                              result_json=json.dumps(result, ensure_ascii=False))
     db.add(record)
     db.flush()
-    from admin.observability.credit_journal import record_rewards
+    from admin.credit_journal import record_rewards
     record_rewards(db, record)
     db.commit()
     return record.id

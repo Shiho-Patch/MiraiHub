@@ -279,7 +279,7 @@ class AbortHandle:
 def _connect_timeout(read_timeout) -> float:
     value = 10.0
     try:
-        from admin.networking import upstream_http
+        from admin import upstream_http
 
         value = float(upstream_http.connect_timeout() or 0) or 10.0
     except Exception:  # noqa: BLE001
@@ -292,7 +292,7 @@ def _connect_timeout(read_timeout) -> float:
 
 def _default_make_connection(key: Key, timeout: float):
     """建一条（可能经 CONNECT 隧道的）HTTPS 连接；SNI / 证书校验针对目标主机。"""
-    from admin.networking.upstream_http import ssl_context
+    from admin.upstream_http import ssl_context
 
     context = ssl_context()
     proxy = parse_proxy(key.proxy)

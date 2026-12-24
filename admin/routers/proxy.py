@@ -1511,7 +1511,8 @@ def _req_rate_seconds() -> tuple[int, int]:
 
 def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
                           msg: str, model: str = "",
-                          reset_at: datetime | None = None) -> None:
+                          reset_at: datetime | None = None,
+                          verified: str | None = None) -> None:
     """根据错误分类更新账号状态：冷却 / 熔断 / 降权 / 禁用 / 模型级冷却。
 
     分层原则（每条都有明确的恢复依据）：
@@ -1537,17 +1538,35 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         if known_request_anomaly(status, msg):
             kind = "upstream_auth_anomaly"
         else:
-            # A model request is not authoritative evidence that a session was
-            # deleted.  Verify the same credential on authenticated balance and
-            # account-profile endpoints first.  Any success (including a real
-            # zero balance) keeps the account usable; only two explicit 401/403
-            # responses may advance the session-dead counter.  The trusted
-            # probe itself applies the shared-response guard after it has made
-            # both authenticated calls.
-            trusted_kind, trusted_detail = _trusted_auth_probe(acc)
-            if trusted_kind != "dead":
+            # 401 本身分不出「token 真失效」与「网关瞬时拦截」——两种成因的响应体
+            # 一模一样。唯一能直接区分两者的手段是**用 refresh 求证**（参考实现
+            # `internal/upstream/verify.go::VerifySessionByRefresh`）：
+            #   refresh 成功          → 瞬时拦截，清零计数、不罚号；
+            #   refresh 无明确判词    → 既不判活也不判死，只记证据；
+            #   refresh 被应用层拒绝   → 才算 session 真死，交给下面计数。
+            # 原来这里打的是「余额 + 账号资料」双探测：它既不是登录态的权威判据，
+            # 又会隐式触发一次**不落库**的刷新，把上游轮换出的新 refreshToken 扔掉
+            # （下一次刷新必撞 `invalid_grant: refresh token revoked`）。
+            from admin.accounts import credential_refresh
+
+            # 402 是额度/计费口径，不是登录态：refresh 求证对它没有意义
+            # （RT 往往是好的），按原来的计数口径走，别把「余额不足」洗成
+            # 「瞬时拦截」。
+            if verified is None and status != 402:
+                outcome = credential_refresh.verify_session_by_refresh(db, acc)
+                verified = outcome.verdict
+                if outcome.status and not status:
+                    status = outcome.status
+                if outcome.error and not msg:
+                    msg = outcome.error
+            if verified == credential_refresh.VERDICT_ALIVE:
+                acc.session_dead_fails = 0
                 kind = "upstream_auth_anomaly"
-                msg = f"{msg[:150]}；可信登录探测：{trusted_detail}"
+                msg = f"{(msg or '')[:150]}；refresh 求证成功（瞬时拦截，不计死）"
+            elif verified == credential_refresh.VERDICT_INCONCLUSIVE:
+                kind = "upstream_auth_anomaly"
+                msg = f"{(msg or '')[:150]}；refresh 未给出明确判词（不计死）"
+            # VERDICT_DEAD：保持 session_dead，落到下面按连续计数处置。
     if os.getenv('WORKBUDDY_ANDROID') == '1':
         request_metrics.mark_upstream_error(kind, status)
     acc.last_upstream_error = json.dumps(upstream_errors.error_info(msg, status), ensure_ascii=False)
@@ -1691,32 +1710,26 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.last_err_at = now
         acc.last_err_msg = (msg or "account fault")[:255]
     elif kind == "session_dead":
-        # 区分两种「登录态失效」，它们的确定性完全不同：
+        # 走到这里说明**已经用 refresh 求证过**（见函数开头）：只有应用层明确拒绝
+        # 才算死。剩下的只是「多快禁用」的口径，对齐参考实现
+        # `internal/server/handler.go::applyErrorPolicy`：
         #
-        #   * **HTTP 401 / 403** —— 上游**明确拒绝**了这个 token。
-        #     这是权威判定，不是抖动：token 被吊销/被换掉就是彻底不可用了，
-        #     重试一万次还是 401。必须**立即禁用**，否则这个号会一直留在池子里
-        #     被反复选中（实测就是这样：xx 个号的 status 一直是 active，
-        #     每次取模型/对话都先命中它们再失败）。
+        #   * 401/403 + 业务码 12153 / "offline user session" —— 上游明说会话已删，
+        #     终态，**一次即禁**（`Disable(uid, "上游 12153 session dead")`）；
+        #   * 其余（网关 401 + refresh 验证失败）—— 连续计数达阈值才禁，
+        #     避免边缘节点抖动把整池打光（`NoteSessionDeadWith`）。
         #
-        #   * **12153 / "session not found" 文案** —— 真实环境会被临时性触发
-        #     （上游抖动 / 并发刷新 token），一次就禁用等于误杀健康号。
-        #     所以保留「连续计数达阈值才禁用」。
-        #
-        # 原实现把两者混为一谈（只看文案），于是确定性的 401 也被当成抖动，
-        # 要等 3 次才禁用 —— 期间每次请求都在白烧一次轮转。
-        authoritative = status in (401, 403)
+        # 成功 / refresh 求证成功 / 手工复活都会清零 `session_dead_fails`
+        # （见 `_note_success` 与函数开头），所以偶发抖动不会累积成禁用。
         acc.session_dead_fails = (acc.session_dead_fails or 0) + 1
         acc.cool_kind = "session_dead"
         acc.last_err_at = now
         acc.last_err_msg = (msg or "session dead")[:255]
-        # A single rejected request is insufficient evidence for a deleted
-        # session.  The trusted account/balance/profile probes must agree, and
-        # the same credential must fail repeatedly before it can be disabled.
-        # 只有权威 HTTP 401/403（且可信探测同样判死）才允许自动禁用；
-        # 12153 / "session not found" 这类业务码可能来自上游抖动，只记录证据。
+        terminal = status in (401, 403) and (
+            _json_code(msg) == "12153"
+            or "offline user session" in (msg or "").lower())
         threshold = max(3, settings.SESSION_DEAD_THRESHOLD)
-        if authoritative and acc.session_dead_fails >= threshold:
+        if terminal or acc.session_dead_fails >= threshold:
             acc.status = "disabled"
             acc.cool_until = None
             acc.breaker_until = None
@@ -1958,103 +1971,6 @@ from admin import auth_locks as _auth_locks  # noqa: E402
 
 _ACCOUNT_AUTH_LOCKS = _auth_locks._LOCKS
 
-# A model-route 401 is only an account failure after the authenticated balance
-# and profile routes reject the same credential.  Cache the short probe result
-# so a retry storm does not multiply those two extra upstream calls.
-_TRUSTED_AUTH_CACHE: dict[int, tuple[float, str, str]] = {}
-_TRUSTED_AUTH_CACHE_LOCK = threading.Lock()
-_TRUSTED_AUTH_CACHE_SECONDS = 10.0
-
-
-def _trusted_auth_probe(acc: Account) -> tuple[str, str]:
-    """Return ``(ok|dead|inconclusive|anomaly, detail)`` for one account.
-
-    Balance and account-profile are authenticated upstream endpoints.  A
-    successful response from either one proves the bearer session is accepted;
-    a model endpoint alone cannot make that determination because its request
-    shape may be rejected independently.  A pair of 401/403 responses is still
-    checked through the shared-auth guard so a provider-wide outage cannot
-    disable every account at once.
-    """
-    account_id = int(getattr(acc, "id", 0) or 0)
-    now = time.monotonic()
-    if account_id:
-        with _TRUSTED_AUTH_CACHE_LOCK:
-            cached = _TRUSTED_AUTH_CACHE.get(account_id)
-            if cached and now - cached[0] < _TRUSTED_AUTH_CACHE_SECONDS:
-                return cached[1], cached[2]
-
-    sess = None
-    errors: list[Exception] = []
-    try:
-        sess = backend.AccountSession(acc.auth_json)
-        for fn in (sess.fetch_balance, sess.fetch_account_profile):
-            try:
-                value = fn()
-                # A successful authenticated call may legitimately report zero
-                # credits; the response itself, rather than its numeric value,
-                # is the proof that the credential is accepted.
-                if value is not None:
-                    result = ("ok", "余额或账号信息接口返回成功")
-                    if account_id:
-                        with _TRUSTED_AUTH_CACHE_LOCK:
-                            _TRUSTED_AUTH_CACHE[account_id] = (time.monotonic(), *result)
-                    return result
-            except Exception as exc:
-                errors.append(exc)
-
-        statuses = [
-            getattr(error, "http_status", 0) or _extract_http_status(str(error))
-            for error in errors
-        ]
-        if statuses and all(status in (401, 403) for status in statuses):
-            detail = "; ".join(str(error)[:180] for error in errors)
-            from admin.upstream_auth_guard import observe
-            if observe(statuses[0], detail, getattr(acc, "uid", "")):
-                result = ("anomaly", "可信接口也出现共享上游认证异常")
-            else:
-                result = ("dead", "余额与账号信息接口均明确返回 401/403")
-        else:
-            result = ("inconclusive", "可信登录接口探测遇到网络或非鉴权错误")
-        if account_id:
-            with _TRUSTED_AUTH_CACHE_LOCK:
-                _TRUSTED_AUTH_CACHE[account_id] = (time.monotonic(), *result)
-        return result
-    except Exception as exc:
-        return "inconclusive", f"可信登录接口探测异常：{str(exc)[:150]}"
-    finally:
-        if sess is not None:
-            try:
-                sess.close()
-            except Exception:
-                pass
-
-
-def _refresh_if_suspect(acc: Account, sess) -> None:
-    """access token 已过期/即将过期时，在发请求**之前**先续一次命。
-
-    为什么放在这里而不是等 401：`get_headers()` 只在本地 `expiresAt` 临近
-    （60 秒）时才刷，而 `expiresAt` 是**落库那一刻**算出来的绝对值 ——
-    一个号在池子里躺了 31 天没人用，expiresAt 早就过了，第一次命中它必然
-    401，然后靠 `_request_with_refresh` 补救。那条补救路径本身是对的，
-    但它每次都白烧一次上游请求，而且在 401 与「session 真的死了」之间，
-    号池要先用一轮计数才敢下结论 —— 表现就是「到期后第一次请求总是慢/失败」。
-
-    提前刷一次把这条弯路绕掉：刷新只需要一个 `X-Refresh-Token` 头，
-    实测 access 过期与否都能换回新令牌（见 `admin/token_expiry.py` 实测记录）。
-
-    失败一律吞掉：刷新失败不代表请求不能发（也许上游还认旧 token），
-    真正的判据是上游的响应，不是本地的猜测。
-    """
-    try:
-        if sess.cm._is_expired():
-            sess.cm.force_refresh()
-            # 刷新会换 token，重建的头才带新的 Authorization。
-            sess._gateway_headers = sess.get_headers()
-    except Exception:      # noqa: BLE001 - 刷新失败交给上游响应裁决
-        pass
-
-
 def _egress_for(db: Session, acc) -> tuple[str, int]:
     """这次会话该从哪个出口出去（issue #39：对话主链路挂代理）。
 
@@ -2076,12 +1992,23 @@ def _egress_for(db: Session, acc) -> tuple[str, int]:
 
 
 def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession | None:
-    """创建 AccountSession 并调用 get_headers()（可能触发 token 刷新）。
+    """按**最新已提交**的凭证建会话；需要续期时走全仓唯一的单飞刷新入口。
 
-    若刷新失败（session 死亡等），按策略禁用/冷却该账号并返回 None。
+    刷新链路口径（`admin/accounts/credential_refresh.py`，对齐参考实现
+    `internal/upstream/client.go::refresh`）：
+
+    * 按 uid 的锁内**重读库**再决定要不要刷 —— 等锁期间别的路径可能已经刷过并
+      落库，手里那份旧 `auth_json` 装的是已作废的旧 RT；
+    * 同 RT 单飞 + 60s 结果宽限 → 并发请求不会各拿旧 RT 去刷（上游对 RT 反重放，
+      后到的那次撞 12153，整条链作废）；
+    * 刷新成功**必落库**（CAS），失败先看 token 是否已被别人换新 —— 变了就是
+      并发落败，不罚号。
+
     会话同时绑定本次出口（issue #39）：`AccountSession(proxy=...)`，
     传输层见 `admin/platform/workbuddy/core/backend.py:http_client`。
     """
+    from admin.accounts import credential_refresh
+
     sess = None
     try:
         proxy_url, proxy_endpoint = _egress_for(db, acc)
@@ -2090,39 +2017,25 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
             sess.proxy_endpoint_id = proxy_endpoint
             sess._gateway_headers = sess.get_headers()
             return sess
-        # CredentialManager's lock belongs to one instance. Concurrent requests
-        # create separate instances, so serialize refreshes for this identity.
-        # 锁的键**必须用 uid**：`maintenance`/`relogin` 那边拿到的是 uid，
-        # 这里如果按自增 id 分片，同一个号会被分到两把锁，等于没锁。
-        lock = _ACCOUNT_AUTH_LOCKS[_auth_locks._key(acc.uid or "", acc.id)]
-        with lock:
-            # A separate transaction sees credentials saved by a request which
-            # finished refreshing while this request waited for the lock.
-            with Session(bind=db.get_bind(), expire_on_commit=False) as auth_db:
-                for _ in range(2):
-                    row = auth_db.query(Account.auth_json).filter(Account.id == acc.id).first()
-                    if row is None:
-                        raise RuntimeError('账号已被删除')
-                    original = row[0]
-                    sess = backend.AccountSession(original, proxy=proxy_url)
-                    sess.proxy_endpoint_id = proxy_endpoint
-                    sess._gateway_headers = sess.get_headers()
-                    _refresh_if_suspect(acc, sess)
-                    updated = sess.updated_json()
-                    if json.loads(updated) != json.loads(original):
-                        changed = auth_db.query(Account).filter(
-                            Account.id == acc.id, Account.auth_json == original).update(
-                                {Account.auth_json: updated}, synchronize_session=False)
-                        auth_db.commit()
-                        if not changed:
-                            # Another process/import won; prepare from its current
-                            # credential instead of overwriting the newer login.
-                            sess.close()
-                            sess = None
-                            continue
-                    sess._gateway_auth_persisted = True
-                    return sess
-                raise RuntimeError('账号凭据正在更新，请稍后重试')
+        # 只有 access token 临近过期（60s）才打上游；没到点就零上游开销地返回。
+        outcome = credential_refresh.refresh_credentials(
+            db, acc, force=False, within_seconds=60, proxy=proxy_url,
+            keep_session=True)
+        if outcome.session is None:
+            # dead / inconclusive：判死口径统一在 `_apply_account_policy` 里
+            # （refresh 求证 + 连续计数），这里把已经拿到的结论直接传下去，
+            # 不让它再打一次上游。
+            _apply_account_policy(
+                db, acc,
+                "session_dead" if outcome.verdict == credential_refresh.VERDICT_DEAD
+                else "transport",
+                outcome.status, outcome.error or "凭证刷新失败",
+                verified=outcome.verdict)
+            return None
+        sess = outcome.session
+        sess.proxy_endpoint_id = proxy_endpoint
+        sess._gateway_auth_persisted = True
+        return sess
     except Exception as e:
         msg = str(e)
         kind = _classify_error(0, msg)

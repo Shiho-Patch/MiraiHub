@@ -808,6 +808,15 @@ def build_payload(db, *, aggregate_only: bool = False,
     # 结构性身份：元组 + frozenset，不做字符串拼接（模型 id 里可能有逗号，
     # "a,b" 与 {"a","b"} 拼出来一模一样）。
     signature = (_signature(db), allowed_ids)
+    # 被禁用的平台也要进缓存身份：否则禁用后 10 秒（_TTL）内清单还是旧的，
+    # 客户端仍能选到那个平台的模型，一发才 403。
+    try:
+        from admin.platform import gateway_router as _gw_router
+
+        disabled_map = _gw_router.disabled_map(db) or {}
+    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用，绝不让清单 500
+        disabled_map = {}
+    signature = signature + (frozenset(str(k).lower() for k in disabled_map),)
     # 缓存 key 必须带分组：否则第一个请求的过滤结果会被所有分组复用
     slot_key = ("agg" if aggregate_only else "full") + (":g%d" % group_id
                                                         if group_id else "")
@@ -821,6 +830,21 @@ def build_payload(db, *, aggregate_only: bool = False,
 
     query = (db.query(ModelConfig)
              .filter(ModelConfig.enabled == 1))
+    # 被禁用的平台**不许出现在 /v1/models**：否则客户端能选到它的模型，一发请求
+    # 才被 403 拦掉（`gateway_router` 的文档也是这么承诺的）。过滤放在 SQL 层。
+    if disabled_map:
+        try:
+            from admin.platform import registry as _registry
+
+            disabled_storage = {
+                str(_registry.get(pid).storage()).lower()
+                for pid in disabled_map
+                if _registry.get(pid) is not None
+            } | {str(pid).lower() for pid in disabled_map}
+        except Exception:  # noqa: BLE001
+            disabled_storage = {str(pid).lower() for pid in disabled_map}
+        if disabled_storage:
+            query = query.filter(~ModelConfig.platform.in_(sorted(disabled_storage)))
     # 分组限制：只在 SQL 层收窄，后续逻辑完全不变；成员集合复用上面那份
     if allowed_ids is not None:
         if not allowed_ids:

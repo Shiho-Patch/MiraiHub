@@ -6,7 +6,7 @@ import threading
 import time
 
 from admin.config import settings
-from admin.routing.pool import POOL
+from admin.pool import POOL
 
 _batch_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -105,13 +105,13 @@ def note_failure(db, account, error):
     """Let background WAF/rate observations protect the conversation pool too."""
     from admin.routers.proxy import _apply_account_policy, _classify_error, _extract_http_status
     import json
-    from admin.networking.upstream_errors import error_info
+    from admin.upstream_errors import error_info
     message = getattr(error, 'raw_body', str(error))
     status = getattr(error, 'http_status', 0) or _extract_http_status(str(error))
     account.last_upstream_error = json.dumps(error_info(message, status), ensure_ascii=False)
     kind = _classify_error(status, message)
     if kind in ("waf", "soft_rate", "account_fault"):
-        from admin.routing.model_limits import reset_from_body
+        from admin.model_limits import reset_from_body
         _apply_account_policy(db, account, kind, status, message,
                               reset_at=reset_from_body(message))
     return kind

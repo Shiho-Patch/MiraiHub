@@ -6,7 +6,7 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 root = Path(SPECPATH).parent
-version = json.loads((root / 'desktop/version.json').read_text(encoding='utf-8'))['version']
+version = json.loads((root / 'desktop/version.json').read_text(encoding='utf-8-sig'))['version']
 
 # 打包产物名跟着目标平台走：Windows 是单文件 exe，macOS 是 .app 目录包。
 MACHINE = (platform.machine() or '').lower()
@@ -41,6 +41,13 @@ datas = [(str(root / 'admin/static'), 'admin/static'),
             ((root / 'desktop/assets/app.ico'), (root / 'desktop/assets/app.icns'))
             if p.is_file()]),
          (str(root / 'LICENSE'), '.')]
+# 本地插件（`plugins/<id>/`）：冻结后 `admin.platform.plugin.plugin_dir()`
+# 解析到 `_MEIPASS/plugins`，loader 从那里发现插件。漏打包的表现很隐蔽 ——
+# 源码里 21 个平台，装好的 EXE 只有 20 个，少掉的那个凭空消失。
+_plugins = root / 'plugins'
+if _plugins.is_dir():
+    datas += [(str(p), 'plugins/%s' % p.name) for p in sorted(_plugins.iterdir())
+              if p.is_dir() and (p / '__init__.py').is_file()]
 datas += collect_data_files('webview')
 datas += collect_data_files('tzdata')
 hidden = collect_submodules('admin') + collect_submodules('desktop')

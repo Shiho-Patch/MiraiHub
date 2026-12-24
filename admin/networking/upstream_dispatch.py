@@ -7,9 +7,8 @@ import threading
 import time
 
 from admin.config import settings
-from admin.routing import gateway_limits
-from admin.observability import request_metrics
-from admin.access.security import GatewayRejected, recheck_key
+from admin import gateway_limits, request_metrics
+from admin.security import GatewayRejected, recheck_key
 
 _logger = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -55,13 +54,42 @@ def _claim(account_key, interval_ms):
         return 0
 
 
+#: 排队期间的上下文（Key 复核 + 起步间隔）短缓存。
+#:
+#: 为什么必须有：`before_send` 里每个等待者每 0.5s 就调一次 `_context`，而
+#: `_context` 每次**新建一个 SQLAlchemy Session 并查两次库**。队列上限 512 →
+#: 512 × 2 次/秒 = 每秒上千个 Session，全部经 `to_thread` 压在默认执行器上。
+#: 排队本身成了负载放大器：越堵越慢、越慢越堵，还把 DB 与线程池一起打满，
+#: 连带**所有平台**变慢。
+#:
+#: 间隔是系统设置里的慢变量（`_interval_ms_cached` 已经用了 5s 缓存），
+#: `recheck_key` 的语义是「排队期间 Key 被停用就拒」—— 2 秒的生效延迟可接受
+#: （原本 0.5s 也不是强保证）。
+_CONTEXT_CACHE: dict = {}
+_CONTEXT_TTL = 2.0
+_CONTEXT_LOCK = threading.Lock()
+
+
 def _context(key_id):
+    now = time.monotonic()
+    with _CONTEXT_LOCK:
+        hit = _CONTEXT_CACHE.get(key_id)
+        if hit is not None and now - hit[0] < _CONTEXT_TTL:
+            return hit[1]
     from admin.db import SessionLocal
-    from admin.routing.routing_policy import upstream_interval_ms
+    from admin.routing_policy import upstream_interval_ms
     with SessionLocal() as db:
         if key_id != 'anonymous':
             recheck_key(db, key_id)
-        return upstream_interval_ms(db)
+        interval = upstream_interval_ms(db)
+    with _CONTEXT_LOCK:
+        # 定期 prune：Key 数量增长时别让这个 dict 无限长。
+        if len(_CONTEXT_CACHE) > 512:
+            for stale in [k for k, (at, _v) in _CONTEXT_CACHE.items()
+                          if now - at > 60]:
+                _CONTEXT_CACHE.pop(stale, None)
+        _CONTEXT_CACHE[key_id] = (now, interval)
+    return interval
 
 
 def _busy(code, message, status=429):
@@ -142,12 +170,16 @@ async def before_send(scope, account_key):
     deadline = started + max(0, getattr(settings, 'GATEWAY_QUEUE_TIMEOUT', 90))
     checked = 0.0
     interval = 0
+    #: 非队首等待者的轮询间隔：队首由 `_wake_head` 精确唤醒（发车节拍不受影响），
+    #: 非队首只需要偶尔复核一次 Key/间隔。0.5s → 2s 把排队期的 DB 与线程池压力
+    #: 再降一个数量级（512 等待者时差别是 1024 次/秒 vs 256 次/秒，且有 2s 缓存）。
+    POLL = 2.0
     try:
         while True:
             ticket['wake'].clear()
             now = time.monotonic()
             head = _is_head(ticket)
-            if head or now >= checked + .5:
+            if head or now >= checked + POLL:
                 interval = await gateway_limits._finish_thread(_context, key_id)
                 checked = time.monotonic()
             if interval == 0:
@@ -159,7 +191,7 @@ async def before_send(scope, account_key):
                     _wake_head(account_key)
                     return
             else:
-                delay = .5
+                delay = POLL
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _busy('upstream_queue_timeout', '等待上游发车超时，请稍后重试', 503)
@@ -191,7 +223,7 @@ def _interval_ms_cached(ttl: float = 5.0) -> int:
     ms = 0
     try:
         from admin.db import SessionLocal
-        from admin.routing.routing_policy import upstream_interval_ms
+        from admin.routing_policy import upstream_interval_ms
         with SessionLocal() as db:
             ms = max(0, int(upstream_interval_ms(db) or 0))
     except Exception:  # noqa: BLE001 - 读不到就按"不节流"走，绝不挡请求

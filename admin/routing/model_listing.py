@@ -2,7 +2,7 @@
 from datetime import datetime
 import logging
 
-from admin.routing.model_busy import LABELS, normalize_response
+from admin.model_busy import LABELS, normalize_response
 from model_metadata import METADATA_FIELDS, get_model_vendor, model_type, type_tags
 
 _logger = logging.getLogger(__name__)

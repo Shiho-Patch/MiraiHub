@@ -303,8 +303,8 @@ def _account_plan(sess, state, save, call, day, model):
 
 def run_growth_plan(db, *, budget_seconds=180, progress=None, now=None, lease=None):
     """一轮最多 3 分钟，游标轮转；尾部账号不会受权重或前面慢账号影响。"""
-    from admin.jobs.scheduler import _account_label
-    from admin.platform.workbuddy.routers.growth import _pick_free_model
+    from admin.scheduler import _account_label
+    from admin.routers.growth import _pick_free_model
 
     if lease is None:
         lease = _Lease(db)
@@ -315,7 +315,7 @@ def run_growth_plan(db, *, budget_seconds=180, progress=None, now=None, lease=No
     day = (now or datetime.now(_DAY_TZ)).astimezone(_DAY_TZ).date().isoformat()
     detail = []
     try:
-        from admin.jobs.scheduler import growth_eligible
+        from admin.scheduler import growth_eligible
         # 企业版没有成长计划，混进来只会每天白跑一轮
         # 只巡检 WorkBuddy 账号（D2）：成长计划是 WorkBuddy 专属玩法
         from admin.platform.workbuddy import scoping as wb_scope
@@ -346,7 +346,7 @@ def run_growth_plan(db, *, budget_seconds=180, progress=None, now=None, lease=No
             key = "growth_plan:account:" + identity
             state = _read(db, key)
             state["identity"] = identity
-            from admin.platform.workbuddy.services.growth_center import load_snapshot, observe, store_snapshot, record_result, SECTIONS
+            from admin.growth_center import load_snapshot, observe, store_snapshot, record_result, SECTIONS
             # 延迟导入 `AccountSession`：它所在的 `admin.backend` 是个模块别名，
             # 而真实现（平台目录下的 core/backend.py）在导入期反向依赖 converter。
             # 如果这里写模块级 `from admin.backend import AccountSession`，
@@ -354,7 +354,7 @@ def run_growth_plan(db, *, budget_seconds=180, progress=None, now=None, lease=No
             # 一旦此时 converter 还没装完，别名装配失败又被 scheduler 的
             # `except` 吞掉，只在 stderr 留一条吓人的 traceback。
             # 本函数在运行期才被调用，那时所有模块都已就绪，零风险。
-            from admin.platform.workbuddy.core.backend import AccountSession
+            from admin.backend import AccountSession
             snapshot = load_snapshot(db, account)
             sess = None
             try:

@@ -50,6 +50,7 @@ httpx 在传了 `transport=` 时**不再读环境代理**（HTTPS_PROXY、Window
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import functools
 import logging
@@ -88,6 +89,11 @@ def _env_float(name: str, default: float, low: float, high: float) -> float:
     except ValueError:
         value = default
     return max(low, min(high, value))
+
+
+#: SSE 桥接队列的容量（条）。有界 = 背压：客户端收得慢时生产线程会等空位，
+#: 而不是把整段响应堆在内存里。可用 `ADMIN_STREAM_QUEUE_MAX` 覆盖。
+_BRIDGE_QUEUE_MAX = _env_int("ADMIN_STREAM_QUEUE_MAX", 64, 4, 1024)
 
 
 _STATS_LOCK = threading.Lock()
@@ -156,7 +162,7 @@ _FALLBACK_CTX_LOCK = threading.Lock()
 def ssl_context():
     """与 `upstream_http.ssl_context()` 同一个对象（系统证书库 + certifi，进程内建一次）。"""
     try:
-        from admin.networking.upstream_http import ssl_context as _shared_ctx
+        from admin.upstream_http import ssl_context as _shared_ctx
 
         return _shared_ctx()
     except Exception:  # noqa: BLE001 - 独立脚本里没有 admin 包：退回 certifi
@@ -268,8 +274,45 @@ def shared_enabled(name) -> bool:
     return _norm(name) not in excluded
 
 
+# ---------------------------------------------------------------------------
+# 「这一次要用全新连接」开关（重试路径用）
+#
+# 现场问题：换号重试还是卡。HTTP/2 上被取消的流会**留在连接池里**，重试很可能
+# 又走那条已经卡住的连接（magpie 为此专门做了 `netproxy.Fresh`：重问时用一次性
+# transport，关 keep-alive、独立池、body 读完就关）。
+#
+# 这里用一个 contextvar 表达「本次调用要新连接」：dispatch 在**换候选重试**时置上，
+# 传输层据此绕过共享池、给一个不保留空闲连接的独立 transport，用完即关。
+# 默认不设 → 行为与现在完全一致。
+# ---------------------------------------------------------------------------
+FRESH_UPSTREAM: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wb_fresh_upstream", default=False)
+
+
+def fresh_upstream_requested() -> bool:
+    try:
+        return bool(FRESH_UPSTREAM.get())
+    except Exception:  # noqa: BLE001 - 读不到就按不要新连接
+        return False
+
+
+def fresh_transport(name, *, proxy: str | None = None):
+    """一次性传输层：不进共享池、不保留空闲连接（`max_keepalive_connections=0`）。
+
+    返回的 transport **归调用方所有**（httpx.Client 关闭时会关它）。
+    """
+    kwargs = {"verify": ssl_context(),
+              "limits": httpx.Limits(max_connections=None,
+                                     max_keepalive_connections=0,
+                                     keepalive_expiry=0.0)}
+    if str(proxy or "").strip():
+        kwargs["proxy"] = str(proxy).strip()
+    _bump("fresh_transports")
+    return httpx.HTTPTransport(**kwargs)
+
+
 def _limits() -> httpx.Limits:
-    keepalive = _env_int("ADMIN_UPSTREAM_POOL_KEEPALIVE", 16, 0, 256)
+    keepalive = _env_int("ADMIN_UPSTREAM_POOL_KEEPALIVE", 64, 0, 256)
     expiry = _env_float("ADMIN_UPSTREAM_KEEPALIVE_EXPIRY", 30.0, 1.0, 600.0)
     cap = _env_int("ADMIN_UPSTREAM_POOL_MAX", 0, 0, 4096)
     return httpx.Limits(max_connections=cap or None,
@@ -317,6 +360,13 @@ def client_kwargs(name, *, timeout=None, proxy: str | None = None) -> dict:
     out: dict = {}
     if timeout is not None:
         out["timeout"] = cap_timeout(timeout)
+    if fresh_upstream_requested():
+        # 重试路径：不要共享池（那条卡住的连接可能还在池里），给一次性 transport。
+        out["verify"] = ssl_context()
+        out["mounts"] = {"all://": fresh_transport(name, proxy=proxy)}
+        if proxy:
+            out["trust_env"] = False
+        return out
     if not shared_enabled(name):
         _bump("fallback_disabled")
         return out
@@ -488,16 +538,34 @@ async def _bridge(source, ping, interval):
     if ping is not None and not interval:
         interval = _default_interval()
     loop = asyncio.get_running_loop()
-    box: asyncio.Queue = asyncio.Queue()
+    # 有界队列 = 背压。旧实现是无界 `asyncio.Queue()` + `put_nowait`：客户端收得慢
+    # 时生产线程仍以网络全速读上游，整段响应堆在内存里（一次长回答几十 MB），
+    # 慢客户端一多就是内存尖峰。64 条 × 块大小（8~64KB）峰值约 4MB/流，可控。
+    box: asyncio.Queue = asyncio.Queue(maxsize=_BRIDGE_QUEUE_MAX)
     stop = threading.Event()
 
     def put(item) -> bool:
+        """线程 → 事件循环投递；队列满时**等空位**，但每 0.2s 检查一次 stop。
+
+        必须能被 `stop.set()` 打断：消费端断开后生产线程若一直等空位，
+        上游连接与账号租约就跟着一起挂住（这正是「SSE 无法及时回收」的一半原因）。
+        """
         try:
-            loop.call_soon_threadsafe(box.put_nowait, item)
-            return True
-        except RuntimeError:         # 事件循环已关闭（进程退出）
+            future = asyncio.run_coroutine_threadsafe(box.put(item), loop)
+        except RuntimeError:     # 事件循环已关闭（进程退出）
             stop.set()
             return False
+        while not stop.is_set():
+            try:
+                future.result(timeout=0.2)
+                return True
+            except concurrent.futures.TimeoutError:
+                continue
+            except BaseException:  # noqa: BLE001 - 队列/循环已不可用
+                stop.set()
+                return False
+        future.cancel()
+        return False
 
     def produce():
         iterator = None
@@ -532,7 +600,7 @@ async def _bridge(source, ping, interval):
         _close_quietly(source)
         _bump("streams_active", -1)
         try:
-            from admin.runtime import resource_guard
+            from admin import resource_guard
 
             if resource_guard.is_resource_error(exc):
                 resource_guard.note_exhaustion("thread", "sse 桥接建线程失败")
@@ -560,6 +628,10 @@ async def _bridge(source, ping, interval):
             yield item
     finally:
         stop.set()
+        # 消费端走了（客户端断开 / 生成器被关）：主动关源，让阻塞在上游 read 的生产
+        # 线程立刻醒过来，而不是等读超时（httpx 600s）。生产线程的 `finally` 同样会
+        # close 一次，重复 close 是幂等的（`_close_quietly` 吞异常）。
+        _close_quietly(source)
         _bump("streams_active", -1)
 
 

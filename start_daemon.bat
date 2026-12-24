@@ -1,16 +1,17 @@
 @echo off
 REM ===========================================================================
-REM MiraiHub 守护启动脚本
+REM MiraiHub watchdog launcher
 REM ---------------------------------------------------------------------------
-REM 为什么需要这个：
-REM   直接把 python main.py 挂在某个终端/工具的后台会话里跑，会话一结束
-REM   进程就被连带回收（表现为日志最后一行还是 200 OK，但进程没了）。
-REM   本脚本用 PowerShell 的 Start-Process 把服务脱离当前会话启动，
-REM   并带一个守护循环：进程掉了自动拉起。
+REM Why this script exists: hanging "python main.py" on some terminal/tool
+REM background job means the session end reaps the process too (the last log
+REM line still says 200 OK, but the process is gone). This script uses
+REM PowerShell Start-Process to detach the service from the current session and
+REM adds a watchdog loop: when the process dies it is started again.
 REM
-REM 用法：
-REM   start_daemon.bat          启动（后台，关掉本窗口也会继续跑）
-REM   start_daemon.bat stop     停止服务
+REM Usage:
+REM   start_daemon.bat          start; the service keeps running after the
+REM                             window is closed
+REM   start_daemon.bat stop     stop the service
 REM ===========================================================================
 setlocal
 cd /d "%~dp0"

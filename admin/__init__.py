@@ -15,6 +15,39 @@ WorkBuddy 的实现已搬进 `admin/workbuddy/core/`，`admin/backend.py` 等旧
 """
 from __future__ import annotations
 
+import logging as _logging
+
+#: 包初始化阶段的别名装配日志（早于任何业务 logger，所以自带一个）。
+_logger = _logging.getLogger("admin")
+
+
+def _install_legacy_redirects() -> None:
+    """装上「旧路径 → 新分包」的**懒重定向**（`admin/_compat.py`）。
+
+    ## 为什么必须装在**最前面**
+
+    根目录那一百来个模块已经按职责迁进 `admin/{accounts,jobs,routing,networking,
+    observability,access,clients,media,runtime,billing_services}/` 与
+    `admin/platform/<平台>/`。而包初始化**过程中**就会有模块写
+    `from admin import scheduler` / `from admin.pool import …`（例如 workbuddy 的
+    core 模块）—— 那时 `admin/__init__.py` 还没执行完，重定向若装在最后就会
+    「cannot import name 'scheduler' from partially initialized module 'admin'」。
+
+    `_compat` 用 `sys.meta_path` 做**按需**重定向：不 eager import 任何模块，
+    只有真的有人 import 旧路径时才转到新位置（`python -m admin.<旧模块>` 也支持）。
+    所以迁移是纯文件移动，行为零变化。
+    """
+    try:
+        from . import _compat  # noqa: F401 - 装 meta_path 重定向，模块本身不直接用
+    except Exception as exc:  # noqa: BLE001 - 装不上不能挡住整个包
+        _logger.warning("旧路径重定向装不上（%s）：`from admin.<模块>` 的旧写法会 "
+                        "ImportError，新路径不受影响", exc)
+
+
+#: 越早越好：下面 `_install_module_aliases()` 会立刻 import 一批 workbuddy core
+#: 模块，它们内部就有旧路径引用。
+_install_legacy_redirects()
+
 
 def _install_module_aliases() -> None:
     """把 WorkBuddy 的旧模块路径指向新实现（幂等）。
@@ -58,7 +91,22 @@ def _install_module_aliases() -> None:
             continue
         try:
             module = importlib.import_module(new)
-        except Exception:  # noqa: BLE001 - 新模块缺失时保持旧路径原样
+        except Exception as exc:  # noqa: BLE001 - 新模块缺失时保持旧路径原样
+            # **必须区分「平台被裁」与「装配失败」**：以前这里静默 `continue`，
+            # 两种情况长得一模一样 —— 之后任何 `import admin.backend` 会去执行
+            # shim 文件并抛 ModuleNotFoundError，日志里只有一行缺模块，排查要半天。
+            # 现在按异常类型分别记 warn：
+            #   · ModuleNotFoundError 且缺的是平台包本身 → 平台被裁剪（预期内）；
+            #   · 其它（缺第三方依赖 / 语法错 / 导入期抛错）→ 装配失败，要修。
+            missing = getattr(exc, "name", "") or ""
+            cropped = (isinstance(exc, ModuleNotFoundError)
+                       and (missing == new or new.startswith(str(missing) + ".")))
+            _logger.warning(
+                "模块别名 %s → %s 装不上（%s）：%s",
+                old, new,
+                "平台目录被裁剪" if cropped else "装配失败，需要修",
+                exc,
+            )
             continue
         sys.modules[old] = module
         # **同时挂成包属性**。只写 `sys.modules` 时，`import admin.backend`

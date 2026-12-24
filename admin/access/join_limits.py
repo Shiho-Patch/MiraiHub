@@ -40,7 +40,7 @@ import time
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from admin.access.client_ip import request_ip
+from admin.client_ip import request_ip
 from admin.config import settings
 
 _POLL_PATH = '/api/join/official/poll'

@@ -37,7 +37,20 @@ from pathlib import Path
 
 import uvicorn
 
-from admin.runtime import lifecycle_control as control
+from admin import lifecycle_control as control
+
+#: 本进程没有控制台（supervisor 用 CREATE_NO_WINDOW 拉起）。它起的每个控制台
+#: 子进程（tasklist / taskkill / node / 平台探针）如果不带隐藏标志，Windows 会
+#: 各分配一个新控制台 —— 现场表现就是「启动时窗口一直闪」。
+#: 装在这里而不是 `admin/__init__.py`：包初始化阶段提前导入会打乱 asyncio 的
+#: 导入顺序（实测 `import asyncio` 报 `base_events is not defined`），而这里是
+#: asyncio / uvicorn 都已就绪、业务模块即将导入的位置，时机正合适。
+try:
+    from admin import subprocess_quiet as _subprocess_quiet
+
+    _subprocess_quiet.install()
+except Exception:  # noqa: BLE001 - 补丁装不上不能挡住 worker 启动
+    pass
 
 logger = logging.getLogger("admin.managed_worker")
 
@@ -97,7 +110,7 @@ def _tuning(attr: str, env_name: str, default: float) -> float:
     所以这里拿到的一定是最新值 —— 不用为了改一个超时重开进程。
     """
     try:
-        from admin.runtime.runtime_settings import tuning
+        from admin.runtime_settings import tuning
 
         return float(tuning(attr, _env_float(env_name, default)))
     except Exception:  # noqa: BLE001 - 读不到就走环境变量
@@ -112,10 +125,6 @@ EXIT_FAILURE = 1
 
 #: 进程内"当前运行器"引用，供测试与诊断读取真实 server / 快照。
 _ACTIVE: "ManagedWorker | None" = None
-#: ``python -m admin.managed_worker`` 由 runpy 以 __main__ 执行代码，随后
-#: ``import admin.managed_worker`` 会再建一份模块，两边模块级 _ACTIVE 不共享。
-#: 把同一引用挂到双方共用的 control 模块上，重启门禁才能看到真实运行器。
-_ACTIVE_ATTR = "_managed_worker_active"
 
 
 def _run_with_loop_factory(coro, factory):
@@ -372,20 +381,12 @@ def _install_quiet_exception_handler(loop) -> None:
 
 def active_runner() -> "ManagedWorker | None":
     """返回本进程正在运行的运行器（没有则 None）。值不是凭据。"""
-    if _ACTIVE is not None:
-        return _ACTIVE
-    return getattr(control, _ACTIVE_ATTR, None)
-
-
-def _set_active(runner: "ManagedWorker | None") -> None:
-    global _ACTIVE
-    _ACTIVE = runner
-    setattr(control, _ACTIVE_ATTR, runner)
+    return _ACTIVE
 
 
 def _default_lifecycle():
     """默认取 admin.lifecycle 的进程单例（任务 1 交付）。"""
-    from admin.runtime.lifecycle import get_lifecycle
+    from admin.lifecycle import get_lifecycle
 
     return get_lifecycle()
 
@@ -462,7 +463,8 @@ class ManagedWorker:
     # -- 运行 ---------------------------------------------------------------
     def run(self) -> int:
         """同步入口：在独立事件循环里跑完 Uvicorn，然后返回退出码。"""
-        _set_active(self)
+        global _ACTIVE
+        _ACTIVE = self
         try:
             return _run_with_loop_factory(
                 self.serve(), self.config.get_loop_factory())
@@ -476,10 +478,11 @@ class ManagedWorker:
             logger.exception("运行器异常退出")
             return EXIT_FAILURE
         finally:
-            _set_active(None)
+            _ACTIVE = None
 
     async def serve(self) -> int:
-        _set_active(self)
+        global _ACTIVE
+        _ACTIVE = self
         self._loop = asyncio.get_running_loop()
         # 两件事，都是"让退出不再卡住/不再刷屏"的前置：
         # 1) 3.10 的 proactor 收尾在 10054 上会半途而废（fd + 服务器计数都不收）；
@@ -602,7 +605,7 @@ class ManagedWorker:
         约定（父进程/容器可能刻意指定），不该被一个默认值盖掉。
         """
         try:
-            from admin.runtime.runtime_settings import override_of
+            from admin.runtime_settings import override_of
 
             overridden, value = override_of("SHUTDOWN_GRACE")
         except Exception:  # noqa: BLE001 - 读不到就保留原值
@@ -629,7 +632,7 @@ class ManagedWorker:
         告警只会让人以为又出新故障了。
         """
         try:
-            from admin.observability import loop_watch
+            from admin import loop_watch
 
             loop_watch.mute("shutdown")
         except Exception:  # noqa: BLE001 - 探针静音失败不影响关停

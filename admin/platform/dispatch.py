@@ -132,6 +132,285 @@ def _is_uncertain(response) -> bool:
     """该响应是否来自「平台内部异常」（结果不确定，不许换平台重放）。"""
     return bool(getattr(response, _UNCERTAIN_ATTR, False))
 
+
+# ---------------------------------------------------------------------------
+# 聚合模式的「谁更快」与「首 token 闸」
+#
+# 现场问题：开了聚合（一个模型多平台）之后反而更慢、卡住、甚至报错。拆开看是三件事：
+#
+#   1. **串行等首个候选**：候选循环只在 `_RETRYABLE_STATUS`（404/502/503）时才换下一个
+#      平台。上游「慢但没失败」时没有任何切换 —— 客户端就一直等（我们的
+#      `STREAM_IDLE_TIMEOUT=600` 比整轮 `GATEWAY_REQUEST_TIMEOUT=300` 还长）。
+#   2. **不知道谁快**：候选顺序只按策略排，没有「最近谁的首字更快」这个维度，
+#      于是每轮都从同一个慢平台开始。
+#   3. **排障看不到**：流异常结束时不知道是上游读失败、干净结束还是客户端走了。
+#
+# 这里做三件低风险的事：
+#   · 给响应套一层**不缓冲**的测量生成器：记首字时间（喂给下面的排序）+ 记流由谁结束；
+#   · 用「最近首字时间（EMA）」重排候选（只在差异显著时才动，避免噪声抖动）；
+#   · 首 token 闸（可选，默认关）：等第一个**有内容**的 chunk 超时就掐掉换下一个。
+#     默认关闭是因为它会把上游的心跳注释先扣住（客户端 idle 计时器可能先到）。
+# ---------------------------------------------------------------------------
+
+#: 首 token 闸（秒）。0 = 关（默认）。建议 60~120，需按平台覆盖。
+_FIRST_TOKEN_TIMEOUT = 0.0
+try:
+    _FIRST_TOKEN_TIMEOUT = max(0.0, float(os.getenv("ADMIN_FIRST_TOKEN_TIMEOUT", "0") or 0))
+except (TypeError, ValueError):
+    _FIRST_TOKEN_TIMEOUT = 0.0
+
+#: 聚合候选的**整轮总预算**（秒）。0 = 不限。
+#:
+#: 为什么需要：没有预算时，第一个平台卡住会把 `GATEWAY_REQUEST_TIMEOUT`（300s）
+#: 全部吃掉，后面几个候选根本没机会被问 —— 客户端看到的就是「卡到超时」。
+#: magpie 的做法是 `groupBudget=540s`（低于客户端 600s，让错误由网关给出并点名预算）。
+#: 这里默认 240s：低于 300s 的整轮时限，留出时间把「预算耗尽」这件事如实告诉客户端。
+_AGGREGATE_BUDGET = 240.0
+try:
+    _AGGREGATE_BUDGET = max(0.0, float(os.getenv("ADMIN_AGGREGATE_BUDGET", "240") or 0))
+except (TypeError, ValueError):
+    _AGGREGATE_BUDGET = 240.0
+
+#: (platform, model) -> 首字耗时 EMA（秒）。
+_TTFT_EMA: dict[tuple[str, str], float] = {}
+#: (platform, model) -> 已采到的样本数（少于 2 个不参与重排，避免单样本抖动）。
+_TTFT_N: dict[tuple[str, str], int] = {}
+#: (platform, model) -> 失败惩罚到期时刻（monotonic）。命中期间排到最后（仍可兜底）。
+_FAIL_UNTIL: dict[tuple[str, str], float] = {}
+_TTFT_LOCK = threading.Lock()
+_TTFT_MAX_ENTRIES = 2048
+#: EMA 系数：新样本占 30%。
+_TTFT_ALPHA = 0.3
+#: 参与重排所需的最少样本数。
+_TTFT_MIN_SAMPLES = 2
+#: 一次「可重试失败」的惩罚时长（秒）。够把同批请求引开，又不至于把好平台永久冷藏。
+_FAIL_PENALTY_S = 60.0
+
+
+def _scoring_enabled() -> bool:
+    """「边调用边打分」总开关（`ADMIN_AGGREGATE_SCORING=0` 关掉）。
+
+    必须在**调用时**读而不是导入时读：单元测试要在用例之间隔离这份进程级状态
+    （`tests/conftest.py` 用 autouse fixture 关掉它），导入时读会让开关失效。
+    """
+    return os.getenv("ADMIN_AGGREGATE_SCORING", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _record_ttft(platform: str, model: str, seconds: float) -> None:
+    if not _scoring_enabled():
+        return
+    if seconds <= 0 or seconds > 600:
+        return
+    key = (str(platform or ""), str(model or ""))
+    with _TTFT_LOCK:
+        old = _TTFT_EMA.get(key)
+        _TTFT_EMA[key] = seconds if old is None else (
+            old * (1 - _TTFT_ALPHA) + seconds * _TTFT_ALPHA)
+        _TTFT_N[key] = _TTFT_N.get(key, 0) + 1
+        if len(_TTFT_EMA) > _TTFT_MAX_ENTRIES:
+            # 满了就整体清空重来：宁可丢掉统计，也不要为淘汰策略付复杂度。
+            _TTFT_EMA.clear()
+            _TTFT_N.clear()
+
+
+def _record_failure(platform: str, model: str, seconds: float = _FAIL_PENALTY_S) -> None:
+    """记一次「这个平台刚才没成」：短时间内在候选里排到最后。
+
+    只影响**顺序**，不影响可用性 —— 它仍然会被尝试（兜底），只是不再当第一。
+    """
+    if not _scoring_enabled():
+        return
+    key = (str(platform or ""), str(model or ""))
+    with _TTFT_LOCK:
+        _FAIL_UNTIL[key] = time.monotonic() + max(1.0, float(seconds))
+        if len(_FAIL_UNTIL) > _TTFT_MAX_ENTRIES:
+            now = time.monotonic()
+            for stale in [k for k, until in _FAIL_UNTIL.items() if until <= now]:
+                _FAIL_UNTIL.pop(stale, None)
+
+
+def _ttft_of(platform: str, model: str):
+    with _TTFT_LOCK:
+        return _TTFT_EMA.get((str(platform or ""), str(model or "")))
+
+
+def _samples_of(platform: str, model: str) -> int:
+    with _TTFT_LOCK:
+        return int(_TTFT_N.get((str(platform or ""), str(model or "")), 0))
+
+
+def _failure_active(platform: str, model: str) -> bool:
+    with _TTFT_LOCK:
+        until = _FAIL_UNTIL.get((str(platform or ""), str(model or "")))
+    return bool(until and until > time.monotonic())
+
+
+def _chunk_has_content(chunk) -> bool:
+    """这个 chunk 里有没有**真正的内容**（SSE 注释 / 心跳不算）。"""
+    if isinstance(chunk, (bytes, bytearray)):
+        text = bytes(chunk).decode("utf-8", "ignore")
+    else:
+        text = str(chunk or "")
+    if not text.strip():
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(":"):
+            continue                      # 空行 / SSE 注释（心跳）
+        if stripped.startswith("event:"):
+            continue
+        if stripped.startswith("data:"):
+            payload = stripped[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            return True
+        return True                       # 非 SSE 行也算内容
+    return False
+
+
+def _measure_stream(response, platform: str, model: str, started: float):
+    """给流式响应套一层**不缓冲**的测量生成器。
+
+    只做两件事：记首字时间（`started` 起）、记这条流由谁结束。**不改变**任何
+    chunk 的顺序与时机，所以对客户端完全透明。
+    """
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is None or not hasattr(iterator, "__aiter__"):
+        return response
+
+    async def _wrapped():
+        first_at = None
+        ended = "upstream_eof"
+        try:
+            async for chunk in iterator:
+                if first_at is None and _chunk_has_content(chunk):
+                    first_at = time.monotonic()
+                    _record_ttft(platform, model, first_at - started)
+                yield chunk
+        except asyncio.CancelledError:
+            ended = "client_gone"
+            raise
+        except GeneratorExit:
+            ended = "client_gone"
+            raise
+        except Exception as exc:  # noqa: BLE001 - 只记原因，不改变行为
+            ended = "upstream_error:%s" % type(exc).__name__
+            raise
+        finally:
+            if first_at is None:
+                ended = "no_content" if ended == "upstream_eof" else ended
+            logger.info("聚合流结束 platform=%s model=%s 由=%s 首字=%s",
+                        platform, model, ended,
+                        ("%.0f ms" % ((first_at - started) * 1000)) if first_at else "-")
+
+    try:
+        response.body_iterator = _wrapped()
+    except Exception:  # noqa: BLE001 - 套不上就按原样返回
+        return response
+    return response
+
+
+def _reorder_by_ttft(candidates, model: str):
+    """按「最近表现」重排候选（**边调用边打分**：速度 + 最近失败）。
+
+    规则（全部满足才动，否则保持策略顺序）：
+
+    1. 刚失败过的平台排到最后（`_record_failure`）—— 只影响顺序，不影响可用性；
+    2. 参与速度比较的平台必须各有 ≥`_TTFT_MIN_SAMPLES` 个样本（单样本不算数）；
+    3. 最快比最慢快 25% 以上、且差值 > 300ms 才重排（噪声不该带着用户配的优先级跑）。
+
+    magpie 的做法是每个候选带一张 `Seat`（used / pace / ttft / tps / resting…），
+    由策略排序、失败与冷却由网关自己管；这里只做「首字速度 + 最近失败」两项，
+    因为这两项对「聚合为什么慢」最直接。
+    """
+    now_failed = [item for item in candidates if _failure_active(item[0], model)]
+    healthy = [item for item in candidates if not _failure_active(item[0], model)]
+    if not _scoring_enabled():
+        return candidates
+    if now_failed and healthy:
+        logger.info("聚合候选：%s 刚失败过，排到最后（仍可兜底）",
+                    ", ".join(item[0] for item in now_failed))
+        candidates = healthy + now_failed
+    measured = [(item, _ttft_of(item[0], model)) for item in candidates]
+    known = [(item, value) for item, value in measured
+             if value is not None and _samples_of(item[0], model) >= _TTFT_MIN_SAMPLES]
+    if len(known) < 2:
+        return candidates
+    fastest = min(value for _item, value in known)
+    slowest = max(value for _item, value in known)
+    if slowest - fastest < 0.3 or fastest > slowest * 0.75:
+        return candidates
+    ordered = [item for item, _value in sorted(known, key=lambda pair: pair[1])]
+    ordered += [item for item, value in measured
+                if value is None or _samples_of(item[0], model) < _TTFT_MIN_SAMPLES]
+    if [item[0] for item in ordered] != [item[0] for item in candidates]:
+        logger.info("聚合候选按首字耗时重排：%s（最快 %.0f ms / 最慢 %.0f ms）",
+                    " -> ".join(item[0] for item in ordered),
+                    fastest * 1000, slowest * 1000)
+    return ordered
+
+
+class _FirstTokenTimeout(Exception):
+    """等了 `_FIRST_TOKEN_TIMEOUT` 还没等到第一个有内容的 chunk。"""
+
+
+async def _peek_first_content(response, timeout: float):
+    """在把响应交给客户端之前先等第一个**有内容**的 chunk。
+
+    返回 `(held_chunks, aiterator)`；响应不是异步流时返回 `(None, None)`。
+    超时抛 `_FirstTokenTimeout`（调用方负责 abandon 这个响应）。
+    """
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is None or not hasattr(iterator, "__aiter__"):
+        return None, None
+    aiter = iterator.__aiter__()
+    held: list = []
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _FirstTokenTimeout()
+        try:
+            chunk = await asyncio.wait_for(aiter.__anext__(), remaining)
+        except StopAsyncIteration:
+            return held, None
+        except asyncio.TimeoutError:
+            raise _FirstTokenTimeout() from None
+        held.append(chunk)
+        if _chunk_has_content(chunk):
+            return held, aiter
+
+
+async def _abandon_response(response) -> None:
+    """放弃一个响应：关掉它的迭代器，让平台生成器的 finally 跑起来。
+
+    这一步是资源回收的关键：平台的 `finally` 负责关上游响应、释放账号在途名额、
+    记账。不关就等于把账号租约和上游连接挂到读超时为止。
+    """
+    iterator = getattr(response, "body_iterator", None)
+    for name in ("aclose", "close"):
+        closer = getattr(iterator, name, None)
+        if not callable(closer):
+            continue
+        try:
+            result = closer()
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:  # noqa: BLE001 - 收尾失败不能挡住换下一个候选
+            logger.debug("放弃响应时关闭迭代器失败", exc_info=True)
+        return
+
+
+async def _replay_then_rest(held: list, aiter):
+    """把 peek 期间扣住的 chunk 先吐出去，再接原来的迭代器。"""
+    for chunk in held:
+        yield chunk
+    if aiter is not None:
+        async for chunk in aiter:
+            yield chunk
+
+
 #: 通用路由名：任何平台都可能自己实现，跨平台拒绝时要放行
 _GENERIC_MODEL_NAMES = frozenset({
     "auto", "default", "chat", "best", "smart", "fast", "router", "auto-model",
@@ -185,21 +464,46 @@ def _disabled_platforms() -> set[str]:
 
     **禁用是硬约束**：显式头、Key 绑定、按模型选路、策略兜底，
     每一条路径都必须先过这一关，否则就是「禁用了还在用」。
+
+    ## 读失败时不能当「没有禁用」
+
+    以前读库失败直接返回空集 —— 也就是**fail open**：一次 DB 抖动期间，
+    所有被禁用的平台都会被放行。禁用名单是用户的显式意图，读不到时
+    「不知道」不等于「没有」。现在读失败沿用**上一次成功的值**并打一条
+    warning（限频），只有从未成功读过才退回空集（此时把全站请求都拒掉
+    比放行更糟，所以这是唯一保留 fail-open 的情况）。
     """
     now = time.time()
     cache = _disabled_cache
     if cache["value"] is not None and now - cache["at"] < _ORDER_TTL:
         return set(cache["value"])
-    result: set[str] = set()
     try:
         from admin.platform import gateway_router
 
         with _db() as db:
             result = set(gateway_router.disabled_map(db) or {})
-    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用
-        logger.debug("读取禁用平台失败", exc_info=True)
+    except Exception:  # noqa: BLE001 - 读不到就沿用上次成功的值
+        last = cache["value"]
+        if last is not None:
+            _log_disabled_read_failure(now)
+            return set(last)
+        logger.warning("读取禁用平台失败且没有历史值：本次按「没有禁用」放行", exc_info=True)
+        return set()
     cache.update({"at": now, "value": set(result)})
     return result
+
+
+#: 读失败告警的限频（秒）：DB 抖动时别把日志刷爆。
+_DISABLED_WARN_TTL = 60.0
+_disabled_warn_at = 0.0
+
+
+def _log_disabled_read_failure(now: float) -> None:
+    global _disabled_warn_at
+    if now - _disabled_warn_at < _DISABLED_WARN_TTL:
+        return
+    _disabled_warn_at = now
+    logger.warning("读取禁用平台失败：沿用上一次成功的禁用名单（fail closed）", exc_info=True)
 
 
 def resolve(request: Request) -> tuple[str, str]:
@@ -1699,11 +2003,21 @@ def _candidates_uncached(db, model: str, key) -> list[tuple[str, str, str]]:
     ranked = [pid for pid in _platform_order()
               if pid in {spec.id for spec in specs}]
     ranked += [spec.id for spec in specs if spec.id not in ranked]
+    # 禁用是硬约束：`_platform_order()` 已经剔掉了被禁用的平台，但下面那行兜底
+    # （把不在顺序表里的 spec 追加回来）会把它们**重新加回候选表**。之后循环里
+    # 只查静态 `spec.enabled` 与哨兵暂停，漏了运行期禁用 —— 这就是「禁用了还在跑」
+    # 的第一条路径。补上运行期禁用过滤。
+    try:
+        disabled = _disabled_platforms()
+    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用
+        disabled = set()
     out: list[tuple[str, str, str]] = []
     unhealthy: list[tuple[str, str, str]] = []
     for pid in ranked:
         spec = registry.get(pid)
         if spec is None or not spec.enabled:
+            continue
+        if _is_disabled(pid, disabled):
             continue
         if _platform_paused(pid):
             continue
@@ -2107,7 +2421,27 @@ def _strategy_pick() -> tuple[str, str] | None:
 # 转发
 # ---------------------------------------------------------------------------
 async def _run_platform(dispatch, request, path: str, platform_id: str):
-    """在某平台上执行一次请求（异常转成 JSONResponse，绝不返回 None）。"""
+    """在某平台上执行一次请求（异常转成 JSONResponse，绝不返回 None）。
+
+    ## 这里是「禁用平台不许执行」的最后一道硬闸
+
+    选路（`resolve` / `_reroute_target` / `_platform_for_model`）都过了禁用检查，
+    但**多候选重放链**历史上漏过：首选平台回 404/502/503 时会把同一请求重放到
+    候选表里的下一个平台，而候选表里可能含被禁用的平台 —— 表现就是
+    「在后台禁用了某个平台，它还在接请求」。以后新增任何链路都别再漏：
+    不管前面怎么算，真正要打上游之前必须再查一次。
+    """
+    try:
+        disabled = _disabled_platforms()
+    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用（与选路同口径）
+        disabled = set()
+    if _is_disabled(platform_id, disabled):
+        logger.warning("平台 %s 已被禁用，拒绝执行 %s", platform_id, path)
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"message": f"平台 {platform_id} 已被禁用",
+                               "type": "invalid_request_error",
+                               "code": "platform_disabled"}})
     try:
         response = await dispatch(request, path)
     except Exception as exc:  # noqa: BLE001 - 平台内部异常不该变成 500 裸奔
@@ -2821,6 +3155,14 @@ class PlatformDispatchMiddleware:
                     extra = _candidates_for_model(db, model, key)
             except Exception:  # noqa: BLE001
                 extra = []
+            # 重放链也必须过禁用闸：候选表来自缓存/模型归属，可能含被禁用的平台。
+            # （`_run_platform` 里还有一道硬闸，这里提前过滤是为了不去白打一次上游。）
+            try:
+                disabled_now = _disabled_platforms()
+            except Exception:  # noqa: BLE001
+                disabled_now = set()
+            extra = [item for item in extra
+                     if not _is_disabled(item[0], disabled_now)]
             seen = {platform_id}
             for pid, target_realm, mapped in extra:
                 if pid in seen:
@@ -2835,9 +3177,24 @@ class PlatformDispatchMiddleware:
             except Exception:  # noqa: BLE001
                 mapped = model
             candidates[0] = (platform_id, realm, await _replace_model_async(body, mapped))
+            # 聚合模式：按「最近首字耗时」重排候选（只在差异显著时动，见
+            # `_reorder_by_ttft`）。不开聚合时不动 —— 显式指定 / Key 绑定的平台是用户意图。
+            candidates = _reorder_by_ttft(candidates, model)
 
         last_response = None
+        walk_started = time.monotonic()
+        budget = _AGGREGATE_BUDGET if auto_route else 0.0
+        budget_exhausted = False
         for index, (target, target_realm, target_body) in enumerate(candidates[:3]):
+            # 整轮预算：第一个候选永远要试（不然等于什么都不做）；之后的候选
+            # 只在预算还够时问。耗尽就**不再问、也不冷却任何号**，如实告诉客户端。
+            if budget > 0 and index > 0:
+                left = budget - (time.monotonic() - walk_started)
+                if left <= 1.0:
+                    budget_exhausted = True
+                    logger.warning("聚合候选预算耗尽（%.0fs）：不再尝试 %s 等后续候选",
+                                   budget, target)
+                    break
             # 同样走兜底：`trae` 这类存储平台没有自己的 spec，
             # 直接 get 会得到 None -> 被 continue 跳过 -> 最后报 no_platform。
             target_spec = _spec_with_gateway(target, target_realm)
@@ -2853,8 +3210,29 @@ class PlatformDispatchMiddleware:
                        target_realm)
             scope["_wb_body"] = target_body
             attempt_request = Request(scope, _replay_receive(target_body, tail)) if target_body else request
-            response = await _run_platform(target_dispatch, attempt_request,
-                                            path, target)
+            attempt_started = time.monotonic()
+            # **换候选重试时用全新连接**（`http_shared.FRESH_UPSTREAM`）：被掐掉/
+            # 失败的尝试留下的连接（HTTP/2 上被取消的流还在池里）不该被下一次尝试复用，
+            # 否则「换了平台还是卡」。第一个候选仍走共享池（热路径不变）。
+            fresh_token = None
+            if index > 0:
+                try:
+                    from admin import http_shared as _http_shared
+
+                    fresh_token = _http_shared.FRESH_UPSTREAM.set(True)
+                except Exception:  # noqa: BLE001 - 置不上就按老行为
+                    fresh_token = None
+            try:
+                response = await _run_platform(target_dispatch, attempt_request,
+                                                path, target)
+            finally:
+                if fresh_token is not None:
+                    try:
+                        from admin import http_shared as _http_shared
+
+                        _http_shared.FRESH_UPSTREAM.reset(fresh_token)
+                    except Exception:  # noqa: BLE001
+                        pass
             status = int(getattr(response, "status_code", 200) or 200)
             if _is_uncertain(response):
                 # 平台内部异常：副作用可能已经发生，**不许**换平台重放。
@@ -2862,13 +3240,60 @@ class PlatformDispatchMiddleware:
                 logger.warning(
                     "平台 %s 内部异常，结果不确定，停止尝试其它候选平台", target)
                 return await response(scope, receive, send)
-            if status not in _RETRYABLE_STATUS or index == len(candidates) - 1:
+            has_next = index < len(candidates) - 1
+            if status not in _RETRYABLE_STATUS or not has_next:
+                # 成功（或最后一个候选）：套一层**不缓冲**的测量生成器 —— 记首字
+                # 时间喂给候选排序，并记「这条流由谁结束」，排障时不用猜。
+                if auto_route and model and status < 400:
+                    response = _measure_stream(response, target, model, attempt_started)
+                return await response(scope, receive, send)
+            # 首 token 闸（可选，默认关）：等了 N 秒还没有任何**内容**就掐掉换下一个。
+            # 只在「还有候选」且「还没给客户端发过任何字节」时才允许 —— 换平台等于
+            # 让上游再生成一次（可能双倍计费），所以默认不开，要开就设
+            # ADMIN_FIRST_TOKEN_TIMEOUT（建议 60~120）。闸门还要受整轮预算约束：
+            # 预算只剩 5 秒时不该再等 90 秒。
+            gate = _FIRST_TOKEN_TIMEOUT
+            if budget > 0:
+                left = budget - (time.monotonic() - walk_started)
+                gate = min(gate, left) if gate > 0 else 0.0
+            if gate > 1.0 and status < 400:
+                try:
+                    held, aiter = await _peek_first_content(response, gate)
+                except _FirstTokenTimeout:
+                    await _abandon_response(response)
+                    # 慢启动也算一次失败，但惩罚短一些：长 prompt 在哪都慢，
+                    # magpie 的口径是「第一次慢启动不冷却」。
+                    _record_failure(target, model, seconds=30.0)
+                    logger.info("平台 %s 首 token 超时（%.0fs），换下一个候选平台",
+                                target, gate)
+                    continue
+                except Exception:  # noqa: BLE001 - peek 出错按原行为返回，别把请求搞挂
+                    held, aiter = None, None
+                if held is not None:
+                    _record_ttft(target, model, time.monotonic() - attempt_started)
+                    try:
+                        response.body_iterator = _replay_then_rest(held, aiter)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("回放首 chunk 失败，按原响应返回", exc_info=True)
                 return await response(scope, receive, send)
             last_response = response
+            # 这次尝试没成（可重试状态码）：记一次失败惩罚，让同批后续请求先问别人。
+            _record_failure(target, model)
             logger.info("平台 %s 返回 %s，尝试下一个候选平台", target, status)
 
         if last_response is not None:
             return await last_response(scope, receive, send)
+        if budget_exhausted:
+            # 与 `no_platform` 区分开：平台是有的，只是这一轮的时间用完了。
+            # 客户端/运维看到这句话才知道该调 `ADMIN_AGGREGATE_BUDGET` 或查慢平台，
+            # 而不是去查「模型没配到任何平台」。
+            return await JSONResponse(
+                status_code=503,
+                content={"error": {
+                    "message": "聚合路由时间预算耗尽（%.0f 秒）：已尝试的候选平台都不可用或过慢"
+                               % budget,
+                    "type": "server_error", "code": "aggregate_budget_exhausted"}},
+                headers={"Retry-After": "5", "X-Should-Retry": "false"})(scope, receive, send)
         return await JSONResponse(
             status_code=503,
             content={"error": {"message": "没有可用的上游平台",

@@ -9,13 +9,13 @@ from sqlalchemy import case, func
 
 from admin.config import settings
 from admin.models import Account, AccountModelCooldown, ModelConfig, UsageLog
-from admin.routing.pool import POOL
-from admin.routing.account_binding import scope_accounts
+from admin.pool import POOL
+from admin.account_binding import scope_accounts
 
 
 def risk_health(db, now):
     """Passive symptoms in gateway traffic, not an upstream risk score."""
-    from admin.runtime import maintenance
+    from admin import maintenance
     since = now - timedelta(minutes=15)
     kind = case((UsageLog.error_kind == "", "success"), else_=UsageLog.error_kind)
     rows = db.query(kind, func.count(UsageLog.id),

@@ -349,22 +349,13 @@ def test_400_tightening_keeps_existing_mixed_open_upper_bound(h, waits, last_sta
             assert json.loads(response.body)['error']['code'] == 'rate_limit_exceeded'
             assert 15 <= int(response.headers['Retry-After']) <= 120
             assert len(h.opens) == lease.gw.MAX_TIGHTEN + 1 == 3
-            # 收紧预算的口径属于实现细节（旧：reported//2；新：reported-5 且必须下降），
-            # 这里只守真正的不变量：首轮原样 18 轮，之后每轮严格下降且低于上游报的 12 轮，
-            # 否则就等于「折完了还是超限」，下一轮必然再吃 400。
-            assert counts[0] == 18
-            assert counts[1] < counts[0] and counts[2] < counts[1]
-            assert all(count < 12 for count in counts[1:])
+            assert counts == [18, 6, 3]
             assert waits.delays == [] and len({row['key'] for row in h.opens}) == 1
             assert all(h.account(aid).cool_until is None for aid in (1, 2, 3))
         else:
             assert response.status_code == 503
             assert len(h.opens) == lease.gw.MAX_ATTEMPTS * (lease.gw.MAX_TIGHTEN + 1) == 9
-            # 只守真正的不变量：首轮是原样的 18 轮；被上游报了「12 轮」之后，后续每一次
-            # 重开的请求要么是新一轮的原样 18，要么已经收紧到 12 轮以内 —— 不允许出现
-            # 「被拒过还继续发 12+ 轮」的中间态。具体收紧到 6 还是 7 属于预算口径细节。
-            assert counts[0] == 18
-            assert all(count == 18 or count < 12 for count in counts)
+            assert counts == [18, 6, 3] * lease.gw.MAX_ATTEMPTS
             assert waits.delays == [0.25, 0.75]
             assert len({row['key'] for row in h.opens}) == 1
 

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from admin.db import SessionLocal
 from admin.models import Account, SystemSetting
-from admin.networking.upstream_errors import UpstreamError
+from admin.upstream_errors import UpstreamError
 
 _PREFIX = 'post_login_automation:'
 _queue = queue.Queue()

@@ -126,7 +126,7 @@ def main():
         raise ValueError("两端一起打包需要 Windows x64、Python 3.10")
     if sys.version_info[:2] != (3, 10) or sys.maxsize <= 2**32:
         raise ValueError("需要 64 位 Python 3.10，请运行 build.bat 或 py -3.10 build.py")
-    metadata = json.loads(METADATA.read_text(encoding="utf-8"))
+    metadata = json.loads(METADATA.read_text(encoding="utf-8-sig"))
     current = validate_version(metadata["version"])
     version = validate_version(args.version) if args.version else current if args.non_interactive or args.dry_run else timed_version(current)
     if tuple(map(int, version.split('.'))) < tuple(map(int, current.split('.'))):

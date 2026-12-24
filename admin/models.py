@@ -47,6 +47,13 @@ class Account(Base):
     status = Column(String(16), default="active")  # active | disabled
     balance_total = Column(Integer, default=0)
     balance_remain = Column(Integer, default=0)
+    #: 账号标签（逗号分隔，接口一律给数组；见 admin/account_tags.py）。
+    #:
+    #: 用来区分同平台里的不同账号形态 —— 典型是「企业版 / 个人版」混在一个号池。
+    #: 必须配 `admin/db.py` 的 `_ensure_column("accounts", "tags", ...)`：
+    #: `create_all` 对已存在的表什么都不做，老库少了这一列会让**所有**读账号的
+    #: 接口直接 500（SQLAlchemy 按模型 SELECT 全部列）。
+    tags = Column(String(255), default="")
     last_sync_at = Column(DateTime, nullable=True)
     #: 余额快照的「上次刷新时间」（2026-11-06）。
     #:
@@ -99,6 +106,10 @@ class Account(Base):
     credits_snapshot = Column(Text, default="")
     #: 快照采集时间，用于展示「N 分钟前更新」并判断数据是否可信。
     credits_synced_at = Column(DateTime, nullable=True)
+    #: 上游给的额度到期时间（dumate / qoder 用它展示「积分什么时候作废」）。
+    #: 与 credits_soonest_expire_at 的差别：这个由平台侧按上游原值写入，
+    #: 可能整包统一到期；后者是本网关按「还有剩余的包」算出来的最早到期。
+    credits_expire_at = Column(DateTime, nullable=True)
     # ---- 上游封禁标记 ------------------------------------------------
     #: 封禁类型。空串 = 未封；"11140" 等 = 上游返回的封禁业务码。
     #: 与 status 分开保存的理由：status="disabled" 是「我主动停用」，
@@ -960,6 +971,41 @@ class SystemSetting(Base):
 
     key = Column(String(120), primary_key=True)
     value = Column(Text, default="")
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PlatformPlugin(Base):
+    """网关平台插件的安装状态（装 / 卸 / 启 / 停）。
+
+    ## 为什么需要这张表
+
+    `admin/platform/<名字>/` 已经是「一个平台一个包、`install()` 自登记」的插件形态，
+    但它只能**跟着代码仓库走**：装不了、卸不掉、也没有统一的启停开关
+    （`registry.get()` 不看任何开关，所以「禁用」在进程里并不真正生效）。
+
+    这张表把「装了哪些插件、版本、来源、启停」落到库里，装配期由
+    `admin/platform/loader.py` 读取 —— **被停用的插件连 import 都不会发生**，
+    这才是真正的隔离。
+
+    内建平台也会有一行（`source='builtin'`）：它们可以停用，但不能卸载
+    （代码在仓库里，卸载等于删源码）。
+    """
+
+    __tablename__ = "platform_plugins"
+
+    #: 插件 id = 包名（`admin.platform.<id>`），也是落库平台名的来源。
+    id = Column(String(64), primary_key=True)
+    version = Column(String(32), default="")
+    #: `builtin`（随仓库发布，可停不可卸） / `zip`（用户安装，可卸）。
+    source = Column(String(16), default="zip")
+    enabled = Column(Integer, default=1)
+    #: 安装包校验和（sha256），用于「同版本重复安装」与完整性核对。
+    checksum = Column(String(64), default="")
+    #: 清单原文（plugin.json），列表接口直接回显，省得再读磁盘。
+    manifest = Column(Text, default="")
+    #: 安装目录（相对仓库根）。内建插件留空。
+    path = Column(String(255), default="")
+    installed_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

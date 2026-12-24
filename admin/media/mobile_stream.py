@@ -6,7 +6,7 @@ import re
 import anyio
 from starlette.responses import Response, StreamingResponse
 
-from admin.observability import request_metrics
+from admin import request_metrics
 
 _boundary = re.compile(rb'\r?\n\r?\n')
 HEARTBEAT_INTERVAL = 5

@@ -46,16 +46,30 @@ def _jar_rows(session):
     return session.query(Schedule).filter(Schedule.task == "jar_relogin").all()
 
 
-def test_jar_relogin_schedule_is_seeded(db):
-    """新库 / 老库都要有一条 jar_relogin 排期。
+def test_jar_relogin_is_not_seeded_by_default(db):
+    """默认不排自动重登：它是「救活」动作，只在人工确认要救时开。
 
-    现场那条 `SELECT count(*) ... -- 0` 不是「这台部署漏了一步」，
-    而是所有安装都这样：注册 runner 不等于排进调度。
+    自动重登会持续产生授权链请求（风控眼里最重的信号之一），而当前链路本身
+    是断的（`OneID 授权地址缺少 state`）。参考实现也没有这一层：RT 死了就标
+    `renew_dead`，等人工重登。
     """
     from admin.models import Schedule
 
     db.query(Schedule).filter(Schedule.task == "jar_relogin").delete()
     db.commit()
+
+    sch.ensure_jar_relogin_schedule(db)
+    assert _jar_rows(db) == []
+
+
+def test_jar_relogin_schedule_is_seeded_when_enabled(db, monkeypatch):
+    """显式打开后：新库 / 老库都要有一条排期（注册 runner 不等于排进调度）。"""
+    from admin.config import settings
+    from admin.models import Schedule
+
+    db.query(Schedule).filter(Schedule.task == "jar_relogin").delete()
+    db.commit()
+    monkeypatch.setattr(settings, "JAR_RELOGIN_ENABLED", True)
 
     sch.ensure_jar_relogin_schedule(db)
     rows = _jar_rows(db)
@@ -64,12 +78,14 @@ def test_jar_relogin_schedule_is_seeded(db):
     assert rows[0].interval_minutes >= 30
 
 
-def test_jar_relogin_schedule_is_idempotent(db):
+def test_jar_relogin_schedule_is_idempotent(db, monkeypatch):
     """反复启动不能堆出多条同任务排期。"""
+    from admin.config import settings
     from admin.models import Schedule
 
     db.query(Schedule).filter(Schedule.task == "jar_relogin").delete()
     db.commit()
+    monkeypatch.setattr(settings, "JAR_RELOGIN_ENABLED", True)
 
     for _ in range(3):
         sch.ensure_jar_relogin_schedule(db)
@@ -101,6 +117,7 @@ def test_jar_relogin_kill_switch_disables_without_deleting(db, monkeypatch):
 
     db.query(Schedule).filter(Schedule.task == "jar_relogin").delete()
     db.commit()
+    monkeypatch.setattr(settings, "JAR_RELOGIN_ENABLED", True)
     sch.ensure_jar_relogin_schedule(db)
 
     monkeypatch.setattr(settings, "JAR_RELOGIN_ENABLED", False)

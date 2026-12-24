@@ -100,7 +100,15 @@ const kvItems = computed<KvItem[]>(() => {
     { label: t('page.accounts.kvPlatform'), value: row.platform || FMT_EMPTY },
     { label: t('page.accounts.kvDomain'), value: row.domain || FMT_EMPTY },
     { label: t('page.accounts.kvStatus'), value: [row.statusLabel, row.statusTitle].filter(Boolean).join(' · ') },
-    { label: t('page.accounts.kvBalance'), value: fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal) },
+    // 标签：企业版 / 个人版这类分类信息在详情里必须一眼可见。
+    { label: t('page.accounts.kvTags'), value: (row.tags || []).join('、') || FMT_EMPTY },
+    {
+      label: t('page.accounts.kvBalance'),
+      // 总量不可信时只给剩余：写成「1,988 / 1,988」会被当成「一点没消耗」。
+      value: row.balanceTotalKnown
+        ? fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal)
+        : fmtInt(row.balanceRemain),
+    },
     { label: t('page.accounts.kvExpire'), value: row.expireText },
     {
       label: t('page.accounts.kvLastSync'),

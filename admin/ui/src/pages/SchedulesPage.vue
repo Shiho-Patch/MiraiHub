@@ -60,6 +60,7 @@ import {
   scheduleFormOf,
   scheduleStats,
   sortScheduleRows,
+  syncBuiltinSchedules,
   toScheduleRows,
   toggleSchedule,
   updateSchedule,
@@ -222,8 +223,28 @@ async function loadSchedules(): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ *
- * 行操作：立即执行 / 启停 / 编辑 / 删除 / 结果详情
+ * 同步内置任务：补齐各平台的内置定时任务（幂等，不覆盖用户改过的行）
  * ------------------------------------------------------------------ */
+
+const syncing = ref(false)
+
+async function syncBuiltins(): Promise<void> {
+  if (syncing.value) return
+  syncing.value = true
+  try {
+    const result = await syncBuiltinSchedules()
+    const created = Array.isArray(result?.created) ? result.created.length : 0
+    toast.success(t('page.schedules.toast.synced', { created, total: result?.total ?? 0 }))
+    await loadSchedules()
+  } catch (error) {
+    toast.error(failureText(t('page.schedules.action.syncBuiltins'), error))
+  } finally {
+    syncing.value = false
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 行操作：立即执行 / 启停 / 编辑 / 删除 / 结果详情 * ------------------------------------------------------------------ */
 
 const togglingIds = ref<number[]>([])
 
@@ -580,6 +601,9 @@ onBeforeUnmount(() => {
         </Btn>
         <Btn variant="quiet" :icon="Settings2" @click="openGlobalProxy">
           {{ t('page.schedules.action.globalProxy') }}
+        </Btn>
+        <Btn variant="quiet" :icon="RefreshCw" :loading="syncing" @click="syncBuiltins()">
+          {{ t('page.schedules.action.syncBuiltins') }}
         </Btn>
         <Btn variant="primary" :icon="Plus" @click="openCreate">
           {{ t('page.schedules.action.create') }}

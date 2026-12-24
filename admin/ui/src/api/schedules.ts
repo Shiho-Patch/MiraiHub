@@ -220,6 +220,19 @@ export function deleteSchedule(id: number): Promise<ScheduleDeletePayload> {
   return http<ScheduleDeletePayload>('DELETE', '/api/schedules/' + encodeURIComponent(String(id)))
 }
 
+/** 一键补齐内置定时任务（幂等：已存在的不动，只补缺失 + 启用被置灰的）。 */
+export interface ScheduleSyncPayload {
+  ok: boolean
+  created: string[]
+  total: number
+  enabled: number
+  disabled: string[]
+}
+
+export function syncBuiltinSchedules(): Promise<ScheduleSyncPayload> {
+  return http<ScheduleSyncPayload>('POST', '/api/schedules/sync-builtins')
+}
+
 /** 代理节点与分组（抽屉下拉用）。 */
 export function listProxyEndpoints(signal?: AbortSignal): Promise<ProxyListPayload> {
   return http<ProxyListPayload>('GET', '/api/proxies', signal ? { signal } : {})

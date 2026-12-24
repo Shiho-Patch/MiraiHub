@@ -11,6 +11,12 @@
 """
 import sys as _sys
 
-from admin.platform.workbuddy.core import upstream_identity as _impl
+try:
+    from admin.platform.workbuddy.core import upstream_identity as _impl
+except ImportError as exc:  # noqa: PERF203
+    raise ImportError(
+        "admin.platform.workbuddy.core.upstream_identity 不可用：workbuddy 平台目录缺失或依赖未装。"
+        "本文件（admin/upstream_identity.py）只是它的兼容别名。原始错误：%s" % exc
+    ) from exc
 
 _sys.modules[__name__] = _impl

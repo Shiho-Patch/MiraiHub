@@ -88,7 +88,7 @@ def prepare() -> None:
     for name in ("__init__.py", "common.py", "runtime.py", "updates.py"):
         shutil.copy2(ROOT / "desktop" / name, staging / "desktop" / name)
     shutil.copy2(ROOT / "desktop/assets/app.svg", staging / "desktop/assets/app.svg")
-    metadata = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))
+    metadata = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8-sig"))
     metadata["asset"] = "miraihub-{version}-android-arm64.apk"
     (staging / "desktop/version.json").write_text(json.dumps(metadata), encoding="utf-8")
     stage_frontend(staging, ROOT)
@@ -176,7 +176,7 @@ def main() -> None:
               % (len(required) - len(missing), len(required)))
         gradle_cmd += ["-x", ":app:installReleasePythonRequirements"]
     subprocess.run([*gradle_cmd, *tasks], cwd=ROOT / "android", env=env, check=True)
-    version = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))["version"]
+    version = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8-sig"))["version"]
     output = ROOT / "dist/android"
     output.mkdir(parents=True, exist_ok=True)
     target = output / f"miraihub-{version}-android-arm64.apk"

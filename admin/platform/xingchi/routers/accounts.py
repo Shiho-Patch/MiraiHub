@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover - exercised by the Android runtime check
     from pydantic import root_validator
     _PYDANTIC_V2 = False
 
-from admin import jobrunner
+from admin.jobs import jobrunner
 from admin.db import SessionLocal
 from admin.models import Account
 from admin.platform.xingchi import platform_gateway as pg

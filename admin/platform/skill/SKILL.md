@@ -167,6 +167,7 @@ admin/platform/
   alerts_router.py      /api/alerts/*
 
   # ---- 平台模块（各自独立，可整目录删除）----
+  plugin.py             插件：zip 安装 / 卸载 / 启停 / 打包（见 §4.5 与 docs/PLUGINS.md）
   trae/
     __init__.py           登记 trae-cn / trae-intl 两个 PlatformSpec
     gateway.py            转发实现（dispatch 调用它）
@@ -447,11 +448,70 @@ BUILTIN = (
 )
 ```
 
+> **不想改仓库？走插件交付（见 §4.5）**：把平台包打成 zip，用
+> `python -m admin.plugin_cli install <zip>` 装到 `plugins/<name>/`，
+> 装配期自动发现，**`BUILTIN` 一行都不用加**。
+
 ### 步骤 3：加图标（可选）
 
 `admin/console/platform-icons.js` 的 `ICONS` 加一项。没有就用中性占位。
 
 **其余代码一行不用改** —— 卡片、切换条、账号池、任务、预警全部自动生效。
+
+---
+
+## 4.5 插件交付（zip 装卸启停）——2026-12-24 新增
+
+平台包**就是**插件：同样的 `install()` / `mount_routers()` / `root_routes()` 契约，
+只是外面多一层清单，装在仓库之外。**新网关以后既可以写进仓库，也可以做成插件。**
+
+### 清单与打包
+
+```
+<id>/plugin.json      # 必需：id / name / version / description / platform_ids
+<id>/__init__.py      # 必需：必须定义 install()
+<id>/…                # 其余模块（白名单后缀：.py .json .md .txt .png .jpg .svg .ico .css .html .yaml .toml .sql）
+```
+
+```bash
+python -m admin.plugin_cli pack <id> [out.zip]        # 内建/已装插件都能打包
+python -m admin.plugin_cli install out.zip [--replace] [--override]
+python -m admin.plugin_cli enable|disable <id>
+python -m admin.plugin_cli uninstall <id> [--force]
+python main.py --restart                              # 装卸启停都要重启才生效
+```
+
+控制台：「平台管理」页右上角「安装 zip」；每张卡片「⋯ 更多」里有**打包**与
+（装了插件的）**卸载**。API：`/api/plugins*`（见 `docs/PLUGINS.md`）。
+
+### 三条必须记住的语义
+
+1. **卸载立刻生效**：注册表摘掉 spec（控制台卡片马上消失）、撤掉 `/api/<id>/*`
+   路由（404）、**清掉该平台的模型配置与定时任务**（先落快照到
+   `backups/plugin-purge-<id>-<时间戳>.json`，`python -m admin.plugin_cli
+   restore-purge <快照>` 可恢复）、删目录与状态行。安装 / 覆盖 / 启停仍然
+   **要重启**（`python main.py --restart`）。
+2. **停用 = 真隔离**：`platform_plugins.enabled` 在装配期被 `loader` 读取，
+   被停用的插件**连 import 都不会发生**、管理路由也不挂（`mount.py` 同样跳过）。
+   注意这跟网关层的 `system_settings.gateway:disabled`（调度开关，即时生效、
+   账号仍可管理）是两套东西。
+3. **同名插件覆盖内建**（`--override` / `?override=true`）：
+   `plugins/<id>` 存在时，装配期**优先加载插件那份**，仓库里的
+   `admin/platform/<id>/` 可以留着也可以删。卸载插件即回到内建实现。
+   → 这就是「改了内建源码 → 卡片菜单打包 → 右上角导入更新」的流程。
+
+### 写插件时和内建平台的差别
+
+* `id` 必须匹配 `^[a-z][a-z0-9_]{1,31}$` 且与包目录同名；
+* 包里**不要**放可执行文件 / 二进制 / `__pycache__`（打包器只收白名单后缀）；
+* 装完**不会**立刻执行任何代码 —— 下次启动才 import；所以插件里的 import 期副作用
+  不会在安装时炸掉宿主；
+* 插件是能 import 的代码 = 信任作者；这里没有沙箱，只做结构校验。
+
+### 已按插件交付的实例
+
+`bohrium`（玻尔科学空间）：源码已从 `admin/platform/` 删除，只以
+`plugins/bohrium/` 存在（安装包 `backups/bohrium-plugin-1.0.0.zip`）。
 
 ---
 

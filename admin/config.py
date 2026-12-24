@@ -356,22 +356,21 @@ class Settings:
     #: 保活/批量任务里账号之间的最小间隔（秒），避免批量请求被识别为机器行为。
     KEEPALIVE_ACCOUNT_GAP = float(os.getenv("ADMIN_KEEPALIVE_ACCOUNT_GAP", "0.8"))
 
-    # ---------- 保活节奏：轮换 vs 探活（issue #296） ----------
+    # ---------- 保活节奏：临期窗口 ----------
     #
-    # 为什么要把「轮换」和「探活」拆开：
+    # 对齐参考实现 `schedule.keepalive_refresh_window`：排程到点**只刷**
+    # 「access token 剩余寿命 <= 窗口」的号，窗口外的号这一轮零上游开销地跳过；
+    # 手动「立即保活」永远真刷（force）。
     #
-    #   原实现每轮无条件 `_refresh()`。默认 240 分钟一轮 → **每号每天 6 次**
-    #   refreshToken 轮换；而官方客户端是按 ~24 小时固定节奏刷的。多出来的
-    #   那几次既不延长任何有效期，又给「同一出口 IP 上一批号整齐轮换」这个
-    #   时间形状添了 6 倍样本。issue #296 里 12 个号同一分钟登录、同一天被
-    #   一起清退，时间相关性正是最容易被聚类的信号。
-    #
-    #   参考实现（workbuddy2api-panel）用 `KeepaliveRefreshWindow` 做同一件事：
-    #   排程到点只刷「剩余寿命 ≤ 7 天」的号。这里换成时间维度，语义等价：
-    #   **至少隔 N 小时才轮换一次，中间的轮次只做可信探针**
-    #   （`fetch_balance` / 账号信息）—— 同样打上游、同样让会话保持活跃，
-    #   但不动 refreshToken。手动「立即保活」永远轮换，不受节流影响。
-    #: 两次真正轮换之间的最小间隔（小时）。0 = 每轮都轮换（旧行为）。
+    # 为什么不用「每隔 N 小时轮换一次 + 中间轮次探活」（旧设计）：
+    #   * 探活那几次打的余额 / 账号资料接口会**隐式触发一次不落库的刷新**，把上游
+    #     轮换出的新 refreshToken 扔掉 —— 下一次刷新必撞
+    #     `invalid_grant: refresh token revoked`，整条 RT 链作废；
+    #   * 「刷新本身就是探活」：refresh 成功即证明登录态上游还认，不需要额外探测。
+    #: 周期保活的临期窗口（小时）。0 / 负 = 不过滤（每轮全量，不推荐）。
+    KEEPALIVE_REFRESH_WINDOW_HOURS = float(
+        os.getenv("ADMIN_KEEPALIVE_REFRESH_WINDOW_HOURS", "720"))
+    #: @deprecated 已被 `KEEPALIVE_REFRESH_WINDOW_HOURS` 取代，保留只为兼容旧 .env。
     KEEPALIVE_ROTATE_MIN_HOURS = float(os.getenv("ADMIN_KEEPALIVE_ROTATE_MIN_HOURS", "12"))
 
     #: 保活账号级摊开窗口（分钟）。0 = 关闭（按 id 顺序连续跑）。
@@ -390,11 +389,8 @@ class Settings:
     KEEPALIVE_SPREAD_MIN_GAP_SECONDS = int(
         os.getenv("ADMIN_KEEPALIVE_SPREAD_MIN_GAP_SECONDS", "30"))
 
-    #: jar（登录 cookie）探活的最小间隔（小时）。0 = 每轮都探。
-    #:
-    #: jar 只有被用到才知道死没死。定期让授权链跑一遍，既验证「还能不能自动
-    #: 重登」，也把服务端滚动过的会话 cookie 回存 —— 这才是「jar 保活」的实际
-    #: 内容。不做这件事的后果是：jar 只在救火时被翻出来一次，而那时它已经死了。
+    #: @deprecated 健康号的「jar 保活探链」已删除（对登录态没有续命作用，却持续
+    #: 产生授权链请求；链路本身当前也是断的）。保留只为兼容旧 .env。
     JAR_PROBE_MIN_HOURS = float(os.getenv("ADMIN_JAR_PROBE_MIN_HOURS", "12"))
 
     #: jar 重登任务的摊开窗口（分钟）。0 = 关闭。
@@ -488,13 +484,13 @@ class Settings:
     #: 复核退避封顶（秒）。持续 11140 的号最长 6 小时探一次，不再更密。
     BAN_RECHECK_MAX_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MAX_INTERVAL", "21600"))
 
-    #: 是否把「jar 重登」排进默认定时任务（issue #196）。
+    #: 是否把「jar 重登」排进默认定时任务。
     #:
-    #: 这个 runner 一直都在 `TASK_RUNNERS` 里，但从来没有人给它播种一条
-    #: `schedules` 行 —— 于是全新安装和升级上来的库里
-    #: `SELECT count(*) FROM schedules WHERE task='jar_relogin'` 恒为 0，
-    #: 功能写好等于没接线。默认开启；关掉后只保留后台手动触发能力。
-    JAR_RELOGIN_ENABLED = os.getenv("ADMIN_JAR_RELOGIN_ENABLED", "1") != "0"
+    #: **默认关闭**：自动重登是「救活」动作，而实测这条链路当前是断的
+    #: （`OneID 授权地址缺少 state`，CHAIN-ERR），天天跑只是天天报错 + 持续产生
+    #: 授权链请求（风控眼里最重的信号之一）。参考实现没有自动重登这一层：
+    #: RT 死了就标 `renew_dead`，等人工重登。要救时人工开。
+    JAR_RELOGIN_ENABLED = os.getenv("ADMIN_JAR_RELOGIN_ENABLED", "0") != "0"
     #: jar 重登任务的默认周期（分钟）。与 `_JAR_RELOGIN_MIN_INTERVAL`（6h）对齐：
     #: 跑得比单号退避更密只是空转，并不会让号恢复得更快。
     JAR_RELOGIN_INTERVAL_MINUTES = int(os.getenv("ADMIN_JAR_RELOGIN_INTERVAL_MINUTES", "360"))

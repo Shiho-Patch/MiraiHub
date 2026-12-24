@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-METADATA = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))
+METADATA = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8-sig"))
 VERSION = METADATA["version"]
 REPOSITORY = METADATA["repository"]
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"

@@ -1,24 +1,18 @@
-"""issue #296 回归：refreshToken 被上游吊销之后的四条断链。
+"""issue #296 回归：refreshToken 被上游吊销之后的断链，以及保活的新口径。
 
-`jar 保活不可靠 / 401 还是 401` 不是单一 bug，是**四条链一起断了**。
-这一组用例把它们逐条钉住（顺序与现场因果一致）：
+前三条仍然成立（分类器 / jar 回存 / 探活不换凭证），后两条按参考实现
+`workbuddy2api-panel` 重写：
 
-1. **分类器**：`刷新 token 失败：invalid_grant: refresh token revoked` 以前被
-   归成 `transport`（网络抖动）—— 于是 jar 重登、连续计数、禁用整段都进不去，
-   号永远 `active`、永远 401。现在必须是 `session_dead`；而**边缘 401**
-   （APISIX/openresty 把刷新请求一起拦了）不能据此判死。
-2. **jar 回存**：重登成功必须把滚动后的会话 cookie 存回库里，否则下一次重登
-   必然 `NO-ONEID-SESSION`，且永远不自愈。
-3. **jar 保活**：`probe()` 只探链、不换凭证 —— 让 jar 一直被真实使用，
-   并在死掉之前被发现，而不是救火时才发现。
-4. **能出流量的号不被 3 振处死**：`sess is None` 时原来 `_access_token_alive`
-   恒 False，`renew_dead` 分支实际不可达。
-
-另加两条节奏约束（参考实现 `workbuddy2api-panel` 的同款思路）：
-轮换节流（别每 4 小时把全池 RT 转一遍）与账号级时间摊开。
+* **保活只刷临期窗口**（`schedule.keepalive_refresh_window`）：排程只碰
+  「access token 剩余寿命 <= 窗口」的号，手动「立即保活」永远真刷。原来「每 4 小时
+  全池轮换 RT + 中间轮次打余额/资料探针」既把时间形状放大 6 倍，探针还会隐式触发
+  一次**不落库**的刷新 —— 那正是 `invalid_grant: refresh token revoked` 的入场券。
+* **refresh 本身就是探活**，失败按三态结账：`alive` 清零计数、`dead` 才计数、
+  `inconclusive` 只记证据绝不喂计数；RT 死但 AT 还能用时只标 `renew_dead`。
 """
 from __future__ import annotations
 
+import json
 import time
 from contextlib import contextmanager
 
@@ -37,9 +31,7 @@ def db():
     try:
         session.query(Account).filter(Account.platform == "workbuddy").delete()
         session.query(SystemSetting).filter(
-            SystemSetting.key.like("keepalive:rotated:%")).delete(synchronize_session=False)
-        session.query(SystemSetting).filter(
-            SystemSetting.key.like("keepalive:jar_probe:%")).delete(synchronize_session=False)
+            SystemSetting.key.like("keepalive:%")).delete(synchronize_session=False)
         session.commit()
         yield session
     finally:
@@ -203,7 +195,7 @@ def test_relogin_sends_device_header(db, fake_login, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 3. jar 保活：只探链、不换凭证
+# 3. jar 探活：只探链、不换凭证（保留为**手动**诊断能力，不再排进定时任务）
 # ---------------------------------------------------------------------------
 
 def test_probe_does_not_exchange_credential(db, fake_login):
@@ -242,33 +234,34 @@ def test_probe_chain_error_is_not_a_dead_jar(db, fake_login, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 4. 重登退避：登录行为本身就是最强信号
+# 4. 重登退避：登录行为本身就是最强信号；且只救**已判死**的号
 # ---------------------------------------------------------------------------
 
-def test_try_jar_relogin_respects_backoff(db, monkeypatch):
+def test_run_jar_relogin_only_touches_dead_accounts_and_respects_backoff(db, monkeypatch):
     from admin.models import Account
+    from admin.platform.workbuddy.core import oneid_jar
+    from admin.platform.workbuddy.core import relogin as rel
 
-    acc = Account(platform="workbuddy", name="13800002960", uid="uid-296",
-                  auth_json="{}", status="active", cool_kind="renew_dead")
-    db.add(acc)
+    dead = Account(platform="workbuddy", name="13800002960", uid="uid-296",
+                   auth_json="{}", status="active", cool_kind="renew_dead")
+    healthy = Account(platform="workbuddy", name="13800002966", uid="uid-ok",
+                      auth_json="{}", status="active")
+    db.add_all([dead, healthy])
     db.commit()
 
     called = {"relogin": 0}
-    from admin.platform.workbuddy.core import relogin as rel
-    from admin.platform.workbuddy.core import oneid_jar
-
     monkeypatch.setattr(oneid_jar, "load",
                         lambda _db, _uid: ([{"n": "session", "v": "x", "g": "keycloak"}], 0))
     monkeypatch.setattr(rel, "relogin",
-                        lambda *a, **kw: called.__setitem__("relogin", called["relogin"] + 1) or {})
+                        lambda *a, **kw: called.__setitem__("relogin", called["relogin"] + 1)
+                        or {"applied": False, "verdict": "CHAIN-ERR"})
 
     sch._jar_relogin_state.clear()
-    first = sch._try_jar_relogin(db, acc)
-    second = sch._try_jar_relogin(db, acc)
+    sch.run_jar_relogin(db, schedule=None)
+    sch.run_jar_relogin(db, schedule=None)
 
-    assert called["relogin"] == 1, "6 小时退避失效 —— 每 4 小时一轮会把重登噪声放大到每天 6 次"
-    assert second.get("verdict") == "BACKOFF"
-    assert first.get("verdict") != "BACKOFF"
+    assert called["relogin"] == 1, (
+        "6 小时退避失效，或健康号也被拉去跑授权链（健康号探链已删除）")
     sch._jar_relogin_state.clear()
 
 
@@ -279,42 +272,7 @@ def test_backoff_label_is_not_a_failure():
 
 
 # ---------------------------------------------------------------------------
-# 5. 轮换节流：别每 4 小时把全池 RT 转一遍
-# ---------------------------------------------------------------------------
-
-def test_rotation_is_throttled(db):
-    from admin.models import Account
-
-    acc = Account(platform="workbuddy", name="13800002961", uid="uid-rot",
-                  auth_json="{}", status="active")
-    db.add(acc)
-    db.commit()
-
-    assert sch._rotation_due(db, acc) is True, "从没轮换过的号必须先刷一次"
-    sch._mark_rotation(db, acc)
-    assert sch._rotation_due(db, acc) is False, "刚轮换过就不该再动 refreshToken"
-    # 手动保活不受节流影响：用户点按钮问的是「现在还能不能续」
-    assert sch._rotation_due(db, acc, force=True) is True
-    # 时间推演：过了窗口就到期
-    assert sch._rotation_due(db, acc, now=time.time() + 13 * 3600) is True
-
-
-def test_rotation_throttle_can_be_disabled(db, monkeypatch):
-    from admin.config import settings
-    from admin.models import Account
-
-    acc = Account(platform="workbuddy", name="13800002962", uid="uid-rot2",
-                  auth_json="{}", status="active")
-    db.add(acc)
-    db.commit()
-
-    sch._mark_rotation(db, acc)
-    monkeypatch.setattr(settings, "KEEPALIVE_ROTATE_MIN_HOURS", 0)
-    assert sch._rotation_due(db, acc) is True, "0 = 关闭节流，回到每轮都轮换"
-
-
-# ---------------------------------------------------------------------------
-# 6. 时间摊开：确定性、落窗内、保间距、跨天换位
+# 5. 时间摊开：确定性、落窗内、保间距、跨天换位
 # ---------------------------------------------------------------------------
 
 def test_spread_offsets_are_deterministic_and_bounded():
@@ -355,7 +313,6 @@ def test_spread_shrinks_gap_for_large_pools():
                       min_gap_seconds=30, day="2026-12-14")
     assert len(plan) == len(uids)
     assert max(plan.values()) < 1200
-    # 落在窗口末尾（最后 5 秒）的号必须是极少数，而不是绝大多数
     tail = sum(1 for off in plan.values() if off >= 1195)
     assert tail < 50, f"{tail} 个号被钳到窗口末尾，说明间距没有自适应"
 
@@ -367,10 +324,7 @@ def test_spread_disabled_when_window_is_zero():
 
 
 def test_fnv_matches_reference_parameters():
-    """FNV-1a 32 位（与参考实现 `fnv.New32a()` 同参数）。
-
-    不是逐位对拍，而是钉住三条性质：确定性、非负 32 位、对小输入敏感。
-    """
+    """FNV-1a 32 位（与参考实现 `fnv.New32a()` 同参数）。"""
     from admin import keepalive_spread as ks
 
     assert ks.fnv1a32("") == 0x811C9DC5
@@ -380,25 +334,15 @@ def test_fnv_matches_reference_parameters():
 
 
 # ---------------------------------------------------------------------------
-# 7. 能出流量的号不能被 3 振处死（`renew_dead` 实际可达）
+# 6. 保活新口径：临期窗口 + 三态结账
 # ---------------------------------------------------------------------------
 
-class _Sess:
-    def __init__(self, *a, **kw):
-        self.closed = False
-        self.cm = type("CM", (), {"_refresh": lambda self: None})()
-
-    def updated_json(self):
-        return '{"auth": {"accessToken": "at", "refreshToken": "rt"}}'
-
-    def fetch_balance(self):
-        return {}
-
-    def fetch_account_profile(self):
-        return {}
-
-    def close(self):
-        self.closed = True
+def _credential(*, expires_in_days: float = 30.0, rt: str = "rt") -> str:
+    return json.dumps({"auth": {
+        "accessToken": "at",
+        "refreshToken": rt,
+        "expiresAt": int(time.time() + expires_in_days * 86400),
+    }})
 
 
 @pytest.fixture()
@@ -412,41 +356,89 @@ def keepalive_env(db, monkeypatch):
 
     monkeypatch.setattr(maintenance, "token_slot", slot)
     monkeypatch.setattr(maintenance, "_reason", lambda _a: None)
-    monkeypatch.setattr("admin.backend.AccountSession", lambda raw: _Sess())
     monkeypatch.setattr("admin.upstream_auth_guard.observe", lambda *a, **kw: False)
     # 摊开窗口按分钟睡：单测里必须关掉，否则一个用例要等到天亮。
-    # 摊开算法本身在 `test_spread_*` 里单独覆盖。
     monkeypatch.setattr(settings, "KEEPALIVE_SPREAD_MINUTES", 0)
     return db
 
 
-def _mk_account(db, uid, **kw):
+def _mk_account(db, uid, *, auth_json=None, **kw):
     from admin.models import Account
 
     acc = Account(platform="workbuddy", name=uid[-11:], uid=uid,
-                  auth_json='{"auth": {"accessToken": "at", "refreshToken": "rt"}}',
-                  status="active", **kw)
+                  auth_json=auth_json or _credential(), status="active", **kw)
     db.add(acc)
     db.commit()
     return acc
 
 
-def test_renew_dead_keeps_serving_account(keepalive_env, monkeypatch):
-    """refresh 死了但 AT 还能出流量 → 标 `renew_dead`，不摘出池子、不 3 振禁用。
+def _patch_refresh(monkeypatch, outcome, calls=None):
+    from admin.accounts import credential_refresh as cr
 
-    原实现里 `sess` 在异常路径恒为 None，`_access_token_alive(None)` 恒 False，
-    于是这段「保留还能出流量的号」的分支**从来没执行过**。
-    """
+    calls = calls if calls is not None else {}
+
+    def fake_refresh(_db, account, *, force=False, within_seconds=0.0, **kw):
+        calls["force"] = force
+        calls["within_seconds"] = within_seconds
+        calls["account_id"] = getattr(account, "id", 0)
+        return outcome
+
+    monkeypatch.setattr(cr, "refresh_credentials", fake_refresh)
+    return calls
+
+
+def test_scheduled_keepalive_skips_fresh_token(keepalive_env, monkeypatch):
+    """窗口外的号这一轮零上游开销地跳过（不是「探活一次」）。"""
+    from admin.accounts import credential_refresh as cr
+    from admin.models import Schedule
+
     db = keepalive_env
-    acc = _mk_account(db, "13800002963", session_dead_fails=2)
+    _mk_account(db, "13800002964")
+    outcome = cr.RefreshOutcome(verdict=cr.VERDICT_SKIPPED,
+                                auth_json=_credential())
+    calls = _patch_refresh(monkeypatch, outcome)
 
-    def boom(_db, _account, _factory):
-        raise RuntimeError("刷新 token 失败：invalid_grant: refresh token revoked")
+    schedule = Schedule(name="保活", task="keepalive_tokens", enabled=1,
+                        interval_minutes=240, platform="workbuddy")
+    db.add(schedule)
+    db.commit()
 
-    monkeypatch.setattr(sch, "_refresh_under_account_lock", boom)
-    monkeypatch.setattr(sch, "_try_jar_relogin",
-                        lambda _db, _a: {"applied": False, "verdict": "NO-JAR"})
-    monkeypatch.setattr(sch, "_access_token_alive", lambda _sess: True)
+    result = sch.run_keepalive_tokens(db, schedule=schedule)
+    assert calls["force"] is False, "排程不该强制刷新"
+    assert calls["within_seconds"] > 0, "必须带临期窗口"
+    assert result["alive"] == 1
+    outcomes = [row["outcome"] for row in result.get("accounts") or []]
+    assert "skipped_fresh" in outcomes
+
+
+def test_manual_keepalive_always_refreshes(keepalive_env, monkeypatch):
+    """面板「立即保活」不被窗口挡住：用户问的是「现在还能不能续」。"""
+    from admin.accounts import credential_refresh as cr
+
+    db = keepalive_env
+    _mk_account(db, "13800002965")
+    outcome = cr.RefreshOutcome(verdict=cr.VERDICT_ALIVE, rotated=True,
+                                auth_json=_credential())
+    calls = _patch_refresh(monkeypatch, outcome)
+
+    result = sch.run_keepalive_tokens(db, schedule=None)
+    assert calls["force"] is True
+    assert result["refreshed"] == 1
+    outcomes = [row["outcome"] for row in result.get("accounts") or []]
+    assert "rotated" in outcomes
+
+
+def test_renew_dead_keeps_serving_account(keepalive_env, monkeypatch):
+    """RT 被吊销但 AT 还能出流量 → 只标 `renew_dead`，不计数、不禁用。"""
+    from admin.accounts import credential_refresh as cr
+
+    db = keepalive_env
+    acc = _mk_account(db, "13800002963", session_dead_fails=0)
+    outcome = cr.RefreshOutcome(
+        verdict=cr.VERDICT_DEAD, auth_json=_credential(expires_in_days=20),
+        dead_kind="revoked", status=401,
+        error="刷新 token 失败：12153:refresh token failed: invalid_grant: refresh token revoked")
+    _patch_refresh(monkeypatch, outcome)
 
     sch.run_keepalive_tokens(db, schedule=None)
 
@@ -455,57 +447,64 @@ def test_renew_dead_keeps_serving_account(keepalive_env, monkeypatch):
     assert fresh.status == "active"
     assert fresh.cool_kind == "renew_dead"
     assert fresh.cool_until is None
-    assert fresh.session_dead_fails == 2, (
-        "保活清零了对话侧攒下的 401 计数 —— 号会长期留在池子里稳定出 401")
+    assert (fresh.session_dead_fails or 0) == 0, "RT 死但 AT 活不该喂计数"
 
 
-def test_keepalive_rotates_only_when_due(keepalive_env, monkeypatch):
-    """轮换节流生效时，这一轮只探活、不动 refreshToken。"""
-    from admin.models import Schedule
+def test_dead_rt_with_expired_at_counts_toward_disable(keepalive_env, monkeypatch):
+    """AT 也已经不能用了 → 连续计数达阈值才禁用。"""
+    from admin.accounts import credential_refresh as cr
 
     db = keepalive_env
-    acc = _mk_account(db, "13800002964")
-    calls = {"refresh": 0, "probe": 0}
+    acc = _mk_account(db, "13800002967", session_dead_fails=2,
+                      auth_json=_credential(expires_in_days=-1))
+    outcome = cr.RefreshOutcome(verdict=cr.VERDICT_DEAD,
+                                auth_json=_credential(expires_in_days=-1),
+                                dead_kind="invalid_grant", status=401,
+                                error="invalid_grant: offline user session not found")
+    _patch_refresh(monkeypatch, outcome)
 
-    def fake_refresh(_db, _account, _factory):
-        calls["refresh"] += 1
-        return _Sess(), False
+    result = sch.run_keepalive_tokens(db, schedule=None)
 
-    monkeypatch.setattr(sch, "_refresh_under_account_lock", fake_refresh)
-    monkeypatch.setattr(sch, "_trusted_token_probe",
-                        lambda _sess: calls.__setitem__("probe", calls["probe"] + 1))
-
-    schedule = Schedule(name="保活", task="keepalive_tokens", enabled=1,
-                        interval_minutes=240, platform="workbuddy")
-    db.add(schedule)
-    db.commit()
-
-    result = sch.run_keepalive_tokens(db, schedule=schedule)
-    assert calls["refresh"] == 1, "第一轮没有轮换记录，必须先刷一次"
-    assert result["alive"] == 1
-
-    # 第二轮：刚刷过，同一时间窗口内不该再轮换
-    calls["refresh"] = 0
-    result = sch.run_keepalive_tokens(db, schedule=schedule)
-    assert calls["refresh"] == 0, "每 4 小时轮换一次 RT 的老行为又回来了"
-    assert calls["probe"] >= 1, "节流不等于不碰上游：必须仍然探活"
-    outcomes = [row["outcome"] for row in result.get("accounts") or []]
-    assert "probe_only" in outcomes
+    db.expire_all()
+    fresh = db.get(type(acc), acc.id)
+    assert fresh.status == "disabled"
+    assert fresh.cool_kind == "session_dead"
+    assert result["disabled"] == 1
 
 
-def test_keepalive_manual_run_always_rotates(keepalive_env, monkeypatch):
-    """面板「立即保活」不被节流挡住：用户问的是「现在还能不能续」。"""
+def test_inconclusive_never_counts(keepalive_env, monkeypatch):
+    """refresh 没有判词（网络 / 5xx / 429 / 边缘拦截）→ 只记证据，绝不喂计数。"""
+    from admin.accounts import credential_refresh as cr
+
     db = keepalive_env
-    acc = _mk_account(db, "13800002965")
-    sch._mark_rotation(db, acc)
-    calls = {"refresh": 0}
-
-    def fake_refresh(_db, _account, _factory):
-        calls["refresh"] += 1
-        return _Sess(), True
-
-    monkeypatch.setattr(sch, "_refresh_under_account_lock", fake_refresh)
-    monkeypatch.setattr(sch, "_trusted_token_probe", lambda _sess: None)
+    acc = _mk_account(db, "13800002968", session_dead_fails=1)
+    outcome = cr.RefreshOutcome(verdict=cr.VERDICT_INCONCLUSIVE,
+                                auth_json=_credential(), dead_kind="gateway401",
+                                status=401, error="401 Authorization Required openresty")
+    _patch_refresh(monkeypatch, outcome)
 
     sch.run_keepalive_tokens(db, schedule=None)
-    assert calls["refresh"] == 1
+
+    db.expire_all()
+    fresh = db.get(type(acc), acc.id)
+    assert fresh.status == "active"
+    assert (fresh.session_dead_fails or 0) == 1, "inconclusive 被喂了计数"
+    assert fresh.cool_kind != "session_dead"
+
+
+def test_success_clears_session_dead_counter(keepalive_env, monkeypatch):
+    """任意成功都是「session 未死」的强证据 → 清零计数（防误杀）。"""
+    from admin.accounts import credential_refresh as cr
+
+    db = keepalive_env
+    acc = _mk_account(db, "13800002969", session_dead_fails=2)
+    outcome = cr.RefreshOutcome(verdict=cr.VERDICT_ALIVE, rotated=True,
+                                auth_json=_credential())
+    _patch_refresh(monkeypatch, outcome)
+
+    sch.run_keepalive_tokens(db, schedule=None)
+
+    db.expire_all()
+    fresh = db.get(type(acc), acc.id)
+    assert (fresh.session_dead_fails or 0) == 0
+    assert fresh.status == "active"

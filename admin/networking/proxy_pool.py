@@ -91,7 +91,7 @@ def expand(url: str) -> str:
     只有真正要发请求时才解密 —— 这样密钥不参与列表查询、日志、
     导出备份这些路径。
     """
-    from admin.access import secret_box
+    from admin import secret_box
 
     text = secret_box.resolve(url)
     if not text:
@@ -172,7 +172,7 @@ def mark_blocked(db: Session, endpoint_id: int | None, reason: str = "",
         row.blocked_until = datetime.utcnow() + timedelta(seconds=max(60, seconds))
         # 脱敏后再落库：上游的错误体里经常原样回显请求 URL（含账密），
         # 直接写进 last_error 就等于把代理凭据存了一份明文。
-        from admin.access import secret_box
+        from admin import secret_box
 
         row.last_error = secret_box.scrub(reason or "blocked")[:255]
         db.commit()

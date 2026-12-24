@@ -89,6 +89,8 @@ export interface AccountItem {
   bound_key_name?: string
   balance_total: number
   balance_remain: number
+  /** 账号标签（企业版 / 个人版…）。后端已清洗，脏数据降级成空数组。 */
+  tags?: string[]
   last_sync_at: string | null
   last_used_at: string | null
   created_at: string | null
@@ -260,7 +262,13 @@ export function runAccountTask(
 
 export function patchAccount(
   id: number,
-  body: { name?: string; status?: 'active' | 'disabled'; max_in_flight?: number | null },
+  body: {
+    name?: string
+    status?: 'active' | 'disabled'
+    max_in_flight?: number | null
+    /** 标签数组；传 [] 即清空。后端会清洗（去元字符 / 限长 / 限 8 个）。 */
+    tags?: string[]
+  },
 ): Promise<{ id: number; ok: boolean }> {
   return http('PATCH', '/api/accounts/' + id, { body })
 }
@@ -270,10 +278,13 @@ export function deleteAccount(id: number): Promise<{ id: number; ok: boolean }> 
 }
 
 export function bulkAccounts(
-  action: 'enable' | 'disable' | 'delete' | 'refresh' | 'check',
+  action: 'enable' | 'disable' | 'delete' | 'refresh' | 'check' | 'tag' | 'untag',
   ids: number[],
+  tag?: string | string[],
 ): Promise<BulkResult> {
-  return http<BulkResult>('POST', '/api/accounts/bulk', { body: { action, ids } })
+  return http<BulkResult>('POST', '/api/accounts/bulk', {
+    body: tag === undefined ? { action, ids } : { action, ids, tag },
+  })
 }
 
 /** 整池刷新：job 键带平台，重复提交会返回 reused 的同一份快照。 */
@@ -563,9 +574,13 @@ export interface AccountRow extends Record<string, unknown> {
   status: string
   balanceRemain: number
   balanceTotal: number
+  /** 总量是否可信。false = 上游没有额度上限，只显示剩余、不画进度条。 */
+  balanceTotalKnown: boolean
   balancePct: number
   balanceTone: AccountTone
   balanceTitle: string
+  /** 账号标签（企业版 / 个人版…）。 */
+  tags: string[]
   expireAt: number | null
   expireText: string
   expireTone: 'neutral' | 'warn' | 'danger'
@@ -605,8 +620,18 @@ export function toAccountRows(
   return (items || []).map((item) => {
     const status = accountStatusMeta(item, translate)
     const remain = Number(item.balance_remain) || 0
-    const total = Math.max(Number(item.balance_total) || 0, remain)
-    const pct = total > 0 ? clampPct((remain / total) * 100) : 0
+    const rawTotal = Number(item.balance_total) || 0
+    // 「总量」只在**真的大于剩余**时才有意义。
+    //
+    // 很多平台的上游只给「当前余额」、没有额度上限，后端于是把
+    // balance_total 写成与 balance_remain 同一个数（qwenwork 的三池余额之和、
+    // raccoon / loomy / xingchi / wps_lingxi 等）。以前这里用
+    // `Math.max(total, remain)` 把它抬平，于是列表显示成「1,988 / 1,988」、
+    // 进度条恒满 —— 看着像「一点没消耗」，实际是分母根本不存在。
+    // 现在：total <= remain 一律当「未知」，只显示剩余、不画进度条。
+    const totalKnown = rawTotal > remain
+    const total = totalKnown ? rawTotal : 0
+    const pct = totalKnown ? clampPct((remain / total) * 100) : 0
     const expireAt = item.credits_soonest_expire_at ?? null
     const used = usage?.get(item.id)
     const tokenText =
@@ -632,11 +657,16 @@ export function toAccountRows(
       status: String(item.status || ''),
       balanceRemain: remain,
       balanceTotal: total,
+      /** 总量是否可信（上游没有额度上限的平台为 false：只显示剩余）。 */
+      balanceTotalKnown: totalKnown,
       balancePct: pct,
       // 只有「余额紧张」才着色；健康余额与已禁用账号都用中性灰（第 1 轮审查 P1-2：Meter 不用品牌色装饰）。
       balanceTone:
         status.key === 'disabled' ? 'neutral' : pct < 5 ? 'danger' : pct < 20 ? 'warn' : 'neutral',
-      balanceTitle: fmtInt(remain) + ' / ' + fmtInt(total),
+      balanceTitle: totalKnown
+        ? fmtInt(remain) + ' / ' + fmtInt(total)
+        : tr('page.accounts.balanceNoTotal', { remain: fmtInt(remain) }),
+      tags: Array.isArray(item.tags) ? item.tags.map((tag) => String(tag || '')).filter(Boolean) : [],
       expireAt,
       expireText: expireAt ? fmtExpiry(expireAt) : '—',
       expireTone: expiryTone(expireAt),
@@ -698,7 +728,9 @@ export function filterAccountRows(rows: AccountRow[], filters: AccountFilters = 
     if (status === 'cooling' && row.statusKey !== 'cooling' && row.statusKey !== 'degraded') return false
     if (status === 'breaker' && row.statusKey !== 'breaker') return false
     if (keyword) {
-      const haystack = [row.name, row.uid, row.domain, row.boundKeyName].join('\n').toLowerCase()
+      const haystack = [row.name, row.uid, row.domain, row.boundKeyName, ...(row.tags || [])]
+        .join('\n')
+        .toLowerCase()
       if (!haystack.includes(keyword)) return false
     }
     if (min !== null && Number.isFinite(min) && row.balanceRemain < min) return false

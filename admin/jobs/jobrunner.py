@@ -42,7 +42,7 @@ def _lifecycle():
     admin.env_guard（读配置）。放到调用点既避免导入顺序敏感，也让测试可以
     只替换单例状态。
     """
-    from admin.runtime.lifecycle import get_lifecycle
+    from admin.lifecycle import get_lifecycle
 
     return get_lifecycle()
 

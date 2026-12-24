@@ -31,15 +31,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from admin.media import agent as agent_meta
-from admin.observability import request_metrics
-from admin.networking import upstream_http
-from admin.media import video_merge
+from admin import agent as agent_meta
+from admin import request_metrics, upstream_http, video_merge
 from admin.config import settings
 from admin.db import SessionLocal
 from admin.models import Account, AgentAsset, ModelConfig, UsageLog
-from admin.routing.pool import POOL
-from admin.routing.request_scheduling import pool_budget, release_connection
+from admin.pool import POOL
+from admin.request_scheduling import pool_budget, release_connection
 
 _logger = logging.getLogger(__name__)
 
@@ -204,6 +202,8 @@ def data_dir() -> Path:
     """
     override = (os.getenv('WB_AGENT_ASSET_DIR') or '').strip()
     base = Path(override) if override else (
+        # 本模块已迁进 `admin/media/`：资产仍在 `admin/data/`，所以取 admin 包根
+        # （`parents[1]`），不是模块自己的目录。
         Path(__file__).resolve().parents[1] / 'data' / 'agent_assets')
     base.mkdir(parents=True, exist_ok=True)
     return base
@@ -369,7 +369,7 @@ def generate_image(db, *, api_key_id: int, model: str, prompt: str,
                    size: str = '', conversation_id: str = '') -> dict:
     """生成一张图片并落盘。返回含 `asset_id` 的结果字典。"""
     from admin.routers import proxy
-    from admin.access.security import get_key_row_by_id
+    from admin.security import get_key_row_by_id
 
     key = get_key_row_by_id(db, api_key_id)
     if key is None:
@@ -455,7 +455,7 @@ def submit_video(db, *, api_key_id: int, model: str, prompt: str, seconds=None,
     """向上游提交一次视频生成，返回上游任务 ID 与账号归属。"""
     from admin.routers import proxy
     from admin.routers.videos import _build_upstream_body, seconds_value, size_to_resolution
-    from admin.access.security import get_key_row_by_id
+    from admin.security import get_key_row_by_id
 
     key = get_key_row_by_id(db, api_key_id)
     if key is None:

@@ -197,7 +197,7 @@ def _upstream_active_today(account, now: datetime | None = None) -> bool | None:
     """
     from admin.config import settings
     try:
-        from admin.platform.workbuddy.core import backend
+        from admin import backend
 
         today = (now or datetime.utcnow()).date()
         start = "%s 00:00:00" % today.isoformat()
@@ -326,7 +326,7 @@ def _is_foreign_credential(account) -> bool:
     这里复用它 —— 两处各写一份，改一处漏一处就会漏掉一整批号。
     """
     try:
-        from admin.accounts.post_login import _resource_region_issue
+        from admin.post_login import _resource_region_issue
 
         return bool(_resource_region_issue(getattr(account, "auth_json", "") or ""))
     except Exception:  # noqa: BLE001 - 判不出来就当它不是国际版
@@ -358,8 +358,8 @@ def _pick_model(db) -> str | None:
 
 def _send_one(sess, model: str, prompt: str, max_tokens: int) -> dict:
     """发一条真实对话（流式，读完即断）。返回 `{ok, code, message}`。"""
-    from admin.networking import upstream_errors
-    from admin.platform.workbuddy.routers.proxy import _classify_error
+    from admin import upstream_errors
+    from admin.routers.proxy import _classify_error
 
     from admin.config import settings
 
@@ -372,7 +372,7 @@ def _send_one(sess, model: str, prompt: str, max_tokens: int) -> dict:
         "messages": [{"role": "user", "content": prompt}],
     }
     try:
-        from admin.platform.workbuddy.core import upstream_identity as identity
+        from admin import upstream_identity as identity
 
         extra = identity.identity_headers(identity.purpose_for("chat"))
         extra.update(identity.trace_headers())
@@ -419,7 +419,7 @@ def run_daily_activity(db, *, limit: int | None = None,
       · **失败不重试**：一次失败就记下原因，明天再说 —— 重试会放大机器特征。
     """
     from admin.models import Account
-    from admin.platform.workbuddy.core import backend
+    from admin import backend
     from admin.platform import registry as platform_registry
 
     if not _enabled():

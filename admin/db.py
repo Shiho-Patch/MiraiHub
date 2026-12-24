@@ -303,6 +303,9 @@ def init_db() -> bool:
         _ensure_column("accounts", "ban_kind", "VARCHAR(32)", "DEFAULT ''")
         _ensure_column("accounts", "ban_at", "DATETIME", "NULL")
         _ensure_column("accounts", "ban_reason", "VARCHAR(500)", "DEFAULT ''")
+        # 账号标签（企业版 / 个人版等）。漏了这行 = 所有读 accounts 的接口 500。
+        # 用 VARCHAR 而不是 TEXT：老 MySQL 不接受 TEXT DEFAULT。
+        _ensure_column("accounts", "tags", "VARCHAR(255)", "DEFAULT ''")
         # Older MySQL versions reject defaults on TEXT. Existing rows may be
         # NULL; schedule timing treats NULL and an empty config identically.
         _ensure_column("schedules", "timing_config", "TEXT", "NULL")
@@ -383,6 +386,11 @@ def init_db() -> bool:
         _ensure_column("accounts", "credits_expired", "INT", "DEFAULT 0")
         _ensure_column("accounts", "credits_snapshot", "TEXT", "NULL")
         _ensure_column("accounts", "credits_synced_at", "DATETIME", "NULL")
+        # dumate / qoder 的账号读写都引用 accounts.credits_expire_at
+        # （`services/accounts.py` 落库、`platform_gateway.py` 展示）。
+        # 模型里缺这一列时，这两个平台的账号列表直接 500：
+        #   AttributeError: 'Account' object has no attribute 'credits_expire_at'
+        _ensure_column("accounts", "credits_expire_at", "DATETIME", "NULL")
 
         # 迁移：api_keys 加 group_id 列（绑定模型分组；0=不限制）
         _ensure_column("api_keys", "group_id", "INT", "DEFAULT 0")

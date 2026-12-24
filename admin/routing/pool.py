@@ -43,6 +43,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+import logging
+
+_log = logging.getLogger("admin.pool")
+
 # ---------------------------------------------------------------------------
 # 轮转退避：指数 + 抖动
 # ---------------------------------------------------------------------------
@@ -127,7 +131,7 @@ async def rotate_backoff_async(n: int) -> bool:
     d = backoff_after_ms(n) / 1000.0
     if d > 0:
         if os.getenv('WORKBUDDY_ANDROID') == '1':
-            from admin.observability import request_metrics
+            from admin import request_metrics
             with request_metrics.measure('retry_backoff'):
                 await asyncio.sleep(d)
         else:
@@ -255,23 +259,56 @@ class InFlight:
     形成雪崩。在途上限把并发摊平到整个池子上。
 
     上限 <=0 表示不限：计数仍然累加（供观测），但永不拒绝。
+
+    ## 租约登记表与 TTL 兜底（2026-12-24）
+
+    `_counts` 只是「当前有几路在途」，**谁占着没有登记**。只要有一条收尾路径没调到
+    `release()`（任务被取消、生成器没关、中间件抛错、平台网关在取消后仍拿到租约），
+    这个账号就**永久判满** —— 表现为「账号明明 active 且有余额却永远选不到」，
+    只能重启。`MAX_IN_FLIGHT=3` 时泄漏三次这个号就彻底出局。
+
+    现在每次 `acquire` 记一条到期时刻，`release` 销掉最早那条，并按 TTL 限频清扫：
+    超期的租约直接回收（并发名额那边 `gateway_limits.reclaim_expired` 早就有兜底，
+    账号在途这边一直缺）。
     """
+
+    #: 租约最长持有时间（秒）。取「请求超时 × 2」与 600 的较大者：
+    #: 正常长请求（深度思考模型可静默数分钟）绝不能被误回收，
+    #: 而泄漏的租约最迟这么久之后自动归还。
+    @staticmethod
+    def _lease_ttl() -> float:
+        try:
+            from admin.config import settings
+
+            timeout = float(getattr(settings, "GATEWAY_REQUEST_TIMEOUT", 300) or 300)
+        except Exception:  # noqa: BLE001 - 读不到就按保守值
+            timeout = 300.0
+        return max(600.0, timeout * 2)
+
+    #: 清扫间隔（秒）：只在 acquire 里限频做，避免每次选号都扫一遍。
+    _SWEEP_INTERVAL = 5.0
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {}
         self._maintenance: set[str] = set()
+        #: key -> 该 key 下每条在途租约的到期时刻（monotonic）。
+        self._leases: dict[str, list[float]] = {}
+        self._last_sweep = 0.0
 
     def acquire(self, uid: str, limit: int) -> bool:
         if not uid:
             return True
         with self._lock:
+            self._sweep_locked()
             if uid in self._maintenance:
                 return False
             cur = self._counts.get(uid, 0)
             if limit > 0 and cur >= limit:
                 return False
             self._counts[uid] = cur + 1
+            self._leases.setdefault(uid, []).append(
+                time.monotonic() + self._lease_ttl())
             return True
 
     def release(self, uid: str) -> None:
@@ -284,8 +321,47 @@ class InFlight:
                 self._counts.pop(uid, None)
             else:
                 self._counts[uid] = cur - 1
-        from admin.routing.capacity_queue import notify_capacity
+            # 销掉最早那条租约：没有它的话 TTL 清扫会把已经正常释放的名额
+            # 再扣一次（把别人的在途名额扣掉）。
+            deadlines = self._leases.get(uid)
+            if deadlines:
+                deadlines.pop(0)
+                if not deadlines:
+                    self._leases.pop(uid, None)
+        from admin.capacity_queue import notify_capacity
         notify_capacity()
+
+    def reclaim_expired(self) -> int:
+        """立即清扫超期租约，返回回收的条数（观测 / 测试入口）。"""
+        with self._lock:
+            return self._sweep_locked(force=True)
+
+    def _sweep_locked(self, *, force: bool = False) -> int:
+        now = time.monotonic()
+        if not force and now - self._last_sweep < self._SWEEP_INTERVAL:
+            return 0
+        self._last_sweep = now
+        reclaimed = 0
+        for uid, deadlines in list(self._leases.items()):
+            keep = [deadline for deadline in deadlines if deadline > now]
+            expired = len(deadlines) - len(keep)
+            if expired:
+                reclaimed += expired
+                cur = self._counts.get(uid, 0)
+                new = max(0, cur - expired)
+                if new:
+                    self._counts[uid] = new
+                else:
+                    self._counts.pop(uid, None)
+                _log.warning(
+                    "回收 %s 的 %d 条超期在途租约（TTL=%.0fs）："
+                    "多半是取消/断连路径漏了 release()，该账号此前会被永久判满",
+                    uid, expired, self._lease_ttl())
+            if keep:
+                self._leases[uid] = keep
+            else:
+                self._leases.pop(uid, None)
+        return reclaimed
 
     def count(self, uid: str) -> int:
         with self._lock:
@@ -310,7 +386,7 @@ class InFlight:
     def release_maintenance(self, uid: str) -> None:
         with self._lock:
             self._maintenance.discard(uid)
-        from admin.routing.capacity_queue import notify_capacity
+        from admin.capacity_queue import notify_capacity
         notify_capacity()
 
     def maintenance_count(self) -> int:

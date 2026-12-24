@@ -1,5 +1,5 @@
 """Persisted manual order is shared by the dashboard and the real selector."""
-from admin.routing.pool import expiry_key
+from admin.pool import expiry_key
 
 
 def manual_priority(account):

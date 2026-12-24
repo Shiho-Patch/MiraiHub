@@ -94,7 +94,8 @@ def _probe_headers(sess, uid: str, body: dict) -> dict:
         return {}
 
 
-def probe_model_capability(auth_json: str, uid: str, model: str) -> dict:
+def probe_model_capability(auth_json: str, uid: str, model: str,
+                          account_id: int = 0) -> dict:
     """对一个账号发 1 token 的真实对话请求，判定「还能不能用模型」。
 
     返回 ``{"ok": bool, "kind": str, "code": str|None, "message": str}``。
@@ -110,6 +111,12 @@ def probe_model_capability(auth_json: str, uid: str, model: str) -> dict:
             "messages": [{"role": "user", "content": "hi"}]}
     try:
         sess = backend.AccountSession(auth_json)
+        from admin.accounts import credential_refresh
+
+        # 探测里任何一次 401 重试都会 refresh：轮换出的新 refreshToken 必须落库，
+        # 否则库里留着已被消费的旧 RT，下一次刷新必撞
+        # `invalid_grant: refresh token revoked`（整条 RT 链作废）。
+        credential_refresh.bind_persist(sess, int(account_id or 0), auth_json)
         try:
             headers = sess.get_headers(extra=_probe_headers(sess, uid, body))
             with sess.http_client(timeout=20) as client:
@@ -153,7 +160,7 @@ def probe_model_capability(auth_json: str, uid: str, model: str) -> dict:
                 "message": msg[:200], "status": status or 0}
 
 
-def probe_trusted_auth(auth_json: str) -> dict:
+def probe_trusted_auth(auth_json: str, account_id: int = 0) -> dict:
     """Check balance/profile before interpreting a model-route 401.
 
     The model list or chat route can reject a shared request shape.  Balance
@@ -167,6 +174,9 @@ def probe_trusted_auth(auth_json: str) -> dict:
     errors = []
     try:
         sess = backend.AccountSession(auth_json)
+        from admin.accounts import credential_refresh
+
+        credential_refresh.bind_persist(sess, int(account_id or 0), auth_json)
         for fn in (sess.fetch_balance, sess.fetch_account_profile):
             try:
                 value = fn()
@@ -336,7 +346,7 @@ def run_ban_recheck(db) -> dict:
             from admin import humanize as _humanize
 
             time.sleep(_humanize.human_gap(gap, floor=gap * 0.4))
-            trusted = probe_trusted_auth(acc.auth_json)
+            trusted = probe_trusted_auth(acc.auth_json, acc.id)
             if trusted["ok"] and not _require_model_probe():
                 _clear_backoff(acc.id)
                 _unban(db, acc)
@@ -350,7 +360,7 @@ def run_ban_recheck(db) -> dict:
                 if not model:
                     skipped += 1
                     continue
-                result = probe_model_capability(acc.auth_json, acc.uid or "", model)
+                result = probe_model_capability(acc.auth_json, acc.uid or "", model, acc.id)
                 if not result["ok"] and result["kind"] != "account_fault":
                     # 可信探测已证明凭证有效，模型路由的 401 / 网关错误属于不确定证据：
                     # 不判登录态死亡、不记退避，本轮跳过。
@@ -371,7 +381,7 @@ def run_ban_recheck(db) -> dict:
                 # error without an HTTP auth status); a model probe can still
                 # provide useful evidence, but transport errors never change
                 # account state.
-                result = probe_model_capability(acc.auth_json, acc.uid or "", model)
+                result = probe_model_capability(acc.auth_json, acc.uid or "", model, acc.id)
             else:
                 skipped += 1
                 continue

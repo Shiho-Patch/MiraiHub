@@ -120,6 +120,36 @@ def _xingchi_gate_isolation():
     _reset_xingchi_gates()
 
 
+@pytest.fixture(autouse=True)
+def _aggregate_scoring_isolation():
+    """关掉聚合路由的「边调用边打分」，并清掉它的进程级状态。
+
+    `admin/platform/dispatch.py` 用模块级字典记「每个 (平台, 模型) 的首字耗时 EMA」
+    与「最近失败惩罚」，让候选顺序跨请求记忆（这正是聚合模式变快的原因）。
+    但它是**进程级**的：前一个用例记下的失败/耗时会让后一个用例的候选顺序变化，
+    表现成「单跑绿、一起跑红」。断言「第一个候选是谁 / 有没有换平台」的契约用例
+    必须看到确定性的策略顺序，所以测试里一律关掉；要验证打分本身有专门的用例
+    （`tests/test_aggregate_scoring.py`）显式打开。
+    """
+    saved = os.environ.get("ADMIN_AGGREGATE_SCORING")
+    os.environ["ADMIN_AGGREGATE_SCORING"] = "0"
+    try:
+        from admin.platform import dispatch
+
+        dispatch._TTFT_EMA.clear()
+        dispatch._TTFT_N.clear()
+        dispatch._FAIL_UNTIL.clear()
+    except Exception:  # noqa: BLE001 - 平台被裁剪时不影响其它用例
+        pass
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("ADMIN_AGGREGATE_SCORING", None)
+        else:
+            os.environ["ADMIN_AGGREGATE_SCORING"] = saved
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _xingchi_runtime_switches_off():
     """默认关掉星驰的两个「运行时闸门」，让既有用例保持原来的时序。

@@ -29,6 +29,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import secrets
 import threading
@@ -41,11 +42,32 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from admin.db import get_db
-from admin.access.security import clean_display_name
+from admin.security import clean_display_name
 
 logger = logging.getLogger("admin.public_auth")
 
 router = APIRouter(prefix="/api/open", tags=["public-entry"])
+
+#: 当前公开请求的对外基址（如 https://hub.example.com）。
+#:
+#: 聚合层只把 `(mode, db, ip)` 传给适配器，但有的平台（Bohrium 官方接力）
+#: 需要生成一个用户浏览器能打开的**绝对地址**。与其给所有适配器改签名，
+#: 这里用 contextvar 把基址透出去：适配器按需读取，读不到就退化为相对路径。
+_current_base: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "public_base", default="")
+
+
+def current_base() -> str:
+    """本次公开请求的对外基址（适配器用）。"""
+    return str(_current_base.get() or "")
+
+
+def _set_base(base: str) -> None:
+    try:
+        _current_base.set(str(base or ""))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 SESSION_TTL = 600          # 单个登录会话 10 分钟
 #: 单 IP 并发登录会话上限。原来是 3 —— 一群朋友连同一个 WiFi（同一个出口 IP）
@@ -123,7 +145,7 @@ def _client_ip(request: Request) -> str:
     429），会话 IP 绑定也失真。
     """
     try:
-        from admin.access.ratelimit import client_ip_from_request
+        from admin.ratelimit import client_ip_from_request
 
         return client_ip_from_request(request)
     except Exception:  # noqa: BLE001 - 取不到就按 unknown，fail-closed
@@ -183,7 +205,7 @@ def drop_session(sid: str) -> None:
 # ---------------------------------------------------------------------------
 class _Adapter:
     __slots__ = ("spec", "begin", "poll", "cancel", "sms_send", "sms_verify",
-                 "select", "submit")
+                 "select", "submit", "captcha_config")
 
     def __init__(self, mod):
         self.spec = getattr(mod, "spec", {})
@@ -195,6 +217,9 @@ class _Adapter:
         self.select: Callable = getattr(mod, "select", None)
         #: 「扫码后把回调地址贴回来」的平台（Marvis）专用；其余平台没有这个方法。
         self.submit: Callable = getattr(mod, "submit", None)
+        #: 发码前要先过前端人机验证的平台（科搭用阿里 Captcha4）。
+        #: 声明了它，`sms_send` 就必须接受额外的 `captcha` 参数。
+        self.captcha_config: Callable = getattr(mod, "captcha_config", None)
 
 
 def _load_adapters() -> dict[str, _Adapter]:
@@ -229,12 +254,47 @@ def _load_adapters() -> dict[str, _Adapter]:
 
 
 #: 公开入口支持（且免客户端）的平台顺序 = 展示顺序。
-from admin.platform.loader import BUILTIN
+_ADAPTER_NAMES = ("workbuddy", "loomy", "krowork", "qoder",
+                  "raccoon", "minimax", "marvis", "codar", "bohrium")
 
-_ADAPTER_NAMES = tuple(package.rsplit(".", 1)[1] for package in BUILTIN)
-_ADAPTERS = _load_adapters()
-DEFAULT_PLATFORM_FLAGS = dict.fromkeys(_ADAPTERS, True)
 
+#: 适配器**懒加载**（第一次真的要用公开入口时才 import 各平台的 public_auth）。
+#:
+#: 以前这里是模块级的 `_ADAPTERS = _load_adapters()`，而 `admin/server.py` 是
+#: 模块级 `from admin.public_auth import router` —— 于是**服务一启动就 import 9 个
+#: 平台的 public_auth 模块**，完全不看「这个平台是否被禁用 / 目录是否还在」。
+#: 后果有二：
+#:   1. 被禁用的平台代码照样在启动期执行（隔离性失效）；
+#:   2. 任何一个平台的 public_auth 导入期变慢或抛错，都会拖慢/影响整个服务启动。
+#: 现在改成按需加载 + 一次性格缓存，失败的平台只是它自己不出现在公开页。
+_ADAPTERS_CACHE: dict[str, _Adapter] | None = None
+_ADAPTERS_LOCK = threading.Lock()
+
+
+def _adapters() -> dict[str, _Adapter]:
+    """取（并缓存）全部可用适配器。首次调用时才真正 import 各平台模块。"""
+    global _ADAPTERS_CACHE
+    cached = _ADAPTERS_CACHE
+    if cached is not None:
+        return cached
+    with _ADAPTERS_LOCK:
+        if _ADAPTERS_CACHE is None:
+            _ADAPTERS_CACHE = _load_adapters()
+        return _ADAPTERS_CACHE
+
+#: 平台清单：workbuddy 是既有 /join 流（前端直连旧端点），永远排第一。
+WORKBUDDY_SPEC = {"id": "workbuddy", "label": "WorkBuddy", "modes": ["sms"],
+                  "order": 10, "legacy": True}
+
+#: 每平台默认开放（管理页可单独关掉某一个）
+DEFAULT_PLATFORM_FLAGS = {"workbuddy": True, "loomy": True, "krowork": True,
+                          "qoder": True, "raccoon": True, "minimax": True,
+                          "marvis": True, "codar": True, "bohrium": True}
+
+
+# ---------------------------------------------------------------------------
+# 入口配置（管理页可调）：平台开关 + 访问链接时效，存 SystemSetting
+# ---------------------------------------------------------------------------
 CONFIG_KEY = "public_entry_config"
 TTL_MIN, TTL_MAX = 600, 604800  # 10 分钟 ~ 7 天
 
@@ -333,18 +393,26 @@ def _platform_list(db: Session | None = None) -> list[dict]:
     cfg = _load_config(db) if db is not None else {"platforms": {}}
     flags = cfg.get("platforms") or {}
     items = []
-    for pid, ad in sorted(_ADAPTERS.items(),
+    for pid, ad in sorted(_adapters().items(),
                           key=lambda kv: int(kv[1].spec.get("order") or 99)):
         if not flags.get(pid, True):
             continue
-        items.append({"id": pid, "label": str(ad.spec.get("label") or pid),
-                      "modes": list(ad.spec.get("modes") or []),
-                      "order": int(ad.spec.get("order") or 99)})
+        item = {"id": pid, "label": str(ad.spec.get("label") or pid),
+                "modes": list(ad.spec.get("modes") or []),
+                "order": int(ad.spec.get("order") or 99)}
+        # 要在页面里内嵌人机验证的平台，把渲染参数一起给出去：
+        # 少一次往返，也免得前端把 captchaId 写死。
+        if ad.captcha_config is not None:
+            try:
+                item["captcha"] = ad.captcha_config()
+            except Exception:  # noqa: BLE001 - 配置坏了不该让整页 500
+                pass
+        items.append(item)
     return items
 
 
 def _adapter_of(platform: str) -> _Adapter:
-    ad = _ADAPTERS.get(platform)
+    ad = _adapters().get(platform)
     if ad is None:
         # 404 而不是 400：不暴露「平台存在但未开放」这类信息
         raise HTTPException(status_code=404, detail="页面不存在")
@@ -401,6 +469,12 @@ class BeginIn(BaseModel):
 class SmsSendIn(BaseModel):
     mobile: str = ""
     country: str = "86"
+    #: 人机验证四元组（阿里 Captcha4）。只有平台声明了 `captcha_config` 才用得上，
+    #: 其它平台传了也会被忽略 —— 前端按 `/platforms` 里的 `captcha` 决定要不要弹。
+    lot_number: str = ""
+    captcha_output: str = ""
+    pass_token: str = ""
+    gen_time: str = ""
 
 
 class SmsVerifyIn(BaseModel):
@@ -453,6 +527,9 @@ def open_begin(platform: str, body: BeginIn, request: Request,
     if mode not in (ad.spec.get("modes") or []):
         raise _fail_plain(404)
     try:
+        # 有的平台（Bohrium 官方接力）要用「用户浏览器能打开的绝对地址」，
+        # 适配器通过 `current_base()` 读它，读不到就退化为相对路径。
+        _set_base(str(request.base_url))
         result = ad.begin(mode, db, ip)
     except HTTPException:
         raise
@@ -556,8 +633,17 @@ def open_sms_send(platform: str, body: SmsSendIn, request: Request,
     mobile = str(body.mobile or "").strip()
     if not mobile.isdigit() or not 5 <= len(mobile) <= 15:
         raise _fail_plain(400)
+    captcha = {"lot_number": str(body.lot_number or ""),
+               "captcha_output": str(body.captcha_output or ""),
+               "pass_token": str(body.pass_token or ""),
+               "gen_time": str(body.gen_time or "")}
     try:
-        result = ad.sms_send(mobile, str(body.country or "86"), db, ip)
+        if ad.captcha_config is not None:
+            # 要人机验证的平台：四元组与手机号一起交给平台
+            result = ad.sms_send(mobile, str(body.country or "86"), db, ip,
+                                 captcha=captcha)
+        else:
+            result = ad.sms_send(mobile, str(body.country or "86"), db, ip)
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001
@@ -647,7 +733,7 @@ def _admin_guard(request: Request,
     于是带 `X-Admin-Token` 的请求永远 401（控制台走 Cookie 没事，脚本/CLI
     全被挡）。参数必须显式声明在这个函数上，由 FastAPI 注入后再透传。
     """
-    from admin.access.security import require_admin
+    from admin.security import require_admin
 
     require_admin(request, x_admin_token=x_admin_token)
 
@@ -658,7 +744,7 @@ def open_admin_config(request: Request, db: Session = Depends(get_db),
     cfg = _load_config(db)
     plats = []
     base = []
-    for pid, ad in sorted(_ADAPTERS.items(),
+    for pid, ad in sorted(_adapters().items(),
                           key=lambda kv: int(kv[1].spec.get("order") or 99)):
         base.append({"id": pid, "label": str(ad.spec.get("label") or pid),
                      "modes": list(ad.spec.get("modes") or []),
@@ -676,7 +762,7 @@ def open_admin_config_save(body: PlatformFlagIn, request: Request,
                            db: Session = Depends(get_db),
                            _guard: None = Depends(_admin_guard)):
     cfg = _load_config(db)
-    known = {"workbuddy"} | set(_ADAPTERS.keys())
+    known = {"workbuddy"} | set(_adapters().keys())
     for pid, enabled in (body.platforms or {}).items():
         if str(pid) in known:
             cfg["platforms"][str(pid)] = bool(enabled)
@@ -746,7 +832,7 @@ def open_admin_tickets(request: Request, db: Session = Depends(get_db),
 
     from admin.models import JoinTicket
 
-    from admin.access import join_gate as _jg
+    from admin import join_gate as _jg
 
     epoch = _jg.epoch(db)
     now = _time.time()
@@ -764,4 +850,3 @@ def open_admin_tickets(request: Request, db: Session = Depends(get_db),
                           0, int((r.expires_at - datetime.utcnow()).total_seconds()))})
     return {"ok": True, "open": _jg.is_open(db), "epoch": epoch,
             "count": len(items), "tickets": items[:50]}
-

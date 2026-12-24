@@ -116,6 +116,11 @@ function renderAccount(row: TableRow): VNodeChild {
       accountId: item.id, inflight: item.inflight, inflightLimit: item.inflightLimit,
     }))
   }
+  // 标签（企业版 / 个人版…）：与名称同处主行，chip 用中性色 —— 标签是分类信息，
+  // 不是状态，不该抢状态列的语义色。
+  for (const tag of item.tags || []) {
+    main.push(h('span', { class: 'acc-cell__tag', title: tag }, tag))
+  }
   // 已禁用：名称与副行整体降为 muted 灰（10-visual-refresh §5 账号表）
   return h('div', { class: ['acc-cell', item.statusKey === 'disabled' ? 'is-disabled' : ''] }, [
     h('div', { class: 'acc-cell__main' }, main),
@@ -132,17 +137,24 @@ function renderStatus(row: TableRow): VNodeChild {
 
 function renderBalance(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  const text = [
+    h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, fmtInt(item.balanceRemain)),
+  ]
+  // 总量不可信（上游只给当前余额）时**不画分母**：显示成「1,988 / 1,988」会让人
+  // 以为一点没消耗，实际是分母根本不存在。同理不画进度条（恒满没有信息量）。
+  if (item.balanceTotalKnown) {
+    text.push(h('span', { class: 'acc-balance__total' }, ' / ' + fmtInt(item.balanceTotal)))
+  }
   return h(TitleTip, { content: String((item.balanceTitle) ?? '') }, { default: () => h('div', { class: 'acc-balance' }, [
-    h('span', { class: 'acc-balance__text tnum' }, [
-      h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, fmtInt(item.balanceRemain)),
-      h('span', { class: 'acc-balance__total' }, ' / ' + fmtInt(item.balanceTotal)),
-    ]),
-    h(Meter, {
-      value: item.balancePct,
-      tone: item.balanceTone,
-      height: 4,
-      ariaLabel: t('page.accounts.balanceAria', { name: item.name }),
-    }),
+    h('span', { class: 'acc-balance__text tnum' }, text),
+    item.balanceTotalKnown
+      ? h(Meter, {
+          value: item.balancePct,
+          tone: item.balanceTone,
+          height: 4,
+          ariaLabel: t('page.accounts.balanceAria', { name: item.name }),
+        })
+      : null,
   ]) })
 }
 
@@ -750,5 +762,20 @@ defineExpose({ clearSelection })
   background: color-mix(in srgb, var(--brand) 8%, var(--surface-2));
 }
 
+/* 账号标签：中性 chip，分类信息不抢状态列的语义色；超长省略，鼠标悬停看全。 */
+.acc-table :deep(.acc-cell__tag) {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-chip);
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  line-height: 18px;
+}
 
 </style>

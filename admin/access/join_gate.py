@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
-from admin.runtime import env_guard
+from admin import env_guard
 from admin.config import settings
 from admin.models import JoinInvite, JoinTicket, SystemSetting
 
