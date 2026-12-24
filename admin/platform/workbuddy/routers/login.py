@@ -599,7 +599,7 @@ def official_start(_: bool = Depends(require_admin)):
 
     with _upstream_slot("official_start"):
         try:
-            sess = wb_login.start_login()
+            sess = wb_login.start_official_login()
         except wb_login.WbLoginError as e:
             raise _fail(e, 502)
         except wb_login.httpx.RequestError:

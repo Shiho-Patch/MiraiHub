@@ -293,7 +293,8 @@ def _harden_accept_loop() -> None:
         return
 
     def _start_serving(self, protocol_factory, sock, sslcontext=None, server=None,
-                       backlog=100, ssl_handshake_timeout=None):
+                       backlog=100, ssl_handshake_timeout=None,
+                       ssl_shutdown_timeout=None):
         def loop(f=None):
             try:
                 if f is not None:
@@ -309,7 +310,8 @@ def _harden_accept_loop() -> None:
                         self._make_ssl_transport(
                             conn, protocol, sslcontext, server_side=True,
                             extra={"peername": addr}, server=server,
-                            ssl_handshake_timeout=ssl_handshake_timeout)
+                            ssl_handshake_timeout=ssl_handshake_timeout,
+                            ssl_shutdown_timeout=ssl_shutdown_timeout)
                     else:
                         self._make_socket_transport(
                             conn, protocol, extra={"peername": addr}, server=server)
