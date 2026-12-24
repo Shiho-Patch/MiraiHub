@@ -29,6 +29,17 @@ from . import endpoints
 logger = logging.getLogger("admin.platform.marvis.client")
 DEFAULT_TIMEOUT = 30.0
 
+#: 2026-12-25：main-auto 槽位显式固定到 DeepSeek 后端。
+#:
+#: 上游的 `main-auto` 是自动路由：普通对话会被派到
+#: `qwen-finetune-Dpo-router-1112`，只有工具/复杂意图才走
+#: `deepseek-v4.1-flash-router`。但 MiraiHub 把 `main-auto` 作为
+#: DeepSeek V4.1 Flash 暴露给客户端，普通对话落到 Qwen 后端属于模型错配。
+#: 这里在发送前把 `main-auto` 显式固定到 DeepSeek 后端，避免被自动路由到 Qwen。
+#: 可用环境变量覆盖为其它后端；设为空字符串可恢复上游自动路由。
+MAIN_AUTO_UPSTREAM_MODEL = os.environ.get(
+    "MARVIS_MAIN_AUTO_UPSTREAM_MODEL", "deepseek-v4.1-flash-router").strip()
+
 #: 进程级共享 opener 的惰性缓存（见 `_opener()`）。
 _OPENER = None
 #: 不跟随重定向的 opener 缓存（换登录态那次请求专用，见 `_no_redirect_opener()`）。
@@ -438,6 +449,13 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
     """
     acct = _acct(credential)
     url = endpoints.chat_url(realm)
+    # 2026-12-25：main-auto 固定显式 DeepSeek 后端，避免上游自动路由落到 qwen。
+    # 只改本次请求的 body 副本；调用方 body 仍用于选号/记账/回显。
+    if (MAIN_AUTO_UPSTREAM_MODEL
+            and str(body.get("model") or "") == "main-auto"):
+        body = dict(body)
+        body["model"] = MAIN_AUTO_UPSTREAM_MODEL
+        raw_body = None
     data = (raw_body if raw_body is not None
             else json.dumps(body, ensure_ascii=False).encode())
     req = urllib.request.Request(url, data=data, method="POST")

@@ -3677,6 +3677,10 @@ async def chat_completions(request: Request):
                     account.id,
                     "流内错误" if state.get("error") else "提前 EOF")
                 yield _terminal_frame(billed_model)
+            elif not state.get("done"):
+                # 2026-12-25：上游只给了 finish_reason、没给 data: [DONE] 时补一帧；
+                # 部分 OpenAI 兼容客户端依赖 [DONE] 判定流正常结束。
+                yield b"data: [DONE]\n\n"
         except Exception as exc:  # noqa: BLE001
             # 上游读超时 / 连接被重置。`_iter_upstream` 抛的是 urllib / socket 的
             # 原始异常（`open_chat_stream()` 早就返回了 resp，之后的读不再包装）。

@@ -105,7 +105,10 @@ class NoResignOnRiskRegressionTests(unittest.TestCase):
         self.assertEqual(client._EGRESS_VAR.get(), before)
         self.assertEqual(request.full_url, CHAT_URL)
         self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(json.loads(request.data), body)
+        # 2026-12-25：main-auto 发送前显式固定到 DeepSeek 后端；调用方 body 不被改写。
+        self.assertEqual(json.loads(request.data),
+                         dict(body, model=client.MAIN_AUTO_UPSTREAM_MODEL))
+        self.assertEqual(body["model"], "main-auto")
         self.assertEqual(kwargs, {"timeout": client.STREAM_TIMEOUT})
         headers = {key.lower(): value for key, value in request.header_items()}
         ext = json.loads(headers["ual-access-marvisext"])
@@ -114,7 +117,8 @@ class NoResignOnRiskRegressionTests(unittest.TestCase):
         self.assertEqual(headers["marvis-conversation-id"], CONVERSATION_ID)
         self.assertEqual(headers["marvis-response-id"],
                          signer.call_args.kwargs["response_id"])
-        self.assertEqual(signer.call_args.kwargs["model"], "main-auto")
+        self.assertEqual(signer.call_args.kwargs["model"],
+                         client.MAIN_AUTO_UPSTREAM_MODEL)
 
     def test_direct_403_4100404_is_not_resent_or_resigned(self):
         self._assert_risk_is_not_replayed("")

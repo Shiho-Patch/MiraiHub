@@ -222,6 +222,9 @@ tests/*
 !tests/test_gateway_reliability_dispatch.py
 !tests/test_gateway_reliability_models.py
 !tests/test_upstream_auth_guard.py
+# 2026-12-25：main-auto 固定 DeepSeek 后端 + SSE 流尾 [DONE] 兜底
+!tests/test_marvis_main_auto_backend.py
+!tests/test_marvis_stream_done.py
 # 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
 !tests/test_xingchi_import.py
 # issue #196：jar 续期 / 自动重登链路缺口与可观测性
