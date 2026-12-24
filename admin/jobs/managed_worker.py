@@ -307,11 +307,16 @@ def _harden_accept_loop() -> None:
                         return
                     protocol = protocol_factory()
                     if sslcontext is not None:
+                        # `ssl_shutdown_timeout` 是 3.11 才加进
+                        # `_make_ssl_transport` 的：3.10 传了会 TypeError。所以只在
+                        # 上游真给了值（3.11+ 的 `Server._start_serving` 才会传）时才带上，
+                        # 3.10 保持原样，两代都能起 TLS。
+                        ssl_kwargs = {"ssl_handshake_timeout": ssl_handshake_timeout}
+                        if ssl_shutdown_timeout is not None:
+                            ssl_kwargs["ssl_shutdown_timeout"] = ssl_shutdown_timeout
                         self._make_ssl_transport(
                             conn, protocol, sslcontext, server_side=True,
-                            extra={"peername": addr}, server=server,
-                            ssl_handshake_timeout=ssl_handshake_timeout,
-                            ssl_shutdown_timeout=ssl_shutdown_timeout)
+                            extra={"peername": addr}, server=server, **ssl_kwargs)
                     else:
                         self._make_socket_transport(
                             conn, protocol, extra={"peername": addr}, server=server)
