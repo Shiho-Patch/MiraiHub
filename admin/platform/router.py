@@ -121,20 +121,19 @@ def platform_icon(platform_id: str):
     加一个平台就要在前端映射表里补一行 —— 和「加平台要改 `server.py`」
     是同一类问题：**声明散落在两个仓库层，删平台时总有一处忘了删**。
 
-    现在约定：平台包里放 `icon.png`（正方形，建议 ≥128），这个接口按
-    `admin/platform/<包名>/icon.png` 直接回文件。前端只有「**显式映射优先、
-    没有映射就回落到本接口**」一条规则：想精修设计就留在映射表里，
+    现在约定：平台包里放 `icon.png`（正方形，建议 ≥128），这个接口把
+    **该包目录下**的 `icon.png` / `icon.svg` 直接回文件（目录由
+    `mount.package_dir()` 问 importlib 拿，不自己拼）。前端只有一条规则：
+    **显式映射优先、没有映射就回落到本接口** —— 想精修设计就留在映射表里，
     否则平台自带就行。
 
     不校验管理员身份：`<img src>` 请求同源带 Cookie，但图标本身不含敏感
     信息，公开反而好缓存（前端 `/admin/v2/logos/*` 那批也是公开的）。
     """
-    import pathlib
-
     from starlette.responses import FileResponse
 
     from admin.platform.loader import load_platforms
-    from admin.platform.mount import package_of
+    from admin.platform.mount import package_dir, package_of
 
     load_platforms()
     spec = registry.get(platform_id)
@@ -143,18 +142,45 @@ def platform_icon(platform_id: str):
     package = package_of(spec)
     if not package:
         raise HTTPException(404, detail="该平台没有目录（无自带图标）")
-    import admin.platform as _pkg
-
-    root = pathlib.Path(*_pkg.__path__) / package.rsplit(".", 1)[-1]
+    # 目录只能问 importlib：`admin.platform` 是多目录包（内置目录 + plugins/），
+    # 早先 `pathlib.Path(*_pkg.__path__)` 只留下最后一段 `plugins/`，于是
+    # 内置平台的 icon.png 一律 404（见 mount.package_dir 的注释）。
+    root = package_dir(package)
+    if root is None:
+        raise HTTPException(404, detail="该平台没有目录（无自带图标）")
     for name in ("icon.png", "icon.svg"):
         candidate = root / name
         if candidate.is_file():
             return FileResponse(
                 str(candidate),
-                media_type="image/svg+xml" if name.endswith(".svg")
-                else "image/png",
+                media_type=_icon_media_type(candidate),
                 headers={"Cache-Control": "public, max-age=86400"})
     raise HTTPException(404, detail="该平台没有 icon.png")
+
+
+def _icon_media_type(path) -> str:
+    """按**文件头**判图标类型，不信后缀。
+
+    踩过的坑：`admin/platform/qwenwork/icon.png` 实际是 JPEG（`FF D8 FF E0`
+    JFIF）。服务端带 `X-Content-Type-Options: nosniff`，按 `image/png` 发
+    一张 JPEG 全靠浏览器自己嗅探，换个客户端就渲染不出来。
+    """
+    try:
+        head = path.open("rb").read(12)
+    except OSError:
+        head = b""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    text = head.lstrip()[:5].lower()
+    if text.startswith(b"<svg") or text.startswith(b"<?xml"):
+        return "image/svg+xml"
+    return "application/octet-stream"
 
 
 @router.get("/{platform_id}/overview")

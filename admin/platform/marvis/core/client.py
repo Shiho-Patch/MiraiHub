@@ -541,7 +541,38 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
             pass
         finally:
             exc.close()
+        # ------------------------------------------------------------------
+        # 4100404 设备风控：**同号、同出口、同 body，只换设备串重打一次**
+        # ------------------------------------------------------------------
+        #
+        # 2026-12-25 实测：设备串是消耗品 —— 同一枚前 2 条 200、第 3 条起固定
+        # `403 {"code":4100404}`。所以「请求被风控」绝大多数时候不是账号坏了、
+        # 也不是提示词命中，而是**这一枚设备串已经用光了**。
+        #
+        # 这里只做一件事：换一枚新设备串，重签 uskey，重发同一条请求。
+        #   · **不换号**（换号 = 同源短时重放，风控最敏感的形状，见 gateway PR #67）
+        #   · **不换 body**（内容风控是另一类，4100406 会被归成 content_block）
+        #   · **只重试一次**（`_qimei_retry` 与 503 那条共用，撞第二次就认）
+        # 只在「每请求换设备串」模式下自动换新串重打；回滚到账号快照口径后
+        # 不能再临时签发新设备串，否则等于绕过回滚、继续污染出口指纹。
+        if exc.code == 403 and not _qimei_retry and endpoints._per_request_device():
+            if _classify(exc.code, payload) == "risk_control":
+                logger.info("Marvis 4100404：换设备串后同号重打一次 | acc=%s",
+                            account_id)
+                with endpoints.force_fresh_device():
+                    return _open_chat_stream_direct(
+                        credential, realm, body, account_id=account_id,
+                        _qimei_retry=True, raw_body=raw_body)
         if exc.code == 503 and not _qimei_retry:
+            # 每请求换设备串的模式下，「换掉账号绑定的那一枚」没有意义
+            # （请求根本没用它），只会白拿一次状态锁 + 写盘。直接换一枚新串重打。
+            if endpoints._per_request_device():
+                logger.info("Marvis 503：每请求设备串模式，直接重打一次 | acc=%s",
+                            account_id)
+                with endpoints.force_fresh_device():
+                    return _open_chat_stream_direct(
+                        credential, realm, body, account_id=account_id,
+                        _qimei_retry=True, raw_body=raw_body)
             try:
                 from . import qimei_assign, uskey
 

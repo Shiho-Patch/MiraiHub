@@ -698,8 +698,19 @@ async def _solo_chat(request, db, key, payload, realm, model, messages,
                                          tools=payload.get("tools") or None,
                                          timeout=_timeout())
         except Exception as exc:  # noqa: BLE001
-            trae_pool.note_failure(db, account, exc, model=model)
-            raise GatewayError(502, "SOLO 通道调用失败：%s" % str(exc)[:200],
+            outcome = trae_pool.note_failure(db, account, exc, model=model)
+            text = str(exc)[:400]
+            # 4011 `access_rejected [U002]` 是**端点级拒绝**：账号没坏，
+            # SOLO 端点对该号关闭。回退到 agent-v3 已经在 core/solo.py 里做过，
+            # 这里走到说明连 v3 也不通 —— 把两段原因一起给出去，并说明这不是
+            # 账号风控，免得运维照着「去换号」处理错方向。
+            if client.is_access_rejected(0, text):
+                text = ("%s｜上游对该账号关闭了 SOLO 端点（4011 access_rejected），"
+                        "agent-v3 回退也未成功；账号凭据与余额未受影响" % text)
+            logger.warning("SOLO 通道失败 account=%s kind=%s fallback=%s err=%s",
+                           account.id, outcome.get("kind"),
+                           outcome.get("fallback"), text)
+            raise GatewayError(502, "SOLO 通道调用失败：%s" % text,
                                kind="upstream_error") from exc
 
     # P1：建连 + 等响应头是同步 urllib（超时 600s），不能占着事件循环。

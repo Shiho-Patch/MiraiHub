@@ -134,7 +134,6 @@ def _warn_unregistered() -> None:
         import admin.platform as _pkg
     except Exception:  # noqa: BLE001 - 探测失败不影响装配
         return
-    root = pathlib.Path(*_pkg.__path__)
     registered = {name.rsplit(".", 1)[-1] for name in BUILTIN}
     try:
         from admin.platform import plugin as _plugin
@@ -142,24 +141,32 @@ def _warn_unregistered() -> None:
         registered |= set(_plugin.installed_ids())
     except Exception:  # noqa: BLE001
         pass
-    try:
-        entries = list(pkgutil.iter_modules([str(root)]))
-    except Exception:  # noqa: BLE001
-        return
-    for info in entries:
-        if not info.ispkg or info.name.startswith("_") or info.name in registered:
+    # 逐个搜索目录扫：`admin.platform` 是多目录包（内置 `admin/platform/` +
+    # 插件目录 `plugins/`）。早先 `pathlib.Path(*_pkg.__path__)` 只会留下
+    # 最后一段，于是内置平台目录从来没被扫到，这条告警形同不存在。
+    for base in _pkg.__path__:
+        root = pathlib.Path(base)
+        if not root.is_dir():
             continue
-        init = root / info.name / "__init__.py"
         try:
-            text = init.read_text(encoding="utf-8", errors="replace")
+            entries = list(pkgutil.iter_modules([str(root)]))
         except Exception:  # noqa: BLE001
             continue
-        if "def install(" in text:
-            logger.warning(
-                "平台目录 admin/platform/%s 未登记在 loader.BUILTIN —— "
-                "它不会被装配（接口与账号池都不会生效）。"
-                "要启用就把 \"admin.platform.%s\" 加进 BUILTIN。",
-                info.name, info.name)
+        for info in entries:
+            if (not info.ispkg or info.name.startswith("_")
+                    or info.name in registered):
+                continue
+            init = root / info.name / "__init__.py"
+            try:
+                text = init.read_text(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                continue
+            if "def install(" in text:
+                logger.warning(
+                    "平台目录 %s 未登记在 loader.BUILTIN —— "
+                    "它不会被装配（接口与账号池都不会生效）。"
+                    "要启用就把 \"admin.platform.%s\" 加进 BUILTIN。",
+                    init.parent, info.name)
 
 
 def status() -> dict:

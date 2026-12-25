@@ -1,0 +1,31 @@
+{
+  "source": "https://yybadaccess.3g.qq.com/v3/marvis_get_config",
+  "group_id": "marvis_client_config",
+  "key": "model_show_desc",
+  "fetched_at": "2026-12-25T23:57:09+0800",
+  "display_overrides": {
+    "hy4-flash": "Hy4.1 flash（hy4-flash 槽位）"
+  },
+  "aliases": {
+    "hy4.1 flash": "hy4-flash",
+    "hy4.1-flash": "hy4-flash",
+    "deepseek v4.1 flash": "main-auto",
+    "deepseek-v4.1-flash": "main-auto",
+    "hy4 flash": "hy4-flash",
+    "hy4-flash": "hy4-flash",
+    "hy4 preview": "hy4-preview",
+    "hy4-1-flash": "hy4-flash",
+    "hy4.1-flash-external": "hy4-flash",
+    "hy4-1-flash-external": "hy4-flash",
+    "deepseek v4.1 flash external": "deepseek-v4.1-flash-external",
+    "deepseek v4 flash": "hy3-preview-agent",
+    "deepseek-v4-flash": "hy3-preview-agent"
+  },
+  "unmatched": [],
+  "upstream": {
+    "subtitle": "Hy4.1 flash、Deepseek V4.1 flash",
+    "hover_subtitle": "根据任务难度自动匹配Hy4.1 flash、Deepseek V4.1 flash",
+    "disclosure": "Hy4.1 flash、Deepseek V4.1 flash",
+    "disclosure_demo": "上班全靠Hy4.1 flash、Deepseek V4.1 flash续命，快把活端上来吧！～"
+  }
+}

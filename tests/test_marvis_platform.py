@@ -260,8 +260,12 @@ class ModelTests(unittest.TestCase):
     def test_legacy_index_maps_to_slot(self):
         """旧版把目录存成数组下标，老路由不能作废。"""
         self.assertEqual(endpoints.canonical_model_id("0"), "main-auto")
-        self.assertEqual(endpoints.canonical_model_id("4"),
-                         "hunyuan-turbos-vision")
+        # 2026-12-18 上游新增 hy4 / hy4-preview / hy4-flash 后，下标整体后移；
+        # 旧下标 4 现在对应 hy4（不是早期 8 项表里的 hunyuan-turbos-vision）。
+        self.assertEqual(endpoints.canonical_model_id("4"), "hy4")
+        self.assertEqual(
+            endpoints.canonical_model_id(str(len(endpoints.MODEL_TABLE) - 1)),
+            "hunyuan-turbos-vision")
 
     def test_slot_passes_through(self):
         self.assertEqual(endpoints.canonical_model_id("main-auto"), "main-auto")

@@ -55,6 +55,68 @@ def quota_is_fresh(account: Account) -> bool:
     return (datetime.utcnow() - synced).total_seconds() < QUOTA_TTL
 
 
+def nickname_from_client() -> dict:
+    """从**本机官方 Marvis 客户端**读当前登录账号的昵称（读不到返回空 dict）。
+
+    ## 为什么只能从客户端读（2026-12-26 实测）
+
+    上游确实有昵称，但三条路只有一条通：
+
+        · `/v3/marvis_get_user_info`  —— 响应 schema 里**就有** `nick_name` /
+          `head_img_url`（GET 200），但鉴权回 `{"ret":-107,"msg":"RC_NO_AUTH_ERR"}`：
+          `Ual-Access-Access-Token` 换成 "Marvis"、加 MarvisExt、把 token 塞进
+          签名 query 全试过，仍是 -107。它要的是客户端自己的会话，不是业务 token。
+        · `marvis_refresh_token` —— 回包 `user_info.nick_name` 字段存在，但实测
+          5 个号续签成功时该字段**恒为空串**（上游不给）。
+        · QQ / 微信开放平台 `get_user_info` —— `mv_` 开头的 token 不是 OAuth token，
+          回 `{"ret":-23,"msg":"token is invalid"}`。
+
+    所以昵称的**唯一可靠来源是客户端自己落盘的 Cookie**：
+    `%APPDATA%\\Tencent\\Marvis\\electron_data\\Network\\Cookies` 里的
+    `nickname=` 是 URL 编码的 UTF-8，`openid=` 是同一行的账号标识。
+
+    只读、不写、不改客户端任何文件；客户端没装 / 没登录 / 库被占用都返回空 dict
+    （调用方按「没有昵称」处理，绝不因此让导入失败）。
+    """
+    try:
+        import shutil
+        import sqlite3
+        import tempfile
+        import urllib.parse
+
+        appdata = os.environ.get("APPDATA") or ""
+        if not appdata:
+            return {}
+        src = os.path.join(appdata, "Tencent", "Marvis", "electron_data",
+                           "Network", "Cookies")
+        if not os.path.isfile(src):
+            return {}
+        # 客户端可能正持有这个库（WAL + 独占句柄），复制一份再读。
+        tmp = os.path.join(tempfile.gettempdir(), "miraihub-marvis-cookies.db")
+        shutil.copy2(src, tmp)
+        rows: dict[str, str] = {}
+        con = sqlite3.connect(tmp)
+        try:
+            for name, value in con.execute(
+                    "SELECT name, value FROM cookies WHERE name IN ('openid','nickname')"):
+                if name and value:
+                    rows[str(name)] = str(value)
+        finally:
+            con.close()
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        openid = rows.get("openid", "").strip()
+        nickname = urllib.parse.unquote(rows.get("nickname", "")).strip()
+        if not nickname:
+            return {}
+        return {"openid": openid, "nickname": nickname}
+    except Exception:  # noqa: BLE001 - 读客户端纯属加分项，失败就当没有
+        logger.debug("从客户端读昵称失败", exc_info=True)
+        return {}
+
+
 def snapshot_of(account: Account) -> dict:
     """上一次的额度快照（列表接口只读它，不打上游）。"""
     try:
@@ -486,7 +548,23 @@ def _upsert(db: Session, payload: dict) -> tuple[Account, bool]:
 
     realm = str(data.get("realm") or "cn")
     uid = openid
-    name = str(data.get("nickname") or "").strip() or ("Marvis " + openid[-6:])
+
+    # ----------------------------------------------------------------
+    # 昵称：优先凭证自带，其次**本机官方客户端**，最后才退兜底名
+    # ----------------------------------------------------------------
+    #
+    # 上游三条路都拿不到昵称（见 `nickname_from_client()` 的实测记录），
+    # 所以导入时如果凭证里没带，就去问一次客户端：只要这台机器上客户端
+    # 登录的正好是这个 openid，昵称就能填上。
+    nickname = str(data.get("nickname") or data.get("nick_name") or "").strip()
+    if not nickname:
+        local = nickname_from_client()
+        if local and local.get("openid") == openid:
+            nickname = local.get("nickname") or ""
+            if nickname:
+                data["nickname"] = nickname
+
+    name = nickname or _fallback_name(data, openid)
 
     account = (db.query(Account)
                .filter(Account.platform == PLATFORM, Account.uid == uid)
@@ -550,8 +628,49 @@ def record_from_payload(raw) -> dict:
     return data
 
 
+def _fallback_name(data: dict, openid: str) -> str:
+    """没有昵称时的兜底展示名：`Marvis QQ 5C3C1B` / `Marvis 微信 4X37vQ`。
+
+    号池里全是 36 位十六进制时，光看 `5C3C1B` 和 `f1466d9f-…` 两个串根本分不清
+    谁是谁。兜底名带上**登录方式**，至少能一眼区分 QQ 号和微信号 —— 昵称拿不到
+    的时候这是成本最低的可辨识度。
+
+    `login_type` 上游落库有两种写法（`"1"/"2"` 与 `"QC"/"WX"`），两种都要认：
+    只认一种的话，微信号会被标成 QQ（实测 619 就是 `WX`）。
+    """
+    raw = str(data.get("login_type") or "1").strip()
+    is_wx = raw in ("2", "WX", "wx", "Wx", "wechat", "weixin")
+    return "Marvis %s %s" % ("微信" if is_wx else "QQ", str(openid or "")[-6:])
+
+
 def import_record(db: Session, record: dict) -> tuple[Account, bool]:
     return _upsert(db, record_from_payload(record))
+
+
+def sync_nickname_from_client(db: Session) -> dict:
+    """把**本机客户端当前登录账号**的昵称写回号池（幂等，随时可跑）。
+
+    用途：已经导入的号在导入时客户端还没登录 / 换了号，昵称是空的；跑一次
+    这个就能补上。没有任何匹配就原样返回，不报错。
+    """
+    local = nickname_from_client()
+    if not local or not local.get("openid") or not local.get("nickname"):
+        return {"ok": False, "reason": "本机客户端没有可读的登录昵称", "updated": 0}
+    openid, nickname = local["openid"], local["nickname"]
+    account = (db.query(Account)
+               .filter(Account.platform == PLATFORM, Account.uid == openid)
+               .first())
+    if account is None:
+        return {"ok": False, "reason": "客户端登录的账号还不在号池里",
+                "openid": openid, "nickname": nickname, "updated": 0}
+    data = credentials_of(account)
+    data["nickname"] = nickname
+    account.auth_json = json.dumps(data, ensure_ascii=False)
+    account.name = nickname
+    db.commit()
+    logger.info("Marvis 昵称从客户端补全 acc=%s openid=%s…", account.id, openid[:10])
+    return {"ok": True, "reason": "", "updated": 1, "account_id": account.id,
+            "openid": openid, "nickname": nickname}
 
 
 def import_batch(db: Session, text: str) -> dict:

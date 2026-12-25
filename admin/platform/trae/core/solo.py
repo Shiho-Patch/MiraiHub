@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -46,6 +47,55 @@ SOLO_FUNCTION = "solo_work_lite"
 DEFAULT_DEVICE_ID = "1149420231460112"
 DEFAULT_MACHINE_ID = "d979d81c1deda7a803cb6b76be69cff63b40dd24ea60d3fabbd865607f7ee695"
 DEFAULT_APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
+
+#: 「这个账号的 `llm_utils_chat` 已被**端点级拒绝**」的记忆（uid -> 到期时间戳）。
+#:
+#: 2026-12-21 起 Trae CN 对部分账号的 `llm_utils_chat` 一律回
+#: `403 {"code":4011,"message":"access_rejected [U002]"}`，而**同账号**的
+#: `create_agent_task`（agent-v3）照常 200。判定一次就够了 —— 不记住的话，
+#: 每个请求都要先撞一次 403 再回退，白白多一个 RTT，日志也全是误报的
+#: "账号风控"。
+#:
+#: 这是**进程内记忆**：重启即丢，代价只是第一个请求多撞一次 403。
+_V3_PREFERRED: dict[str, float] = {}
+_v3_lock = threading.Lock()
+
+#: 记忆时长（秒）。参考实现取 1 小时：窗口太短会反复撞 403，太长则
+#: 上游放开后仍一直走 v3（v3 的上下文/多模态能力与 SOLO 不完全等价）。
+V3_PREFERRED_TTL = 3600.0
+
+
+def remember_v3(uid: str, ttl: float = V3_PREFERRED_TTL) -> None:
+    """记下「该账号直连 agent-v3」。"""
+    text = str(uid or "").strip()
+    if not text:
+        return
+    import time as _time
+
+    with _v3_lock:
+        _V3_PREFERRED[text] = _time.time() + float(ttl)
+
+
+def forget_v3(uid: str) -> None:
+    with _v3_lock:
+        _V3_PREFERRED.pop(str(uid or "").strip(), None)
+
+
+def prefer_v3(uid: str) -> bool:
+    """该账号是否处于「直接走 v3」窗口内。"""
+    import time as _time
+
+    text = str(uid or "").strip()
+    if not text:
+        return False
+    with _v3_lock:
+        until = _V3_PREFERRED.get(text)
+        if until is None:
+            return False
+        if until <= _time.time():
+            _V3_PREFERRED.pop(text, None)
+            return False
+        return True
 
 #: SOLO 通道要求的客户端标识（冒充 antigravity-cockpit-tools 这个壳）
 SOLO_UA = "Trae/0.1.61 antigravity-cockpit-tools"
@@ -89,7 +139,46 @@ def is_solo_model(model: str, realm: str = "") -> bool:
         return True
     if text.lower() in SOLO_ONLY:
         return True
-    return solo_hint(model, realm) is True
+    hint = solo_hint(model, realm)
+    if hint is True:
+        return True
+    if hint is False:
+        # 目录明确把这个模型放在 `chat_v3` 这类**非** solo 分组里 —— 尊重目录。
+        return False
+    # 目录里查不到（网关没装客户端 / 还没同步过 / 客户端刚上新模型）：
+    # 按模型家族前缀猜，别让新版本号白白被打回老端点吃 4023。
+    return looks_like_solo_family(text)
+
+
+#: SOLO / Agent 家族的模型名前缀。
+#:
+#: 为什么需要它：上游上新模型只改自己的目录、不改我们的代码。目录读不到时
+#: （`solo_hint` 返回 `None`）如果一律判成「老端点模型」，新模型就会被打去
+#: `llm_raw_chat` 回 **4023「模型不存在」**，还会被记成 model_block 负缓存。
+#: 实测踩过的就是这种：客户端已经换成 `deepseek-v4.1-flash-1214`，
+#: 而名单里只有 `deepseek-v4.1-flash`。
+#:
+#: **只按家族前缀猜，不做模糊匹配**：`deepseek-V3`（老端点也认）不带 `-v4`，
+#: 不会被误判；真猜错了上游会回 4023，比「新模型永远用不了」代价小得多。
+SOLO_FAMILY_PREFIXES = (
+    "deepseek-v4",
+    "deepseek-r1",
+    "glm-5.",
+    "kimi-k3",
+    "mimo-v2",
+    "minimax-m3",
+    "step-5",
+    "qwen3.8",
+    "doubao-seed",
+)
+
+
+def looks_like_solo_family(model: str) -> bool:
+    """模型名是否属于 SOLO / Agent 家族（目录未知时的兜底判据）。"""
+    text = str(model or "").strip().lower()
+    if not text:
+        return False
+    return any(text.startswith(prefix) for prefix in SOLO_FAMILY_PREFIXES)
 
 
 def solo_hint(model: str, realm: str = "") -> bool | None:
@@ -113,7 +202,16 @@ def solo_hint(model: str, realm: str = "") -> bool | None:
     # 内存目录里没有分组（进程刚重启、还没 `pull`）时，回落到落库的 metadata：
     # 模型配置里的 `groups` 是 `pull_models` 从客户端目录抄过来的，同样可信。
     # 少了这一步，重启后的第一个请求就会把新模型误判成老端点模型 -> 4023。
-    return trae_catalog.is_solo_groups(stored_groups(model, realm))
+    stored = stored_groups(model, realm)
+    if stored:
+        return trae_catalog.is_solo_groups(stored)
+    if hit is not None:
+        # 目录里**有这个模型**、只是没带分组信息：沿用旧判据（当老端点模型），
+        # 不能因为「分组为空」就把它改判成 SOLO —— 那会把 `glm-5.2` 这类
+        # 一直在 v1 上跑得好好的模型挪走。
+        return False
+    # 目录和库里**都没有**这个模型：未知。上游刚上的新模型走这里。
+    return None
 
 
 #: `stored_groups` 的一次性缓存：热路径上每次请求都查库会把选号拖慢。
@@ -201,6 +299,37 @@ def config_name_of(model: str) -> str:
     return _SOLO_ALIASES.get(text) or _SOLO_ALIASES.get(text.lower()) or text
 
 
+def upstream_model_name(model: str, realm: str = "") -> str:
+    """对外模型名 -> 上游 `config_name`（**大小写必须与上游一致**）。
+
+    上游对名字大小写敏感，而且两套端点报的错还不一样：
+
+        llm_raw_chat  大写写错 -> 4023「模型不存在」
+        agent-v3      大写写错 -> config item is empty for config opt:
+                                  {..., "ConfigName":"DeepSeek-V4.1-Flash"}
+
+    客户端传展示名（首字母大写、带空格）是常态，所以**发出去之前**必须归一：
+
+      1. 先查模型目录（`catalog.upstream_name`，大小写/紧凑写法都能命中，
+         数据源是客户端 `state.vscdb` 拉下来的真实全量）；
+      2. 再用 `_SOLO_ALIASES` 兜底（目录缺失 / 进程刚重启时也能对上）；
+      3. 都没命中就**原样返回**，让上游自己判 —— `deepseek-V3` 这类
+         上游真名本身带大写，无脑 `lower()` 会把能用的名字改坏。
+    """
+    text = str(model or "").strip()
+    if not text:
+        return text
+    try:
+        from admin.platform.trae.core import catalog as trae_catalog
+
+        hit = trae_catalog.upstream_name(text, realm or None)
+        if hit:
+            text = hit
+    except Exception:  # noqa: BLE001 - 目录不可用就交给别名表
+        logger.debug("模型目录不可用，回退别名表：%s", text, exc_info=True)
+    return config_name_of(text)
+
+
 def build_headers(creds: dict, *, device_id: str = "",
                   machine_id: str = "") -> dict:
     """SOLO 通道请求头。
@@ -244,7 +373,7 @@ def build_headers(creds: dict, *, device_id: str = "",
 
 
 def build_body(model: str, messages: list, *, max_tokens: int = 0,
-               tools: list | None = None) -> dict:
+               tools: list | None = None, realm: str = "") -> dict:
     """SOLO 通道请求体。
 
     必须同时带 `config_name` 和 `model`（两个都要，缺一个上游会走默认模型）；
@@ -343,7 +472,9 @@ def build_body(model: str, messages: list, *, max_tokens: int = 0,
     if not blocks:
         raise ValueError("messages 不能为空")
 
-    name = config_name_of(model)
+    # `realm` 决定查哪个区的目录：两区可以有同名模型但上游名不同，
+    # 不传区就会跨区命中（拿国内版的 config_name 打国际版）。
+    name = upstream_model_name(model, realm)
     body = {
         "messages": blocks,
         "function": SOLO_FUNCTION,
@@ -397,8 +528,43 @@ def open_stream(creds: dict, model: str, messages: list, *,
                 max_tokens: int = 0, tools: list | None = None,
                 timeout: float = 300.0, host: str = SOLO_HOST_CN,
                 device_id: str = "", machine_id: str = ""):
-    """发起 SOLO 流式请求，返回未读取的 response。"""
-    body = build_body(model, messages, max_tokens=max_tokens, tools=tools)
+    """发起 SOLO 流式请求，返回未读取的 response。
+
+    ## 端到端拒绝（4011 `access_rejected [U002]`）的回退
+
+    上游对部分账号把 `llm_utils_chat` **整条端点关掉**：一律
+    `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`。
+    这不是账号凭据问题（同账号的官方客户端、`create_agent_task` 都正常），
+    所以这里**不抛给上游去冷却账号**，而是：
+
+      1. 记住该账号（1 小时）→ 之后的请求直接走 agent-v3，不再撞 403；
+      2. 本次请求立刻改走 agent-v3（`core/agent_v3.py`），事件流翻译成
+         与 SOLO 完全相同的格式，`gateway._solo_chat` 一行都不用改；
+      3. v3 也失败时，把**两段原因**一起抛出（包含原 4011），
+         调用方据此判定这是端点问题而不是账号问题。
+
+    `git_ai` / 带图请求无法在 v3 上表达，直接回原错误（不伪造成功）。
+    """
+    from admin.platform.trae.core import client as tc
+
+    data = tc.as_mapping(creds)
+    uid = str(tc.uid_of(data) or "")
+    realm = tc.normalize_realm(data.get("realm") or "")
+    v3_ready = _agent_v3_ready(data, realm, messages)
+
+    # ---- 已在「v3 优先」窗口内：先试 v3，不通再回原通道 ----
+    if v3_ready and prefer_v3(uid):
+        try:
+            logger.info("trae 账号 %s 处于 agent-v3 优先窗口，直接走 v3", uid)
+            return _open_agent_v3(data, model, messages, max_tokens=max_tokens,
+                                  tools=tools, timeout=timeout,
+                                  device_id=device_id, machine_id=machine_id)
+        except Exception as exc:  # noqa: BLE001 - v3 不通就回原通道
+            logger.warning("agent-v3 优先窗口内失败（%s），回 llm_utils_chat", exc)
+            forget_v3(uid)
+
+    body = build_body(model, messages, max_tokens=max_tokens, tools=tools,
+                      realm=realm)
     headers = build_headers(creds, device_id=device_id, machine_id=machine_id)
     url = str(host or SOLO_HOST_CN).rstrip("/") + SOLO_PATH
     req = urllib.request.Request(
@@ -408,7 +574,67 @@ def open_stream(creds: dict, model: str, messages: list, *,
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         detail = exc.read(1500).decode("utf-8", "replace")
+        if tc.is_access_rejected(exc.code, detail):
+            remember_v3(uid)
+            logger.warning(
+                "trae 账号 %s 的 llm_utils_chat 被端点级拒绝（HTTP %s %s 字符），"
+                "判定为 access_rejected：改走 agent-v3 并记入 1 小时优先窗口",
+                uid, exc.code, len(detail))
+            if v3_ready:
+                try:
+                    return _open_agent_v3(
+                        data, model, messages, max_tokens=max_tokens,
+                        tools=tools, timeout=timeout,
+                        device_id=device_id, machine_id=machine_id)
+                except Exception as v3_exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        "SOLO HTTP %s: %s | agent-v3 回退同样失败：%s"
+                        % (exc.code, detail[:400], str(v3_exc)[:400])) from v3_exc
+            raise RuntimeError(
+                "SOLO HTTP %s: %s（端点级拒绝 access_rejected：该账号的 "
+                "llm_utils_chat 已被上游关闭，agent-v3 回退不可用）"
+                % (exc.code, detail[:400])) from exc
         raise RuntimeError("SOLO HTTP %s: %s" % (exc.code, detail[:600])) from exc
+
+
+def _agent_v3_ready(data: dict, realm: str, messages: list) -> bool:
+    """这条请求能不能改走 agent-v3。
+
+    三条都要满足：
+
+      1. 有 agent-v3 通道（import 得到 `core.agent_v3`）；
+      2. **区域是 CN** —— 4011 只在 CN 网关上出现，国际版没验证过 v3，
+         不能拿没验证过的通道顶替（宁可如实回原错误）；
+         显式配了 `TRAE_AGENT_V3_ORIGIN` / 账号字段 `agent_v3_origin` 时放行；
+      3. 消息里**没有图**：v3 需要先走资源上传链路，本层没有实现，
+         带图请求继续走原通道（拿原错误，不伪造）。
+    """
+    try:
+        from admin.platform.trae.core import agent_v3
+    except Exception:  # noqa: BLE001 - 没有这个模块就老老实实报原错误
+        logger.debug("agent-v3 通道不可用", exc_info=True)
+        return False
+    if str(realm or "") != "cn" and not (
+            os.environ.get("TRAE_AGENT_V3_ORIGIN")
+            or data.get("agent_v3_origin")):
+        return False
+    try:
+        agent_v3.flatten_messages(messages)
+    except Exception:  # noqa: BLE001 - 带图 / 空消息
+        return False
+    return True
+
+
+def _open_agent_v3(data: dict, model: str, messages: list, *,
+                   max_tokens: int = 0, tools: list | None = None,
+                   timeout: float = 300.0, device_id: str = "",
+                   machine_id: str = ""):
+    """走 `create_agent_task`，返回「像 SOLO 响应一样」的生成器。"""
+    from admin.platform.trae.core import agent_v3
+
+    return agent_v3.open_solo_stream(
+        data, model, messages, max_tokens=max_tokens, tools=tools,
+        timeout=timeout, device_id=device_id, machine_id=machine_id)
 
 
 def iter_events(response):

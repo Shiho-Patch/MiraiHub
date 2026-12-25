@@ -58,7 +58,9 @@ def root_routes() -> list[dict]:  # 必须挂在根路径的回调（如 /author
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
+import pathlib
 
 logger = logging.getLogger("admin.platform.mount")
 
@@ -79,6 +81,46 @@ def package_of(spec) -> str:
         if len(parts) >= 3 and parts[0] == "admin" and parts[1] == "platform":
             return ".".join(parts[:3])
     return ""
+
+
+def package_dir(package: str) -> pathlib.Path | None:
+    """平台包在磁盘上的目录；拿不到就是 None。
+
+    ## 为什么必须问 `importlib`，不能自己拼路径
+
+    `admin.platform` 是**多目录包**：内置目录 `admin/platform/` 之外，
+    `plugin.ensure_plugin_path()` 还会把仓库根的 `plugins/` 追加进
+    `admin.platform.__path__`（插件平台的落地目录）。于是：
+
+        pathlib.Path(*admin.platform.__path__)   # 两段都是绝对路径
+        # → E:\\<repo>\\plugins        ← 只剩最后一段，内置目录被整个丢掉
+
+    症状正是 2026-12-25 报的「千问办公 / 百度搭子两张卡片图标不见了」：
+    这两个平台没写进前端 `platformIcons.ts` 的显式映射，走的是
+    `/api/platforms/<id>/icon` 回落，而回落路径拼到了 `plugins/qwenwork`
+    （不存在）→ 404 → `<img>` 触发 @error → 前端画四宫格占位。
+    反过来，凡是有显式映射的平台都正常，所以现象看起来像「只有新平台坏了」。
+
+    只认 `importlib.util.find_spec()` 给出的真实位置：普通包取
+    `__init__.py` 的父目录，命名空间包取第一个真实存在的搜索目录。
+    """
+    text = str(package or "").strip()
+    if not text:
+        return None
+    try:
+        spec = importlib.util.find_spec(text)
+    except (ImportError, AttributeError, ValueError):
+        return None
+    if spec is None:
+        return None
+    origin = str(getattr(spec, "origin", "") or "")
+    if origin.endswith("__init__.py"):
+        return pathlib.Path(origin).parent
+    for base in getattr(spec, "submodule_search_locations", None) or []:
+        candidate = pathlib.Path(base)
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def _call(module, name: str, *, package: str) -> list:

@@ -28,6 +28,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -40,6 +42,7 @@ import uuid
 from . import uskey
 from . import uskey_cache
 from . import uskey_signer
+from . import device_pool
 
 log = logging.getLogger(__name__)
 
@@ -267,15 +270,18 @@ MODEL_TABLE = (
     ("hy4-preview", "hy4-preview", 128_000,
      {"reasoning": True, "tools": True, "vision": True}),
     # 上游回报 `model=hy4-flash`。下面 `hy3-preview-agent-real` 现在也
-    # 路由到这个后端。
-    ("hy4-flash", "hy4-flash", 128_000,
+    # 路由到这个后端。2026-12-24 腾讯云把 Hy4 flash 静默升级为 Hy4.1 flash，
+    # **API model id 不变**（官方公告 + 真号实测均回显 `hy4-flash`），
+    # 所以槽位继续叫 `hy4-flash`，显示名按上游 `/v3/marvis_get_config`
+    # 下发的 `model_show_desc` 更新为 Hy4.1 flash。
+    ("hy4-flash", "Hy4.1 flash（hy4-flash 槽位）", 128_000,
      {"reasoning": True, "tools": True, "vision": True}),
-    # ── 其他厂商 ──
     # 2026-12-18 实测：这个槽位回报 `model=hy4-flash`（不再是 hy3）。
     # 可读名保留 `hy3` 给存量配置；显示名带槽位标注，避免和上面
     # `hy4-flash` 撞成同一个键。
     ("hy3-preview-agent-real", "hy4-flash（hy3 槽位）", 1_000_000,
-     {"reasoning": True, "tools": True}),
+      {"reasoning": True, "tools": True}),
+    # ── 其他厂商 ──
     ("hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000,
      {"vision": True}),
 )
@@ -338,6 +344,43 @@ SLOT_BY_LOWER = {slot.lower(): slot for slot in DISPLAY_BY_SLOT}
 #: 上游真实模型名 → 槽位名（`deepseek-v4-1-flash-261017` → `main-auto`）。
 #: 客户端从文档/别处抄来上游真名时也要能打，否则只能靠人肉换算槽位。
 SLOT_BY_UPSTREAM = {name.lower(): slot for slot, name, _c, _cap in MODEL_TABLE}
+#: 客户端/上游文案名 → 槽位名的补充别名。**上游不认这些名字**，本地归一后
+#: 统一发槽位；新名字由 `scripts/sync_marvis_model_catalog.py` 同步写入
+#: `catalog_overlay.json`，不必每次手改这里。
+#: ⚠ 只放「与槽位名不同」的别名：槽位名本身已由 `SLOT_BY_LOWER` 处理，
+#: 放进这里会抢在 `ALIAS_BY_INDEX` 前面，让旧数字下标错位。
+MODEL_ALIASES = {}
+
+
+def _load_catalog_overlay() -> dict:
+    """读上游同步下来的目录覆盖层（缺失/损坏时静默忽略，静态表兜底）。
+
+    同步脚本 `scripts/sync_marvis_model_catalog.py` 从
+    `/v3/marvis_get_config` 拉取 `model_show_desc` 并写入同目录的
+    `catalog_overlay.json`。覆盖层只改显示名和别名，不动槽位 id ——
+    上游换展示文案时同步一次即可，不需要再改代码。
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "catalog_overlay.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_OVERLAY = _load_catalog_overlay()
+SLOT_NAMES_LOWER = {s.lower() for s in DISPLAY_BY_SLOT}
+for _slot, _display in (_OVERLAY.get("display_overrides") or {}).items():
+    if _slot in DISPLAY_BY_SLOT and isinstance(_display, str) and _display:
+        DISPLAY_BY_SLOT[_slot] = _display
+        SLOT_BY_DISPLAY[_display] = _slot
+        SLOT_BY_UPSTREAM[_display.lower()] = _slot
+for _alias, _slot in (_OVERLAY.get("aliases") or {}).items():
+    if (_slot in DISPLAY_BY_SLOT and isinstance(_alias, str) and _alias
+            and _alias.lower() not in SLOT_NAMES_LOWER):
+        MODEL_ALIASES[_alias.lower()] = _slot
 
 #: 旧版把目录存成数组下标（"0"…"7"），保留映射让老路由继续可用
 ALIAS_BY_INDEX = {str(index): slot for index, (slot, *_rest) in enumerate(MODEL_TABLE)}
@@ -356,8 +399,13 @@ def canonical_model_id(model) -> str:
     raw = str(model or "")
     if not raw:
         return raw
-    return (ALIAS_BY_INDEX.get(raw)
-            or SLOT_BY_DISPLAY.get(raw)
+    idx = ALIAS_BY_INDEX.get(raw)
+    if idx:
+        return idx
+    alias = MODEL_ALIASES.get(raw.strip().lower())
+    if alias:
+        return alias
+    return (SLOT_BY_DISPLAY.get(raw)
             or SLOT_BY_READABLE.get(raw.strip().lower())
             or SLOT_BY_LOWER.get(raw.strip().lower())
             or SLOT_BY_UPSTREAM.get(raw.strip().lower())
@@ -406,11 +454,11 @@ def models_catalog(realm: str = "") -> list[dict]:
     里给上游用；客户端发可读名进来，`canonical_model_id()` 会换回槽位。
     """
     out = []
-    for slot, name, context, cap in MODEL_TABLE:
+    for slot, _name, context, cap in MODEL_TABLE:
         out.append({
             "id": readable_model_id(slot),
             "api_id": slot,
-            "name": name,
+            "name": DISPLAY_BY_SLOT.get(slot, _name),
             "context": context,
             "max_output": DEFAULT_OUTPUT_TOKENS,
             "reasoning": bool(cap.get("reasoning")),
@@ -471,57 +519,100 @@ def uskey_of(*, openid: str = "", busiid: str = USKEY_BUSIID,
 
 
 def uskey_status() -> dict:
-    """uskey 签名器的状态（给控制台/自检看是真签还是降级）。"""
-    return uskey_signer.status()
+    """uskey 签名器 + 设备串池的状态（控制台 / 自检用）。
+
+    `device_pool` 那一段回答的是「这台机器还能不能自己造设备身份」：
+    `depth` 掉到 0 且 `mint_fail` 在涨，说明生成器（或它的出口）出问题了，
+    此时请求会退回真值表里的旧设备串 —— 那条必然 4100404，
+    所以要在这里先看见，而不是等用户看到 503。
+    """
+    state = dict(uskey_signer.status())
+    state["per_request_device"] = _per_request_device()
+    state["device_pool"] = device_pool.stats()
+    return state
+
+
+#: 本次请求**强制**换设备串（只给「同号换设备重试一次」用）。
+_FORCE_FRESH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "marvis_force_fresh_device", default=False)
+
+
+@contextlib.contextmanager
+def force_fresh_device():
+    """在 `with` 范围内，下一次签名一定现取一枚新设备串。
+
+    用途：上游回 4100404 时，同账号、同出口、同 body 重试一次 ——
+    只换设备身份，不换号、不重放给别的号（那才是风控最敏感的形状）。
+    """
+    token = _FORCE_FRESH.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_FRESH.reset(token)
 
 
 def _per_request_device() -> bool:
-    """`MARVIS_QIMEI_PER_REQUEST=1`：**每个请求现生成一枚设备串**。
+    """「每个请求一枚新设备串」—— **默认开**，`MARVIS_QIMEI_PER_REQUEST=0` 关。
 
-    ## 为什么需要它（2026-12-25 实测）
+    ## 为什么默认开（2026-12-25 实测，真号真上游）
 
-    上游已经把「设备串」收紧成**一次性**：
+    上游把设备串收紧成**消耗品**了：
 
-        · 同一枚设备串第 1 条请求 200，第 2 条起固定 403 / 4100404
-          （同会话、新会话都一样，等 180 秒也不恢复）；
-        · 同一账号**每次换新设备串**时，1 秒连发 2/6 成功、
-          10 秒间隔 5/5 成功、两个号交替 6/6 成功。
+        · 同一枚 qimei36 前 2 条请求 200，第 3 条起固定
+          `403 {"code":4100404,"msg":"请求被风控拦截"}`（等 180 秒不恢复）；
+        · 同一账号每请求换新串：20 条连发 **20/20 全 200**（零间隔）；
+        · 真机客户端也栽在这上面：qimei.dll 只给一枚静态串，所以
+          `qimei_debug_*.log` 里第一条能出字、之后一直「当前环境有误」。
 
-    也就是说：只换一次设备串只够换一次请求。要和上游继续对话，只能每次
-    请求都换 —— 生成器单次约 0.4 秒（服务端有缓存），比 403 便宜得多。
+    「一号一设备」的旧形态（真值表里存一行长期复用）在新规则下等于
+    「第一个请求就把这台设备用光了」，后面全是 4100404 → 网关侧表现成
+    503「防控设备异常」。所以默认值必须是「每请求换」。
 
-    ## 默认关闭
+    关掉的场景只有一个：本地拿真机抓的静态设备串做对照实验。
 
-    开启后每天会消耗大量设备串，且「一号多设备」本身就是上游风控看得懂的
-    形状。是否开、开多久，由部署方决定。
+    ## 显式值优先，没设时按「有没有生成器」判
+
+        `MARVIS_QIMEI_PER_REQUEST=0`  → 关（对照实验 / 回滚）
+        `MARVIS_QIMEI_PER_REQUEST=1`  → 开
+        没设                          → **配了生成器才开**
+
+    最后一条是为了不把没配生成器的环境（单测、纯净装机、只做接口冒烟
+    的机器）拖进网络：没配 `QIMEI_PYTHON_GENERATOR_CONFIG` 也没有
+    `QIMEI_GEN_URL` 时，现签必然失败，每请求都白等一个超时才回退 ——
+    那种环境保持旧行为反而正确。
     """
     raw = (os.getenv("MARVIS_QIMEI_PER_REQUEST") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return bool((os.getenv("QIMEI_PYTHON_GENERATOR_CONFIG") or "").strip()
+                or (os.getenv("QIMEI_GEN_URL") or "").strip())
 
 
 def _generate_fresh_device() -> str:
-    """现生成一枚真实设备串（走 `QIMEI_GEN_URL` / `QIMEI_GEN_CMD`）。
+    """现生成一枚 qimei36 并**立刻用于本次请求**（失败返回空串）。
 
-    失败重试口径对齐官方客户端 `FUN_180040ca0`（beacon_wrapper.dll）：
-    最多 5 次，退避从 5 秒起、每次 +10 秒（5/15/25/35 秒）；成功立即返回，
-    正常路径零额外开销。全部失败只 warning 并返回空串 —— 调用方回退真值表，
-    不让「生成器抖动」变成「整个平台不可用」。
+    ## 为什么不能走预热池（2026-12-25 实测，对齐 magpie-marvis-2api 0.4.4）
+
+    上游 2026-12-23 起要求「qimei36 刚申请就要用上」：
+
+        · 现生成 → 立刻发：5 个账号 × 6~8 条连发全 200；
+        · 预热池里提前签好、放几秒再发：同账号第 1~2 条 OK、第 3 条起
+          4100404，甚至整批全 403 —— 串本身合法，但已经「不新鲜」。
+
+    `device_pool.take()` 已改为同步现签现用（不预热、不缓存），这里只做
+    一次出队，约 0.4~1.5s / 次（含一次 `snowflake.qq.com/ola/v2` 往返）。
+
+    失败只在日志留 warning 并返回空串，让调用方回退账号既有设备；不在
+    请求路径上做退避重试（旧版 5/15/25/35 秒会把请求挂到 80 秒）。
     """
-    from .qimei_assign import generate_real_qimei
-
-    last_exc = None
-    for attempt in range(1, 6):
-        try:
-            value = str(generate_real_qimei() or "").strip()
-            if value and all(c in "0123456789abcdefABCDEF" for c in value):
-                return value.lower()
-            log.warning("生成器返回的设备串形态异常（第%d次，%r），重试", attempt, value[:24])
-        except Exception as exc:  # noqa: BLE001 - 生成失败不是致命错误
-            last_exc = exc
-            log.warning("现生成设备串失败（第%d次），重试：%s", attempt, exc)
-        if attempt < 5:
-            time.sleep(5 + (attempt - 1) * 10)
-    log.warning("现生成设备串 5 次均失败，回退真值表：%s", last_exc)
+    value = device_pool.take()
+    if value:
+        return value
+    state = device_pool.stats()
+    log.warning("现签设备串失败（mint_fail=%s last_error=%r），回退账号既有设备",
+                state.get("mint_fail"), state.get("last_error") or "")
     return ""
 
 
@@ -543,7 +634,7 @@ def _signing_device(acct: dict) -> tuple[str, bytes | None]:
     key = uskey.account_key_of(acct)
 
     # 每请求换设备串：上游对一枚设备串只放行一次（见 _per_request_device）。
-    if _per_request_device():
+    if _per_request_device() or _FORCE_FRESH.get():
         fresh = _generate_fresh_device()
         if fresh:
             try:
@@ -613,6 +704,45 @@ def uskey_identity(acct: dict, *, scene: str = "", agent_tag: str = "",
     openid = str(acct.get("openid") or "")
     version = str(acct.get("client_version") or CLIENT_VERSION)
     sign_model = model or _DEFAULT_SIGN_MODEL
+
+    # ------------------------------------------------------------------
+    # ① 每请求一枚新设备串（默认路径）
+    # ------------------------------------------------------------------
+    #
+    # 放在 snapshot / 真值表**之前**：那两条都是「一个账号钉死一台设备」的
+    # 旧形态，而 2026-12-25 之后上游把设备串变成了消耗品（前 2 条 200，
+    # 第 3 条起 4100404）。钉死 = 第一个请求之后全死。
+    #
+    # 设备串只在这里定一次，uskey（TLV 两处）与 `Ual-Access-MarvisExt.qimei36`
+    # 都从 `ident["qimei36"]` 取 —— 三处同源，物理上不可能再错位。
+    if _per_request_device() or _FORCE_FRESH.get():
+        fresh = _generate_fresh_device()
+        if fresh:
+            try:
+                from . import uskey as account_signer
+                from .uskey_local import mint_uskey
+
+                key = account_signer.account_key_of(acct) or openid
+                try:
+                    dev18 = account_signer.dev18_for(key, fresh) if key else None
+                except ValueError:
+                    dev18 = None
+                cid = conversation_id or str(uuid.uuid4())
+                rid = response_id or uuid.uuid4().hex
+                nonce = str(uuid.uuid4())
+                info = account_signer.bus_info(
+                    agent_tag=agent_tag or "main", conversation_id=cid,
+                    response_id=rid, scene=scene or "agent_chat",
+                    model=sign_model, nonce=nonce, openid=openid)
+                signed = account_signer._validate(
+                    {"uskey": mint_uskey(fresh, info, dev18), "qimei36": fresh})
+                return {"uskey": signed["uskey"], "nonce": nonce,
+                        "conversation_id": cid, "response_id": rid,
+                        "qimei36": fresh, "guid": str(acct.get("guid") or ""),
+                        "client_version": version, "cached": False}
+            except Exception as exc:  # noqa: BLE001 - 造不出设备串就退回旧路径
+                log.warning("现签设备串失败（%s），退回账号既有设备",
+                            type(exc).__name__)
 
     if (os.getenv("QIMEI_SNAPSHOT_PATH") or "").strip() or os.getenv("QIMEI_MANAGED_IDENTITY") == "1":
         # Explicit snapshot mode must use the assigned account identity. Legacy

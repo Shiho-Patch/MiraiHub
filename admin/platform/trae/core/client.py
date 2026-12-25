@@ -100,6 +100,12 @@ ERROR_MAP = {
     3003: (502, "prompt_pipeline"),
     4015: (403, "risk_control"),      # 账号/出口风控 -> 冷却换号
     4019: (403, "risk_control"),
+    # 4011 = **端点级拒绝**，不是账号问题。2026-12-21 起 Trae CN 对部分账号的
+    # `llm_utils_chat` 一律回 `403 {"code":4011,"message":"access_rejected [U002]"}`，
+    # 而同一账号的官方客户端与 `create_agent_task`（agent-v3）照常可用。
+    # 归到 `auth` 会被当成凭据失效：每个请求刷一次 token、刷不动就把健康账号
+    # 禁用，整池账号被自己人清空。单列一档，走 agent-v3 回退。
+    4011: (403, "access_rejected"),
     4008: (429, "quota_exceeded"),    # 免费额度用尽，不是风控
     4023: (400, "model_unknown"),     # 模型未知 -> 用 model_list 的 name
 }
@@ -110,6 +116,35 @@ RETRYABLE_KINDS = frozenset({"auth", "risk_control", "quota_exceeded",
 
 #: 需要冷却账号的 kind。
 COOL_KINDS = frozenset({"auth", "risk_control", "quota_exceeded"})
+
+#: `access_rejected` 的文案标记：字符面判据必须和业务码判据同时存在 ——
+#: SOLO 通道抛的是普通 `RuntimeError("SOLO HTTP 403: {...}")`，没有 `code` 字段。
+_ACCESS_REJECTED_MARKERS = ("access_rejected", '"code":4011', "[u002]", "4011access")
+
+
+def is_access_rejected(status, text: str = "") -> bool:
+    """这次失败是不是「端点级拒绝」（账号是好的，端点不对这个号开放）。
+
+    `status` 可以是 HTTP 状态码，也可以是上游业务码；判据取文案 + 码双保险：
+
+        HTTP 403 + `access_rejected` / `[U002]`     -> True
+        业务码 4011（流内 event:error / JSON body）  -> True
+
+    返回 True 的语义是：**不要冷却账号、不要禁用、不要刷 token**，
+    换一个端点（agent-v3）继续，而不是换一个账号。
+    """
+    raw = str(text or "").lower()
+    if any(marker in raw for marker in _ACCESS_REJECTED_MARKERS):
+        return True
+    try:
+        code = int(status or 0)
+    except (TypeError, ValueError):
+        return False
+    if code == 4011:
+        return True
+    if code == 403 and "4011" in raw:
+        return True
+    return False
 
 
 def normalize_realm(value) -> str:

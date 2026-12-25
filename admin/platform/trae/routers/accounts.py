@@ -1393,10 +1393,13 @@ def register_models(db: Session, realm: str, rows) -> int:
 
     spec = _spec()
     default_realm = spec.default_realm() if spec else "cn"
+    from admin.platform.trae.core import catalog as trae_catalog
+
     existing = {row.model_id: row for row in
                 db.query(ModelConfig).filter(ModelConfig.platform == PLATFORM).all()}
     added = 0
     skipped_paid = 0
+    rated = 0
     for row in rows or ():
         if not isinstance(row, dict):
             continue
@@ -1428,6 +1431,26 @@ def register_models(db: Session, realm: str, rows) -> int:
             metadata = {}
         if not isinstance(metadata, dict):
             metadata = {}
+        # 积分倍率：`consumption_rate` 是客户端目录里的「积分 / 1K token」。
+        #
+        # 只在**未设置**时写入（`0` / `-1` 都是"没配"的历史值，正数是运维
+        # 手工调过的），绝不覆盖人工值 —— 与 `enabled` 的处理口径一致。
+        # 少了这一步，`credits_for()` 一律返回 0，用量日志的「积分」列全是 —。
+        rate = row.get("consumption_rate")
+        if rate is None:
+            try:
+                rate = (trae_catalog.entry(name, realm) or {}).get("consumption_rate")
+            except Exception:  # noqa: BLE001 - 目录不可用不影响登记
+                rate = None
+        try:
+            rate_value = float(rate) if rate is not None else 0.0
+        except (TypeError, ValueError):
+            rate_value = 0.0
+        if rate_value > 0 and float(config.credit_multiplier or 0) <= 0:
+            config.credit_multiplier = rate_value
+            metadata["consumption_rate"] = rate_value
+            rated += 1
+
         metadata.update({
             "realm": realm,
             "display_name": display,
@@ -1445,6 +1468,8 @@ def register_models(db: Session, realm: str, rows) -> int:
         })
         config.upstream_metadata = json.dumps(metadata, ensure_ascii=False)
     db.commit()
+    if rated:
+        logger.info("trae 模型登记：%s 区补上 %d 个积分倍率", realm, rated)
     return added
 
 

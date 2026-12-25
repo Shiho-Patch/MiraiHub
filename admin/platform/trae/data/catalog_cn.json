@@ -15,9 +15,10 @@
    "code_reviewer": 2,
    "code_review_summary": 2,
    "refactor": 4,
-   "solo_agent": 20
+   "solo_agent": 21
   }
  },
+ "imported_at": 1798190856,
  "models": [
   {
    "key": "Doubao-Seed-Code",
@@ -52,7 +53,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.06,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "DeepSeek-V4-Flash-Official",
@@ -86,7 +96,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.2,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "DeepSeek-V4-Pro-Official",
@@ -120,7 +139,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.72,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "deepseek-v4.1-flash",
@@ -152,7 +180,57 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.06,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
+  },
+  {
+   "key": "deepseek-v4.1-flash-1214",
+   "name": "deepseek-v4.1-flash-1214",
+   "upstream_key": "deepseek-v4.1-flash-1214",
+   "display_name": "DeepSeek-V4.1-Flash-1214",
+   "model_type": "reasoning_model",
+   "context_window": 1000000,
+   "max_tokens": 128000,
+   "aliases": [
+    "DeepSeek-V4.1-Flash-1214",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4-1-flash-1214",
+    "deepseekv41flash1214"
+   ],
+   "fee_model_level": 2,
+   "multimodal": true,
+   "thinking": {
+    "supported": true,
+    "options": [
+     "light",
+     "high",
+     "extra_high"
+    ],
+    "default_level": "high"
+   },
+   "groups": [
+    "solo_agent",
+    "solo_agent_remote"
+   ],
+   "chat": true,
+   "config_source": 1,
+   "consumption_rate": 0.06,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "glm-5.2",
@@ -185,7 +263,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.78,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "glm-5.3",
@@ -217,7 +304,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.78,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "glm-5.3-flash",
@@ -249,7 +345,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.06,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "glm-5.3-flashx",
@@ -281,7 +386,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.31,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "kimi-k2.8-preview",
@@ -313,7 +427,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.98,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "kimi-k3",
@@ -344,7 +467,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 1.83,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "mimo-v2.6-flash",
@@ -372,7 +504,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.06,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "mimo-v2.6-pro",
@@ -400,7 +541,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.15,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "minimax-m3",
@@ -430,7 +580,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.26,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "qwen-3.7-plus",
@@ -461,7 +620,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.25,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "qwen3.8-flash",
@@ -493,7 +661,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.08,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "qwen3.8-max",
@@ -525,7 +702,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 1.5,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "Doubao-Seed-2.1-Pro",
@@ -560,7 +746,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.8,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "Doubao-Seed-2.1-Turbo",
@@ -595,7 +790,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.2,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "Doubao-Seed-Evolving",
@@ -626,7 +830,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.8,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   },
   {
    "key": "step-5-preview",
@@ -656,7 +869,16 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "consumption_rate": 0.48,
+   "identity_list": [
+    0,
+    5,
+    1,
+    2,
+    3,
+    100
+   ]
   }
  ]
 }

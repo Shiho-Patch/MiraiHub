@@ -11,11 +11,12 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from admin.db import get_db
+from admin.models import Account
 from admin.platform.marvis.core import client, endpoints
 from admin.platform.marvis.services import accounts as marvis_accounts
 from admin.security import require_admin
@@ -76,6 +77,36 @@ def import_batch(body: ImportIn, _: bool = Depends(require_admin),
                  db: Session = Depends(get_db)):
     """与 `/import` 同义 —— 控制台「导入账号」按平台的 import-batch 惯例调用。"""
     return import_account(body, _, db)
+
+
+@router.post("/nickname-sync")
+def nickname_sync(_: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    """把本机官方客户端当前登录账号的**昵称**补进号池。
+
+    上游拿不到昵称（`/v3/marvis_get_user_info` 恒 -107、续签回包 nick_name 恒空、
+    QQ/微信开放平台不认 `mv_` token），唯一的可靠来源就是客户端自己落盘的
+    Cookie。已经导入但显示成 `Marvis QQ 7379D2` 的号，客户端登录过就能补上。
+    """
+    return marvis_accounts.sync_nickname_from_client(db)
+
+
+@router.post("/nickname/{acc_id}")
+def set_nickname(acc_id: int, body: dict = Body(default={}),
+                 _: bool = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    """人工给某个号起名字（上游拿不到昵称时的兜底，最省事的区分办法）。"""
+    name = str((body or {}).get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, detail="name 不能为空")
+    account = db.get(Account, acc_id)
+    if account is None or account.platform != marvis_accounts.PLATFORM:
+        raise HTTPException(404, detail="账号不存在")
+    data = marvis_accounts.credentials_of(account)
+    data["nickname"] = name
+    account.auth_json = json.dumps(data, ensure_ascii=False)
+    account.name = name
+    db.commit()
+    return {"ok": True, "id": acc_id, "name": name}
 
 
 class AccountPatch(BaseModel):

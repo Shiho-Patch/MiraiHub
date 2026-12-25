@@ -18,6 +18,7 @@
    "solo_agent": 9
   }
  },
+ "imported_at": 1798190856,
  "models": [
   {
    "key": "gemini-2.5-pro-latest",
@@ -48,7 +49,15 @@
     "builder"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "aws_claude_4.7_opus",
@@ -80,7 +89,14 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "aws_claude_4.6_sonnet",
@@ -112,7 +128,14 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "gemini_2.5_flash_premium",
@@ -143,7 +166,15 @@
     "builder"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "gemini_3_flash",
@@ -175,7 +206,15 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "gemini_3.1_pro",
@@ -207,7 +246,15 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "gpt-5.5",
@@ -237,7 +284,14 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "gpt-6-astra",
@@ -266,7 +320,14 @@
     "solo_agent"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "grok-4",
@@ -294,7 +355,15 @@
     "builder"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   },
   {
    "key": "kimi-k2",
@@ -326,7 +395,15 @@
     "code_review_summary"
    ],
    "chat": true,
-   "config_source": 1
+   "config_source": 1,
+   "identity_list": [
+    0,
+    5,
+    4,
+    1,
+    2,
+    3
+   ]
   }
  ]
 }

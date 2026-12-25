@@ -165,17 +165,51 @@ def test_asset_cache_split(client, dist, logged_in):
 
 
 def test_entry_carries_full_csp(client, dist, logged_in):
-    """Vite 产物的每一项依赖都要在 CSP 里放行（字体 / 图片 / 注入样式）。"""
+    """Vite 产物的每一项依赖都要在 CSP 里放行（字体 / 图片 / 注入样式）。
+
+    ## 为什么按「指令 + 必须包含的源」逐条断言，而不是整串匹配
+
+    原来这里是 8 条整串 `in csp`，其中两条写着
+    `script-src 'self' 'unsafe-inline'` / `style-src 'self' 'unsafe-inline'`。
+    2026-11-28 安全审查把 `script-src` 的 `'unsafe-inline'` **主动收紧掉了**
+    （见 `admin/server.py` 的 CSP 注释），此前又为极验滑块往 `script-src` 加了
+    `static.geetest.com` —— 于是那两条整串在真实头里都不再连续出现，这条用例
+    从收紧那天起就一直红着，跟业务改动无关。
+
+    改成逐指令拆分后断言：
+      · 每条指令都在；
+      · `script-src` **必须不含** `'unsafe-inline'` / `'unsafe-eval'`（安全不变量，
+        比「含某个串」更值得钉死）；
+      · 外链域名按需放行（极验两个域），不要求顺序。
+    """
     csp = client.get("/admin", follow_redirects=False).headers["content-security-policy"]
-    for token in ("default-src 'self'",
-                  "script-src 'self' 'unsafe-inline'",
-                  "style-src 'self' 'unsafe-inline'",
-                  "img-src 'self' data: blob:",
-                  "font-src 'self' data:",
-                  "connect-src 'self'",
-                  "object-src 'none'",
-                  "frame-ancestors 'none'"):
-        assert token in csp, token
+
+    directives = {}
+    for part in csp.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, value = part.partition(" ")
+        directives[name] = value
+
+    for name in ("default-src", "script-src", "style-src", "img-src",
+                 "font-src", "connect-src", "object-src", "frame-ancestors"):
+        assert name in directives, "CSP 缺指令：%s" % name
+
+    for name in ("default-src", "script-src", "style-src", "img-src",
+                 "font-src", "connect-src"):
+        assert "'self'" in directives[name], "%s 丢了 'self'：%s" % (name, directives[name])
+
+    # 安全不变量：脚本上游只要能被注入，CSP 就等于没有。
+    for banned in ("'unsafe-inline'", "'unsafe-eval'"):
+        assert banned not in directives["script-src"], \
+            "script-src 不该放行 %s：%s" % (banned, directives["script-src"])
+
+    assert "data:" in directives["img-src"], directives["img-src"]
+    assert "blob:" in directives["img-src"], directives["img-src"]
+    assert "data:" in directives["font-src"], directives["font-src"]
+    assert directives["object-src"] == "'none'", directives["object-src"]
+    assert directives["frame-ancestors"] == "'none'", directives["frame-ancestors"]
 
 
 def test_spa_fallback_returns_index(client, dist, logged_in):

@@ -113,6 +113,10 @@ def _entry_from_snapshot(model: dict, realm: str) -> dict:
         "multimodal": bool(model.get("multimodal")),
         "fee_level": model.get("fee_model_level"),
         "provider": model.get("provider"),
+        # 积分倍率（积分 / 1K token）。客户端目录里叫 `consumption_rate`，
+        # 登记模型时写进 `model_configs.credit_multiplier`；缺了它
+        # `credits_for()` 一律返回 0，用量日志的「积分」列就是一片 —。
+        "consumption_rate": model.get("consumption_rate"),
         # 目录分组决定「走哪条通道」（见 pages 注释）：`chat_v3` = 老端点，
         # `solo_agent` 等 = SOLO。快照里带着它，运行时才不用猜。
         "groups": [str(g) for g in (model.get("groups") or ()) if g],

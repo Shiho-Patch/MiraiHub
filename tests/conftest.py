@@ -57,6 +57,13 @@ _SWITCHES = (
     "MARVIS_USKEY_BACKEND",
     "MARVIS_USKEY_SERVICE",
     "MARVIS_USKEY_FORCE_SIDECAR",
+    # 每请求一枚设备串（2026-12-25）：部署上默认开，单测必须回到旧路径，
+    # 否则每个用例都会去现签设备串（打真实上游 / 等超时）。
+    "MARVIS_QIMEI_PER_REQUEST",
+    "MARVIS_DEVICE_POOL_SIZE",
+    "MARVIS_DEVICE_POOL_REFILLERS",
+    "MARVIS_DEVICE_POOL_WAIT",
+    "MARVIS_DEVICE_MINT_TIMEOUT",
 )
 
 

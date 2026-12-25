@@ -36,6 +36,24 @@ REALM_FOLDERS = {"intl": "Trae", "cn": "Trae CN"}
 
 KEY_SUFFIX = "_AI.agent.model.model_list_map"
 
+#: 覆盖路径的环境变量。
+#:
+#: **网关常跑在没装客户端的机器上**（服务器 / Docker），此时 `APPDATA` 下
+#: 永远找不到 `state.vscdb`，`pull_models` 就只能拿到上游接口那 6~9 个旧模型
+#: —— 表现是「客户端里明明有新模型，面板里永远是老的那批」。
+#:
+#: 两种做法任选：
+#:   1. 把装了客户端机器上的 `state.vscdb` 拷过来，用环境变量指过去；
+#:   2. 直接放到 `admin/platform/trae/data/state_<realm>.vscdb`（免配环境变量）。
+OVERRIDE_ENV = {
+    "cn": ("TRAE_DESKTOP_DB_CN", "TRAE_DESKTOP_DB"),
+    "intl": ("TRAE_DESKTOP_DB_INTL", "TRAE_DESKTOP_DB"),
+}
+
+#: 落盘兜底目录（相对本文件）。
+_DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "data")
+
 #: 这些分组是「真正可用于对话」的。其它分组（design/work 系列）是构建器/设计
 #: 专用，模型集合是前者的子集，合并时以这些为主、其余只补元数据。
 PRIMARY_GROUPS = ("solo_agent", "agent", "solo_coder", "solo_agent_lite")
@@ -57,9 +75,20 @@ def appdata_dir() -> str:
 
 
 def state_path(realm: str) -> str:
+    """客户端 `state.vscdb` 路径：环境变量 -> data 目录 -> 本机 APPDATA。"""
     folder = REALM_FOLDERS.get(realm)
     if not folder:
         return ""
+    # 1) 显式覆盖：网关不在客户端那台机器上时用这个
+    for name in OVERRIDE_ENV.get(realm, ()):
+        value = str(os.environ.get(name) or "").strip().strip('"')
+        if value and os.path.isfile(value):
+            return value
+    # 2) 放进 data 目录（`state_cn.vscdb` / `state_intl.vscdb`）
+    local = os.path.join(_DATA_DIR, "state_%s.vscdb" % realm)
+    if os.path.isfile(local):
+        return local
+    # 3) 本机客户端
     path = os.path.join(appdata_dir(), folder, "User", "globalStorage", "state.vscdb")
     return path if os.path.isfile(path) else ""
 

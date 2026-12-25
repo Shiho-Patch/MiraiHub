@@ -236,7 +236,10 @@ def note_failure(db: Session, account: Account, exc, model: str = "") -> dict:
             if ("HTTP %s" % code) in message:
                 status = int(code)
                 break
-        kind = ("auth" if status in (401, 403)
+        # 4011 `access_rejected [U002]` 优先于状态码判读：它是端点级拒绝，
+        # 归 `auth` 会去刷 token / 禁用健康账号（见 client.is_access_rejected）。
+        kind = ("access_rejected" if client.is_access_rejected(status, message)
+                else "auth" if status in (401, 403)
                 else "risk_control" if status == 429
                 else "quota_exceeded" if status == 402
                 else "upstream")
@@ -271,7 +274,16 @@ def note_failure(db: Session, account: Account, exc, model: str = "") -> dict:
     except Exception:  # noqa: BLE001 - 哨兵绝不阻断转发
         logger.debug("trae 哨兵上报失败", exc_info=True)
 
-    if kind == "auth":
+    if kind == "access_rejected":
+        # 端点级拒绝：账号没坏（同账号的官方客户端与 agent-v3 都正常）。
+        #
+        # 三件事**都不做**：不刷 token（token 是好的，刷新只会轮换掉
+        # 一个可用凭证）、不冷却、不禁用。要做的只有一件 —— 让请求换端点，
+        # 换端点的工作在 `core/solo.py`（agent-v3 回退 + 1 小时优先窗口）。
+        outcome["retry"] = False
+        outcome["fallback"] = "agent_v3"
+        outcome["reason"] = "access_rejected: 端点级拒绝，账号不处置"
+    elif kind == "auth":
         # 401 说明这条 access token 已死：先尝试刷新一次；刷不动才算账号问题。
         try:
             data = credentials(db, account, force_refresh=True)

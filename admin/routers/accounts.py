@@ -140,6 +140,14 @@ def _platform_import_module(storage: str):
         # 控制台对星驰点「导入账号」直接 400「不支持的导入平台：xingchi」——
         # 入口画出来了、后端没接（issue #155）。
         "xingchi": "admin.platform.xingchi.services.accounts",
+        # Marvis：导出走通用 `/api/accounts/export-async`，产出的是 **.jsonl**
+        # （每行一条 auth_json 原文）。早先这张表没有 marvis，于是「导出的
+        # jsonl 再导入」必然 400「不支持的导入平台：marvis」——导出与导入的
+        # 口径对不上，用户看到的就是「明明导出了却导不回来」。
+        #
+        # `marvis.services.accounts.import_batch(db, text)` 同时接受 JSON 数组 /
+        # JSONL / 单个对象，签名与通用分块调用一致，所以能直接挂进这条链路。
+        "marvis": "admin.platform.marvis.services.accounts",
     }
     modname = mapping.get((storage or "").lower())
     if not modname:
