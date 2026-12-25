@@ -87,7 +87,19 @@ def nickname_sync(_: bool = Depends(require_admin), db: Session = Depends(get_db
     QQ/微信开放平台不认 `mv_` token），唯一的可靠来源就是客户端自己落盘的
     Cookie。已经导入但显示成 `Marvis QQ 7379D2` 的号，客户端登录过就能补上。
     """
-    return marvis_accounts.sync_nickname_from_client(db)
+    result = marvis_accounts.sync_nickname_from_client(db)
+
+    # 响应里**不回 openid 原文**：它是账号唯一标识，等同用户名。
+    # 控制台只需要知道「补到哪一行、补成了什么」，掩码后足够定位。
+    if isinstance(result, dict) and result.get("openid"):
+        try:
+            from admin.platform.marvis.core.qimei_assign import mask_uid
+
+            result = dict(result)
+            result["openid"] = mask_uid(result["openid"])
+        except Exception:  # noqa: BLE001
+            result = {**result, "openid": "****"}
+    return result
 
 
 @router.post("/nickname/{acc_id}")

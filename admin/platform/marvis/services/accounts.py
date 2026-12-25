@@ -55,6 +55,18 @@ def quota_is_fresh(account: Account) -> bool:
     return (datetime.utcnow() - synced).total_seconds() < QUOTA_TTL
 
 
+def _masked_uid(uid: str) -> str:
+    """账号标识的对外形态：**永远不吐原文**（openid 等同用户名）。
+
+    口径与 `core/qimei_assign.mask_uid` 一致（4 + `****` + 4）。这里再包一层
+    只是为了「本模块不依赖 qimei_assign 也能用」，两边不冲突。
+    """
+    value = str(uid or "")
+    if len(value) <= 8:
+        return "****"
+    return value[:4] + "****" + value[-4:]
+
+
 def nickname_from_client() -> dict:
     """从**本机官方 Marvis 客户端**读当前登录账号的昵称（读不到返回空 dict）。
 
@@ -629,14 +641,17 @@ def record_from_payload(raw) -> dict:
 
 
 def _fallback_name(data: dict, openid: str) -> str:
-    """没有昵称时的兜底展示名：`Marvis QQ 5C3C1B` / `Marvis 微信 4X37vQ`。
+    """没有昵称时的兜底展示名：`Marvis QQ <abc123>` / `Marvis 微信 <xyz789>`。
 
-    号池里全是 36 位十六进制时，光看 `5C3C1B` 和 `f1466d9f-…` 两个串根本分不清
-    谁是谁。兜底名带上**登录方式**，至少能一眼区分 QQ 号和微信号 —— 昵称拿不到
-    的时候这是成本最低的可辨识度。
+    号池里全是 36 位十六进制时，光看 openid 尾 6 位和 guid 两个串根本分不清谁
+    是谁。兜底名带上**登录方式**，至少能一眼区分 QQ 号和微信号 —— 昵称拿不到的
+    时候这是成本最低的可辨识度。
+
+    这里只吐**尾 6 位**，不吐 openid 全文：openid 等同用户名，任何对外字段与
+    日志都按 `mask_uid` 口径处理，绝不整串出现。
 
     `login_type` 上游落库有两种写法（`"1"/"2"` 与 `"QC"/"WX"`），两种都要认：
-    只认一种的话，微信号会被标成 QQ（实测 619 就是 `WX`）。
+    只认一种的话，微信号会被标成 QQ。
     """
     raw = str(data.get("login_type") or "1").strip()
     is_wx = raw in ("2", "WX", "wx", "Wx", "wechat", "weixin")
@@ -668,9 +683,13 @@ def sync_nickname_from_client(db: Session) -> dict:
     account.auth_json = json.dumps(data, ensure_ascii=False)
     account.name = nickname
     db.commit()
-    logger.info("Marvis 昵称从客户端补全 acc=%s openid=%s…", account.id, openid[:10])
+    # **返回值与日志都不给 openid 原文**：它是账号唯一标识，等同用户名。
+    # 统一走 `qimei_assign.mask_uid`（4 + **** + 4），与其它日志同一口径，
+    # 这样任何调用方（控制台 / 脚本 / 日志）都不会顺手把它带出去。
+    logger.info("Marvis 昵称从客户端补全 acc=%s uid=%s",
+                account.id, _masked_uid(openid))
     return {"ok": True, "reason": "", "updated": 1, "account_id": account.id,
-            "openid": openid, "nickname": nickname}
+            "openid": _masked_uid(openid), "nickname": nickname}
 
 
 def import_batch(db: Session, text: str) -> dict:
