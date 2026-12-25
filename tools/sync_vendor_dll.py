@@ -62,7 +62,8 @@ try:
           "11111111-1111-4111-8111-111111111111&marvisResponseID=" + "a"*32 +
           "&marvisScene=agent_chat&model=deepseek-v4-pro-external"
           "&nonce=22222222-2222-4222-8222-222222222222"
-          "&originOpenID=E35C97C155B04B69BE4CE83A4929F172")
+          # 自检只用**占位** openid：这个字段等同用户名，仓库里不留真实值。
+          "&originOpenID=00000000000000000000000000000000")
     out["ret"] = fn(b"7800255", bi.encode(), buf, 8192)
     txt = buf.value.decode("ascii", "replace").strip()
     raw = base64.b64decode(txt + "=" * (-len(txt) % 4))

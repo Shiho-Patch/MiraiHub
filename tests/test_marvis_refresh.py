@@ -90,7 +90,7 @@ def _capture_request(result: dict | Exception):
 def test_refresh_body_shape() -> None:
     print("\n== 续签 body 形状（打通的唯一关键）==")
     body = endpoints.refresh_body({
-        "openid": "oAN1i2QoNnAee", "access_token": "mv_abc",
+        "openid": "openid-test-wx", "access_token": "mv_abc",
         "refresh_token": "rt_xyz", "guid": "d34db33f", "login_type": "2",
     })
     payload = json.loads(body)
@@ -112,12 +112,12 @@ def test_refresh_success() -> None:
     captured, restore = _capture_request({
         "code": 0, "msg": "RC_SUCCESS",
         "user_info": {"access_token": "mv_new", "refresh_token": "",
-                      "expires_in": "7200", "openid": "oAN1i2QoNnAee"},
+                      "expires_in": "7200", "openid": "openid-test-wx"},
     })
     try:
         grant = client.refresh_credentials(
             "", "cn", account_id=7,
-            credential={"openid": "oAN1i2QoNnAee", "access_token": "mv_old",
+            credential={"openid": "openid-test-wx", "access_token": "mv_old",
                         "refresh_token": "rt_old", "guid": "d34db33f",
                         "login_type": "2"})
     finally:
@@ -129,7 +129,7 @@ def test_refresh_success() -> None:
           captured.get("url"))
     sent = json.loads(captured.get("raw_body") or "{}")
     check("实发 body 也是 userInfo 嵌套",
-          (sent.get("userInfo") or {}).get("openId") == "oAN1i2QoNnAee", sent)
+          (sent.get("userInfo") or {}).get("openId") == "openid-test-wx", sent)
     check("签名头存在",
           bool((captured.get("headers") or {}).get("Ual-Access-Signature")))
     check("Guid 头存在",
@@ -381,7 +381,10 @@ def test_gateway_wiring() -> None:
               ).read_text(encoding="utf-8")
     init_src = (ROOT / "admin" / "platform" / "marvis" / "__init__.py"
                 ).read_text(encoding="utf-8")
-    sched_src = (ROOT / "admin" / "scheduler.py").read_text(encoding="utf-8")
+    # 静态检查要跟着 1.8.0 的目录重构走：`admin/scheduler.py` 已并入
+    # `admin/jobs/scheduler.py`。路径写死旧位置会让这条用例从那次重构起
+    # 一直 FileNotFoundError —— 它和 Marvis 刷新逻辑本身没有关系。
+    sched_src = (ROOT / "admin" / "jobs" / "scheduler.py").read_text(encoding="utf-8")
 
     check("task_runners 声明 marvis_keepalive",
           '"marvis_keepalive": _run_keepalive' in gw_src)
