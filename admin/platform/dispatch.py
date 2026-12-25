@@ -1548,6 +1548,12 @@ def _disabled_model_id(db, storage: str, model: str) -> str:
 
     只看 `enabled == 0` 的行，且要同时认归一 key 与原生 id：
     用户禁用 `spark-x2.6` 后，请求里写 `Spark-X2.6` 或聚合名都得挡住。
+
+    启用行优先于别名碰撞：Marvis 历史上留了一条已禁用的旧槽位
+    `main-auto`（展示名 DeepSeek-V4.1-Flash），归一后和已启用的可读名
+    `deepseek-v4.1-flash` 落到同一个 key。若只看禁用行，正常请求会被
+    这条旧槽位误判成「模型已被禁用」。先认精确禁用的原生 id，再让启用行
+    按自己的 id / 展示名认领，剩下的名字才走禁用别名拦截。
     """
     from admin.model_alias import canonical_key, model_display
     from admin.models import ModelConfig
@@ -1556,13 +1562,27 @@ def _disabled_model_id(db, storage: str, model: str) -> str:
     if not text:
         return ""
     alias = canonical_key(text)
-    rows = (db.query(ModelConfig.model_id, ModelConfig.upstream_metadata)
-            .filter(ModelConfig.platform == storage,
-                    ModelConfig.enabled == 0).all())
-    for model_id, metadata in rows:
+    rows = (db.query(ModelConfig.model_id, ModelConfig.upstream_metadata, ModelConfig.enabled)
+            .filter(ModelConfig.platform == storage).all())
+    disabled = []
+    enabled_keys = set()
+    for model_id, metadata, enabled in rows:
         model_id = str(model_id or "")
-        if model_id == text:
+        if enabled != 0:
+            for key in (model_id.lower(), canonical_key(model_id),
+                        canonical_key(model_id, model_display(metadata))):
+                if key:
+                    enabled_keys.add(key)
+        else:
+            disabled.append((model_id, metadata))
+    # 精确禁用（原样或大小写不同）始终拦截。
+    for model_id, _ in disabled:
+        if model_id.lower() == text.lower():
             return model_id
+    requested_keys = {key for key in (text.lower(), alias) if key}
+    if requested_keys & enabled_keys:
+        return ""
+    for model_id, metadata in disabled:
         if alias and canonical_key(model_id, model_display(metadata)) == alias:
             return model_id
     return ""

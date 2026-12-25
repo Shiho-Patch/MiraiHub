@@ -102,6 +102,52 @@ def test_other_platforms_intact() -> None:
         check(f"{name} 原生 id 不改写", got == ("", ""), got)
 
 
+def test_disabled_legacy_slot_does_not_shadow_enabled_native() -> None:
+    """已禁用的旧槽位不能靠别名归一压过已启用的原生模型。"""
+    print("\n== Marvis：已启用的可读名不被已禁用的旧槽位 main-auto 误杀 ==")
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from admin.models import Base, ModelConfig
+    from admin.platform import dispatch
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        db.add_all([
+            ModelConfig(platform="marvis", model_id="deepseek-v4.1-flash", enabled=1),
+            ModelConfig(platform="marvis", model_id="main-auto", enabled=0,
+                        upstream_metadata='{"name":"DeepSeek-V4.1-Flash"}'),
+            ModelConfig(platform="loomy", model_id="spark-x2.6", enabled=0,
+                        upstream_metadata='{"name":"Spark-X2.6"}'),
+        ])
+        db.commit()
+        check("可读名 deepseek-v4.1-flash 不被旧槽位误判",
+              dispatch._disabled_model_id(db, "marvis", "deepseek-v4.1-flash") == "",
+              dispatch._disabled_model_id(db, "marvis", "deepseek-v4.1-flash"))
+        mapped, err = dispatch._model_for_platform(db, "marvis", "deepseek-v4.1-flash")
+        check("_model_for_platform 返回原生可读名且无禁用错误",
+              mapped == "deepseek-v4.1-flash" and err is None, (mapped, err))
+        check("显式请求已禁用旧槽位仍被拦截",
+              dispatch._disabled_model_id(db, "marvis", "main-auto") == "main-auto",
+              dispatch._disabled_model_id(db, "marvis", "main-auto"))
+        check("大小写不同的可读名也不被误判",
+              dispatch._disabled_model_id(db, "marvis", "DeepSeek-V4.1-Flash") == "",
+              dispatch._disabled_model_id(db, "marvis", "DeepSeek-V4.1-Flash"))
+        check("只禁用原生模型时按原样拦截",
+              dispatch._disabled_model_id(db, "loomy", "spark-x2.6") == "spark-x2.6",
+              dispatch._disabled_model_id(db, "loomy", "spark-x2.6"))
+        check("只禁用原生模型时按别名拦截",
+              dispatch._disabled_model_id(db, "loomy", "Spark-X2.6") == "spark-x2.6",
+              dispatch._disabled_model_id(db, "loomy", "Spark-X2.6"))
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_guard_source() -> None:
     print("\n== 防护实现（静态检查）==")
     suffix_src = (ROOT / "admin" / "platform" / "model_suffix.py").read_text(encoding="utf-8")
@@ -127,6 +173,7 @@ if __name__ == "__main__":
     test_marvis_no_rewrite()
     test_marvis_suffix()
     test_other_platforms_intact()
+    test_disabled_legacy_slot_does_not_shadow_enabled_native()
     test_guard_source()
     print()
     print(f"通过 {PASS} / {PASS + FAIL}")
