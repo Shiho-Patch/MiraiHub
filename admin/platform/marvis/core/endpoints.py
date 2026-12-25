@@ -475,6 +475,56 @@ def uskey_status() -> dict:
     return uskey_signer.status()
 
 
+def _per_request_device() -> bool:
+    """`MARVIS_QIMEI_PER_REQUEST=1`：**每个请求现生成一枚设备串**。
+
+    ## 为什么需要它（2026-12-25 实测）
+
+    上游已经把「设备串」收紧成**一次性**：
+
+        · 同一枚设备串第 1 条请求 200，第 2 条起固定 403 / 4100404
+          （同会话、新会话都一样，等 180 秒也不恢复）；
+        · 同一账号**每次换新设备串**时，1 秒连发 2/6 成功、
+          10 秒间隔 5/5 成功、两个号交替 6/6 成功。
+
+    也就是说：只换一次设备串只够换一次请求。要和上游继续对话，只能每次
+    请求都换 —— 生成器单次约 0.4 秒（服务端有缓存），比 403 便宜得多。
+
+    ## 默认关闭
+
+    开启后每天会消耗大量设备串，且「一号多设备」本身就是上游风控看得懂的
+    形状。是否开、开多久，由部署方决定。
+    """
+    raw = (os.getenv("MARVIS_QIMEI_PER_REQUEST") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _generate_fresh_device() -> str:
+    """现生成一枚真实设备串（走 `QIMEI_GEN_URL` / `QIMEI_GEN_CMD`）。
+
+    失败重试口径对齐官方客户端 `FUN_180040ca0`（beacon_wrapper.dll）：
+    最多 5 次，退避从 5 秒起、每次 +10 秒（5/15/25/35 秒）；成功立即返回，
+    正常路径零额外开销。全部失败只 warning 并返回空串 —— 调用方回退真值表，
+    不让「生成器抖动」变成「整个平台不可用」。
+    """
+    from .qimei_assign import generate_real_qimei
+
+    last_exc = None
+    for attempt in range(1, 6):
+        try:
+            value = str(generate_real_qimei() or "").strip()
+            if value and all(c in "0123456789abcdefABCDEF" for c in value):
+                return value.lower()
+            log.warning("生成器返回的设备串形态异常（第%d次，%r），重试", attempt, value[:24])
+        except Exception as exc:  # noqa: BLE001 - 生成失败不是致命错误
+            last_exc = exc
+            log.warning("现生成设备串失败（第%d次），重试：%s", attempt, exc)
+        if attempt < 5:
+            time.sleep(5 + (attempt - 1) * 10)
+    log.warning("现生成设备串 5 次均失败，回退真值表：%s", last_exc)
+    return ""
+
+
 def _signing_device(acct: dict) -> tuple[str, bytes | None]:
     """本次请求要用的设备串 —— **真值表优先，派生兜底**。
 
@@ -491,6 +541,16 @@ def _signing_device(acct: dict) -> tuple[str, bytes | None]:
     header —— 三处（header + TLV 两处）任何一处自己重算一遍都会不一致。
     """
     key = uskey.account_key_of(acct)
+
+    # 每请求换设备串：上游对一枚设备串只放行一次（见 _per_request_device）。
+    if _per_request_device():
+        fresh = _generate_fresh_device()
+        if fresh:
+            try:
+                return fresh, uskey.dev18_for(key or fresh, fresh)
+            except ValueError:
+                return fresh, None
+
     if not key:
         return "", None
     try:
@@ -724,7 +784,7 @@ def _local_device_of(openid: str) -> str:
 #: clientPlatformVersion 两个键 —— 少了它们等于只报了半台机器。
 #: 2026-12-23 按 magpie-marvis-2api v0.3.20（官方 agent_chat 抓包）对齐。
 #: 上一版是 .29695 / 1.60.3400.795 / 1.60.3400.35 —— 版本段比真机旧一代。
-EXT_OS_VERSION = "Windows-10-10.0.20348"
+EXT_OS_VERSION = "Windows-10-10.0.26200"
 EXT_CLIENT_VERSION = "1.60.3800.870"
 EXT_CLIENT_PLATFORM = "Windows"
 EXT_CLIENT_PLATFORM_VERSION = "1.60.3800.108"
@@ -895,6 +955,8 @@ def business_headers(acct: dict, *, query: str, method: str = "GET") -> dict:
         "Ual-Access-Access-Token": str(acct.get("access_token") or ""),
         "Ual-Access-Login-Type": login_type_header(acct),
         "Ual-Access-Openid": str(acct.get("openid") or ""),
+        # 对齐本地客户端 update-api 实证：<guid>-<timestamp>
+        "Ual-Access-Requestid": str(acct.get("guid") or "") + "-" + timestamp,
     }
 
 

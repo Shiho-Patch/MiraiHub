@@ -2583,6 +2583,44 @@ def _encode_body(body: dict) -> bytes:
             kind="resource_exhausted") from exc
 
 
+def _pace_account(db, account) -> None:
+    """给刚租到的号**预留**一段冷却，实现「每账号最小请求间隔」。
+
+    ## 为什么不 sleep
+
+    `_attempt()` 跑在事件循环上，`time.sleep` 会把整站卡住
+    （`admin.loop_watch` 那套告警就是这么来的）。这里改成把冷却写进
+    `cool_until`：下一次 `shared.select_account()` 自然跳过它，轮到另一个号；
+    两个号都在预留期时选号返回空，网关回既有的 `accounts_cooling`，
+    客户端按 `Retry-After` 重试。
+
+    ## 阈值怎么来的（2026-12-25 实测，同一账号 acc=4）
+
+        · 1 秒间隔连发 6 条 → 2/6 成功（第 3 条起固定 4100404）
+        · 10 秒间隔连发 5 条 → 5/5 成功
+        · 两个号交替（每号约 10 秒一次）→ 6/6 成功
+
+    `MARVIS_MIN_INTERVAL_SECONDS` 默认 0 = 关闭（与改动前完全一致）。
+    """
+    try:
+        seconds = float((os.getenv("MARVIS_MIN_INTERVAL_SECONDS") or "0").strip())
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds <= 0:
+        return
+    try:
+        from datetime import datetime, timedelta
+
+        account.cool_until = datetime.utcnow() + timedelta(seconds=seconds)
+        account.cool_kind = "pacing"
+        db.commit()
+    except Exception:  # noqa: BLE001 - 限速失败不影响本次请求
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     """选号 + 租约 + 调上游。换号语义与其它平台一致。
 
@@ -2720,6 +2758,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
         if not shared.lease(account):
             exclude.add(account.id)
             continue
+        # 每账号最小请求间隔：不 sleep，靠预留冷却让选号跳过它。
+        _pace_account(db, account)
         started = time.perf_counter()
         # 同号重试的计数是**每个号各自一份**：不吃 `MAX_ATTEMPTS` 的换号名额，
         # 也不重新选号（租约继续持有，见下面两处 `continue`）。
