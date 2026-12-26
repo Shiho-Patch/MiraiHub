@@ -52,15 +52,33 @@ PUBLIC = "raccoon"
 MAX_ATTEMPTS = 3
 
 
+#: 账号被风控临时限制（上游 200109）时的冷却秒数。
+#:
+#: ## 为什么不是 `_cool_seconds` 的 rate 区间 [5, 600]
+#:
+#: 200109 的文案是「检测到异常调用行为，当前账号已被临时限制使用」，
+#: 与「这一下请求太快」是两件事。实测同一时刻目录接口与积分接口都还是
+#: 200，只有对话被封 —— 也就是**按账号**的限制，恢复窗口是小时级而不是
+#: 分钟级。给 600 秒的后果：冷却一到期选号立刻把这个号重新选进来，
+#: 又撞 200109，于是它在池子里反复转世，日志里全是同一个号的失败。
+#:
+#: 取 6 小时：覆盖上游常见的风控窗口，又不至于把一个其实已经解封的号
+#: 锁一整天（账号的 `last_err_msg` 会写明「疑似风控，可手动刷新解除」）。
+BAN_COOL_SECONDS = 6 * 3600
+
+
 def _cool_seconds(exc) -> int:
     """按错误类别给冷却秒数（对齐 `qoder/gateway.py` 的 per-kind 约定）。
 
+    * `banned`：账号级风控封禁，`BAN_COOL_SECONDS`（6h）—— 见上方常量说明；
     * `rate`：优先用上游 `retry after`，夹逼到
       `[client._RATE_COOL_MIN_SECONDS, client._RATE_COOL_MAX_SECONDS]`；
       解析不到回落 600（上游大多只给文案、不给秒数）。
     * `auth` / `quota`：600（与改动前一致）。
     * 其余：0 —— 交给换号重试，不冷却。
     """
+    if exc.kind == "banned":
+        return BAN_COOL_SECONDS
     if exc.kind == "rate":
         seconds = client.retry_after_seconds(exc.detail or exc.message)
         if seconds is None:
@@ -134,9 +152,24 @@ class _BadRequest(Exception):
         self.code = code
         self.message = message
 
-#: 上游只认这三种角色。`developer` 是 OpenAI 新角色，原样透传会被上游
-#: 静默丢弃 —— 表现为「回复里没有系统提示」而不是报错，极难排查。
-_UPSTREAM_ROLES = frozenset({"system", "user", "assistant"})
+#: 上游**实测接受**的角色集合（2026-12-26 真机逐项验证，见 normalize_messages）。
+#:
+#: 旧注释写的是「上游只认 system / user / assistant，`developer` 会被静默丢弃」
+#: ——**那个结论是错的**。用暗号法在真机上做单变量对照（只有读到某角色里的
+#: 暗号才可能答对），四条全部通过：
+#:
+#:     role=system    + 暗号 ZQ7 -> 答 "ZQ7"      ✅
+#:     role=developer + 暗号 ZQ7 -> 答 "ZQ7"      ✅  （确实生效，不是被丢弃）
+#:     role=tool      + 暗号 42  -> 答 "**42**"    ✅  （工具结果真参与推理）
+#:     content 数组（text parts）-> 答 "ZQ7"      ✅
+#:
+#: 所以这里不再做「降级成纯文本」的破坏性改写 —— 那会让 agent 场景丢掉
+#: 原生的函数调用协议（模型看不见 tool_call_id，只能靠一句 [tool result]
+#: 猜是哪个调用的结果，实测会重复调同一个工具）。
+#:
+#: `developer` 仍然归一成 `system`：两者语义等价，而 system 是更老的
+#: 协议形态，兼容面更宽。
+_UPSTREAM_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
 
 def _realm(request) -> str:
@@ -184,6 +217,26 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
         return shared.upstream_error_response(
             exc, platform=PUBLIC, hint=hint, extra=extra)
 
+    # ------------------------------------------------------------------
+    # 账号被风控临时限制（上游 200109）
+    # ------------------------------------------------------------------
+    #
+    # 必须与普通 `rate` 分开说，否则用户按「限流」的思路去等一分钟、
+    # 而实际上这个号要等小时级。文案要说清三件事：
+    #   ① 不是 Key 的问题、② 换号能立刻恢复、③ 这个号要多久才可能回来。
+    if getattr(exc, "kind", "") == "banned":
+        extra = {"upstream_account": True, "retryable": False}
+        if exc.code not in (None, "") and not isinstance(exc.code, bool):
+            extra["upstream_code"] = exc.code
+        return shared.upstream_error_response(
+            exc, platform=PUBLIC,
+            hint=("小浣熊把这个账号判成了异常调用（上游 200109「检测到异常调用行为」），"
+                  "属于**账号级**临时限制，不是你的 API Key 无效、也不是网关限流。"
+                  "网关已把这个账号冷却 %d 小时并自动改用池内其它账号；"
+                  "若整池都命中，请稍后再试或在控制台更换账号。"
+                  % (BAN_COOL_SECONDS // 3600)),
+            extra=extra)
+
     return shared.upstream_error_response(exc, platform=PUBLIC)
 
 
@@ -205,29 +258,111 @@ async def _body_of(request) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def normalize_messages(raw) -> list[dict]:
-    """把 messages 归一成上游能接受的样子。
+#: 上游认的文本段类型（OpenAI `text`、Responses `input_text`/`output_text`）
+_TEXT_PART_KINDS = frozenset({"text", "input_text", "output_text"})
+#: 上游认的图片段类型（OpenAI `image_url`、Responses `input_image`）
+_IMAGE_PART_KINDS = frozenset({"image_url", "input_image"})
 
-    ## 为什么 `tool` 不能改成 `user` 还留着 `tool_call_id`
 
-    上游只认 `system` / `user` / `assistant` 三种角色。把 `tool` 直接
-    改名为 `user` 却**保留 `tool_call_id`**，产出的是
+def _image_url_of(block: dict) -> str:
+    """从图片段里挖出可直传的 url（OpenAI / Responses 形态）。
 
-        {"role": "user", "tool_call_id": "call_1", "content": "..."}
+    只放行 `data:` 与 `http(s)://`：`file_id` 这类引用上游取不到，
+    留着只会让整条请求 400。
+    """
+    raw = block.get("image_url")
+    if isinstance(raw, dict):
+        url = raw.get("url")
+    elif isinstance(raw, str):
+        url = raw
+    else:
+        url = block.get("url") or block.get("image")
+    if not isinstance(url, str) or not url:
+        return ""
+    head = url[:8].lower()
+    if head.startswith("data:") or head.startswith(("http://", "https://")):
+        return url
+    return ""
 
-    这不符合 OpenAI 协议（`tool_call_id` 只允许出现在 `role=tool` 里），
-    严格校验的上游直接 400。而 agent 多轮任务的主路径**必然**走这条路。
 
-    正确做法（与 `loomy/gateway.py:normalize_messages` 一致）：
-    把工具结果包成带调用标识的文本，再以 `user` 身份发出 ——
-    模型能看出「这是哪次调用的结果」，也会照此决定下一步，
-    这比丢给模型一段孤立文本可靠得多（否则它会重复调同一个工具）。
+def _normalize_parts(content: list, *, vision: bool | None = None) -> list:
+    """把 content 数组规范成上游认的 part 形态。
 
-    其余规则：
-      * `developer` → `system`；未知角色丢弃
-      * `system` **全部前置**（中途出现的 system 会失去指令权重）
-      * assistant 的 `tool_calls` 转成结构化 JSON 代码块，
-        而不是删掉 —— 删了模型就不知道上一轮调过什么
+    文本段统一成 `{"type":"text","text":...}`（上游对 `input_text` /
+    `output_text` 的接受度不如 `text` 稳），图片段统一成
+    `{"type":"image_url","image_url":{"url":...}}`。
+
+    `vision` 是模型的视觉能力：`False` 时**丢弃**图片段（发给非视觉模型
+    只会 400），`None`（能力未知）时保守地丢弃 —— 宁可少一圈能力，
+    也不要把一条本来能通的对话打成 400。
+    audio / file 等上游没有对应通道的类型一律丢弃。
+    """
+    keep_images = bool(vision)
+    parts: list = []
+    for block in content:
+        if isinstance(block, str):
+            if block:
+                parts.append({"type": "text", "text": block})
+            continue
+        if not isinstance(block, dict):
+            continue
+        kind = str(block.get("type") or "")
+        if kind in _TEXT_PART_KINDS or not kind:
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                parts.append({"type": "text", "text": text})
+            continue
+        if kind in _IMAGE_PART_KINDS:
+            if not keep_images:
+                logger.debug("小浣熊：模型不支持视觉，丢弃 %s 块", kind)
+                continue
+            url = _image_url_of(block)
+            if url:
+                parts.append({"type": "image_url",
+                              "image_url": {"url": url}})
+            else:
+                logger.debug("小浣熊：图片段里挖不到可直传的 url，丢弃")
+            continue
+        # audio / file / 未知类型：上游没有对应通道，丢弃
+    return parts
+
+
+def normalize_messages(raw, *, vision: bool | None = None) -> list[dict]:
+    """把 messages 归一成上游**实测接受**的形态（尽量保真，不做破坏性改写）。
+
+    ## 2026-12-26 真机复测推翻了这里的旧结论
+
+    旧实现的三条断言都是错的，逐项用暗号法（把要验证的能力做成唯一能决定
+    答案的条件）在真上游验证过：
+
+    | 旧断言 | 实测结果 |
+    |---|---|
+    | 上游只认 system/user/assistant | `developer` 生效（暗号 ZQ7 ✅） |
+    | `role=tool` 必须降级成 user 文本 | 原生 `role=tool` 生效（暗号 42 ✅） |
+    | 图片块必须丢弃（只支持 chat 模型） | 带图问「左半右半颜色」→ 答「红色，蓝色」✅ |
+
+    降级的代价是实打实的：把 `tool_calls` 捏成 ``[上一轮你调用过的工具]``
+    代码块、把 tool 结果包成 ``[tool result for call_1]`` 文本之后，模型
+    拿不到 `tool_call_id`，只能靠文本猜是哪次调用的结果 —— agent 多轮
+    任务里会重复调同一个工具、或把上一个工具的结果对到下一次调用上。
+
+    ## 现在的规则（保真优先）
+
+      * `developer` → `system`（语义等价，system 兼容面更宽）；
+      * `tool` / `function` → 保持 `tool`，**保留 `tool_call_id`**；
+      * `assistant.tool_calls` **原样保留**（含 id / type / arguments 字符串），
+        不再捏成 markdown 代码块；
+      * `content` 数组：**含图片时保留数组形态**（上游认 image_url）；
+        纯文本时压平成字符串（不需要数组时少一层结构，前缀缓存更稳）；
+      * `system` 全部前置（中途出现的 system 会失去指令权重）；
+      * 未知角色丢弃（上游会 400）。
+
+    ## 图片为什么由 `vision` 决定而不是一律放行
+
+    `/model_catalog` 里 11 个模型 `tags` 含 `vision`（真机带图返回 200 且
+    答对了图上颜色），但 `raccoon-19b265` / `raccoon-405a1c` 没有这个 tag。
+    一律放行会让图片在非视觉模型上变成 400；一律丢弃则把视觉能力关在
+    网关里。所以由调用方按模型能力传 `vision`，未知时保守丢弃。
     """
     if not isinstance(raw, list):
         return []
@@ -237,70 +372,85 @@ def normalize_messages(raw) -> list[dict]:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").strip().lower()
-        tool_hint = ""
         if role == "developer":
             role = "system"
-        elif role in ("tool", "function"):
-            role = "user"
-            tcid = str(item.get("tool_call_id") or item.get("name") or "").strip()
-            raw_c = item.get("content")
-            text = raw_c if isinstance(raw_c, str) else ""
-            if not text and isinstance(raw_c, list):
-                text = "".join(str(b.get("text") or "") for b in raw_c
-                               if isinstance(b, dict))
-            tool_hint = ("[tool result%s]\n%s"
-                         % (" for " + tcid if tcid else "", text))
+        elif role == "function":
+            # 老的 function 角色：上游不认，但内容是工具结果 ——
+            # 只有当它自带 tool_call_id 时才值得保成 tool，否则丢弃。
+            if item.get("tool_call_id") or item.get("name"):
+                role = "tool"
         if role not in _UPSTREAM_ROLES:
             continue
 
-        content = tool_hint or item.get("content")
+        content = item.get("content")
+
         if isinstance(content, list):
-            parts = []
-            for block in content:
-                if isinstance(block, dict):
-                    if block.get("type") in ("text", "input_text", "output_text"):
-                        parts.append(str(block.get("text") or ""))
-                    elif block.get("type") == "image_url":
-                        # 小浣熊目录只有 chat 模型，图片块丢弃而不是冒 400
-                        logger.debug("小浣熊：丢弃 image_url 块")
-                elif isinstance(block, str):
-                    parts.append(block)
-            content = "".join(parts)
+            parts = _normalize_parts(content, vision=vision)
+            # ⚠️ 判据必须是「归一后**真的**还有图片」，不能用原始的
+            # `_has_image_parts()`：`file_id` 这类取不到的引用会在
+            # `_normalize_parts` 里被丢掉，此时若仍按「有图」保留数组形态，
+            # 发出去就是纯文本数组 —— 多一层结构、前缀缓存更难命中。
+            kept_image = any(p.get("type") == "image_url" for p in parts)
+            if kept_image:
+                content = parts            # 含图：保留数组（上游认 image_url）
+            else:
+                # 纯文本（或图片已被丢弃）：压平成字符串。上游对「纯文本
+                # 数组」也接受，但压平之后 body 更小、不同客户端的 part
+                # 命名差异也被抹平了。
+                content = "".join(str(p.get("text") or "") for p in parts
+                                  if p.get("type") == "text")
+                if not content:
+                    content = None
 
         # ⚠️ `content is None` 不能直接丢：标准 OpenAI 的 assistant 工具调用
         # 就是 `{"role":"assistant","content":null,"tool_calls":[...]}`。
-        # 这里必须先看有没有 tool_calls，否则整条消息被丢弃 —— 模型
-        # 下一轮看不到自己调过什么，会重复调同一个工具。
         if content is None:
-            if role != "assistant" or not isinstance(item.get("tool_calls"), list):
+            keep = ((role == "assistant"
+                     and isinstance(item.get("tool_calls"), list)
+                     and item["tool_calls"])
+                    or (role == "tool"
+                        and bool(str(item.get("tool_call_id") or "").strip())))
+            if not keep:
                 continue
 
-        if role == "assistant" and isinstance(item.get("tool_calls"), list):
-            calls = []
-            for call in item["tool_calls"]:
-                if not isinstance(call, dict):
-                    continue
-                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-                args = fn.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except Exception:  # noqa: BLE001 - 保留原串，别丢信息
-                        pass
-                calls.append({"name": fn.get("name") or "unknown",
-                              "arguments": args if args is not None else {}})
-            if calls:
-                prev = content if isinstance(content, str) else ""
-                block = json.dumps(calls, ensure_ascii=False)
-                content = ("%s\n\n[上一轮你调用过的工具]\n```json\n%s\n```\n"
-                           "这些调用已经执行完毕，结果在下面以 [tool result] 开头给出。"
-                           % (prev, block)).strip()
+        message: dict = {"role": role, "content": content}
 
-        if isinstance(content, str) and not content.strip():
+        if role == "assistant":
+            calls = item.get("tool_calls")
+            if isinstance(calls, list):
+                kept_calls = []
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    args = fn.get("arguments")
+                    # arguments 必须是**字符串**（OpenAI 协议）。若上游/上层
+                    # 给的是 dict，序列化回去 —— 直接透传 dict 会被严格校验拒掉。
+                    if isinstance(args, (dict, list)):
+                        args = json.dumps(args, ensure_ascii=False)
+                    kept_calls.append({
+                        "id": str(call.get("id") or ""),
+                        "type": str(call.get("type") or "function"),
+                        "function": {"name": str(fn.get("name") or "unknown"),
+                                     "arguments": args if isinstance(args, str) else "{}"},
+                    })
+                if kept_calls:
+                    message["tool_calls"] = kept_calls
+
+        elif role == "tool":
+            # `tool_call_id` 是 tool 消息与 assistant.tool_calls 的唯一关联键，
+            # 丢了它模型就不知道这是哪次调用的结果。
+            tcid = str(item.get("tool_call_id") or "").strip()
+            if tcid:
+                message["tool_call_id"] = tcid
+            name = str(item.get("name") or "").strip()
+            if name:
+                message["name"] = name
+
+        if isinstance(content, str) and not content.strip() and \
+                not message.get("tool_calls"):
             continue
-        message = {"role": role, "content": content}
-        # `tool_call_id` / `name` 只在原始角色仍是 tool 时才合法 —— 上面已经
-        # 把内容并进文本，这里一律不再透传，避免产出非法消息。
+
         if role == "system":
             systems.append(message)
         else:
@@ -335,24 +485,40 @@ def prepare_body(body: dict) -> dict:
     上游若不认这个字段，多传一个未知参数通常无害（多数实现会忽略）。
     """
     out = dict(body)
+    model = str(out.get("model") or "")
+    # ⚠️ `allow_fetch=False`：请求主路径上只读缓存，绝不在转发链里
+    # 开 Session / 打一次目录接口（理由见 `capabilities_of` 的 docstring）。
+    caps = capabilities_of(model, allow_fetch=False)
+
     level = thinking_level_of(out)
     if level:
-        out["raccoon_thinking_level"] = level
-    out["messages"] = normalize_messages(body.get("messages"))
-    _trace_cache_prefix(out.get("messages"))
-    if not out["messages"]:
+        converged = _converge_level(level, caps)
+        if converged:
+            out["raccoon_thinking_level"] = converged
+        else:
+            # 模型不支持关闭思考（`can_disable=False`）且下游要的就是 off：
+            # 不改写，让上游用它自己的 default_level —— 硬塞一个它没有的
+            # 档位只会静默跑成别的强度。
+            out.pop("raccoon_thinking_level", None)
+            logger.debug("小浣熊模型 %s 不支持挡位 %s，沿用上游默认", model, level)
+
+    msgs = normalize_messages(body.get("messages"), vision=caps.get("vision"))
+    out["messages"] = msgs
+    _trace_cache_prefix(msgs)
+    if not msgs:
         # ⚠️ 不要静默塞一句 "hi"。
         #
         # 触发这里的两类输入都**不该被悄悄改写**：
-        #   1. 只带图片的用户消息 —— 小浣熊目录只有 chat 模型，
-        #      图片块在 normalize 时被丢弃，于是整条消息变空。
-        #      换成 "hi" 会得到一个「凭空回答 hi」的诡异响应。
+        #   1. 只带图片的用户消息 —— 若模型不支持图片，图片块在 normalize
+        #      时被丢弃，于是整条消息变空。换成 "hi" 会得到一个「凭空回答」。
         #   2. 客户端传了非法 messages —— 明确报错比伪造请求有用。
         #
         # 抛 `ValueError`，由 `_forward` 转成 400 给调用方。
         raise ValueError("messages 归一后为空：请检查是否只发送了不受支持的"
-                         "消息类型（本平台目录只有 chat 模型，图片块会被丢弃）")
+                         "消息类型（如 audio / file 段，或图片发给了非视觉模型）")
     if out.get("stream"):
+        # ⚠️ 用 setdefault 而不是整体替换：调用方可能已经带了 `include_usage`
+        # 或厂商扩展键（实测上游对未知键宽容），替换会把它们一起抹掉。
         options = out.get("stream_options")
         options = dict(options) if isinstance(options, dict) else {}
         options.setdefault("include_usage", True)
@@ -469,6 +635,250 @@ def thinking_level_of(body: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 模型能力（视觉 / 思考档位集合）
+# ---------------------------------------------------------------------------
+#
+# 上游 `/model_catalog` 每个模型都带 `tags`（含 `vision`）与
+# `params.raccoon_thinking.display_levels`，但网关不能为每条请求都拉一次
+# 目录（那是每轮多一次上游往返，还会被计入风控频率）。所以这里做一层
+# 进程内缓存：**按需拉一次、TTL 内复用、拉失败就退回保守默认**。
+#
+# 2026-12-26 真机实测的档位集合并不整齐（所以不能全局硬编五档）：
+#
+#     sn-sensenova-6-9-flash       level_1, level_3, level_5
+#     sn-sensenova-6-8-flash-lite  level_1, level_2, level_4, level_5
+#     sn-minimax-m4                全五档
+#     sn-glm-5-4                   level_1, level_3, level_5
+#
+# 传一个模型没列的档位（如给 sensenova-6-9 传 level_2）上游**不报错**，
+# 会静默按最接近的档位跑 —— 于是用户选「低思考」实际拿到的是别的强度，
+# 计费也对不上。这里按模型真实集合做收敛：向上就近取它有的档位，
+# 「off」只在 `can_disable` 为真时才保留（否则维持它自己的 default_level）。
+
+#: 目录缓存的 TTL（秒）。上游目录变动不频繁，10 分钟足够新。
+_CAPABILITY_TTL_SECONDS = 600
+
+_capability_lock = threading.Lock()
+#: `{model_name: {"levels": frozenset[str], "can_disable": bool,
+#:                 "default_level": str, "vision": bool}}`
+_capability_cache: dict[str, dict] = {}
+_capability_fetched_at: float = 0.0
+#: 拉取失败后的退避时间（秒）—— 别让坏凭证把每条请求都拖成一次失败的目录调用。
+_CAPABILITY_RETRY_SECONDS = 60
+_capability_failed_at: float = 0.0
+
+
+def _parse_capabilities(models: list[dict]) -> dict[str, dict]:
+    """`client.fetch_models()` 的扁平结果 -> 能力表。
+
+    `fetch_models` 已经把 `params` 拍平成 `context_window` / `max_tokens` /
+    `tags`，但**没有**带 `raccoon_thinking` 的档位集合（那是 `params` 里的
+    嵌套结构）。这里从原始条目里取 —— 所以调用方传的是
+    `client.fetch_models(..., raw=True)` 或直接走 `_catalog_capabilities()`。
+    """
+    out: dict[str, dict] = {}
+    for item in models or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        thinking = item.get("raccoon_thinking")
+        thinking = thinking if isinstance(thinking, dict) else {}
+        levels = thinking.get("display_levels")
+        level_set = frozenset(
+            str(d.get("value")).strip().lower()
+            for d in (levels or [])
+            if isinstance(d, dict) and str(d.get("value") or "").strip())
+        tags = item.get("tags") or []
+        out[name] = {
+            "levels": level_set,
+            "can_disable": bool(thinking.get("can_disable")),
+            "default_level": str(thinking.get("default_level") or "").strip().lower(),
+            "vision": any(str(t).lower() == "vision" for t in tags),
+        }
+    return out
+
+
+def _catalog_capabilities(token: str, realm: str,
+                          account_id: int | None = None) -> dict[str, dict]:
+    """拉一次目录并解析出能力表（网络段，可能在 `to_thread` 里跑）。"""
+    from admin.platform.raccoon.core import client as _client
+    from admin.platform.raccoon.core import endpoints as _ep
+
+    url = _ep.llm_base_of(realm) + _ep.MODELS_PATH
+    data = _client.request_json("GET", url, token=token, realm=realm,
+                                account_id=account_id)
+    categories = (data or {}).get("categories") if isinstance(data, dict) else None
+    flat: list[dict] = []
+    for cat in categories or []:
+        for item in cat.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            params = item.get("params") if isinstance(item.get("params"), dict) else {}
+            flat.append({
+                "name": item.get("name") or item.get("model_name"),
+                "tags": item.get("tags") or [],
+                "raccoon_thinking": params.get("raccoon_thinking"),
+            })
+    return _parse_capabilities(flat)
+
+
+def capabilities_of(model: str, *, allow_fetch: bool = True) -> dict:
+    """取某个模型的能力（缓存命中则零网络）。
+
+    ## `allow_fetch=False`：只读缓存，绝不触发 IO
+
+    `prepare_body` 是**请求主路径上的纯函数**：它被 `_forward` 调用时，
+    调用方可能已经持有数据库 Session、也可能在测试/离线环境里完全
+    没有可用的号池。若它顺手去开 `SessionLocal()` 并打一次上游，
+    后果是：
+
+      * 每条请求多一次「选号 + 目录拉取」，把号池租约和上游频率都占掉；
+      * 无号的部署（账号还没导入）会**每条请求都失败一次**再退回默认；
+      * 单元测试里会真的发起网络调用（`socket` 被 patch 时直接炸）。
+
+    所以默认走 `allow_fetch=True`（给预热/显式刷新用），而
+    `prepare_body` 传 `False`：只看缓存，没有就用保守默认。
+    缓存由 `warm_capabilities()` 在请求之外（导入后 / 定时任务）预热。
+
+    **绝不抛异常**：拿不到就返回空 dict（= 不认图片、档位不收敛），
+    因为能力查询是优化项，不能因为它失败就把一条本来能通的对话打成 500。
+    """
+    global _capability_cache, _capability_fetched_at, _capability_failed_at
+
+    name = str(model or "").strip()
+    now = time.time()
+    with _capability_lock:
+        if _capability_cache and now - _capability_fetched_at < _CAPABILITY_TTL_SECONDS:
+            cached = _capability_cache.get(name)
+            if cached is not None:
+                return cached
+            # 缓存里有别的模型但没有这一个：说明目录变了（新上线的模型）。
+            # 不立刻重拉，按保守默认走，等 TTL 到期再刷新。
+            return {}
+        if not allow_fetch:
+            return {}
+        if _capability_failed_at and now - _capability_failed_at < _CAPABILITY_RETRY_SECONDS:
+            return {}
+
+    fetched = _load_capabilities()
+    if fetched is None:
+        with _capability_lock:
+            _capability_failed_at = time.time()
+        return {}
+    with _capability_lock:
+        _capability_cache = fetched
+        _capability_fetched_at = time.time()
+        _capability_failed_at = 0.0
+        return _capability_cache.get(name, {})
+
+
+def warm_capabilities(force: bool = False) -> dict:
+    """预热模型能力缓存（**在请求路径之外**调用）。
+
+    调用点：
+      * 导入 / 扫码入库之后（那些路径本来就持有已登录的账号）；
+      * `raccoon_keepalive` 定时任务；
+      * 控制台的「刷新额度」。
+
+    返回缓存表（失败时为空 dict，不抛）。`force=True` 时忽略 TTL。
+    """
+    global _capability_cache, _capability_fetched_at, _capability_failed_at
+
+    now = time.time()
+    with _capability_lock:
+        if (not force and _capability_cache
+                and now - _capability_fetched_at < _CAPABILITY_TTL_SECONDS):
+            return dict(_capability_cache)
+    fetched = _load_capabilities()
+    if not fetched:
+        with _capability_lock:
+            _capability_failed_at = time.time()
+        return {}
+    with _capability_lock:
+        _capability_cache = fetched
+        _capability_fetched_at = time.time()
+        _capability_failed_at = 0.0
+        return dict(_capability_cache)
+
+
+def _load_capabilities() -> dict[str, dict] | None:
+    """从号池取一个可用账号，拉一次目录。失败返回 `None`。
+
+    用**独立短连接 Session**：这个过程可能发生在任意请求的线程里，
+    不能借用调用方的 Session（会与记账 / 选号的事务互相干扰）。
+    """
+    try:
+        from admin.db import SessionLocal
+        from admin.platform import shared
+        from admin.platform.raccoon.core import client as _client
+        from admin.platform.raccoon.services import accounts as _acc
+
+        with SessionLocal() as db:
+            account = shared.select_account(
+                db, storage=_acc.PLATFORM, realm="cn")
+            if account is None:
+                return None
+            try:
+                data = _acc.ensure_token(db, account)
+            except _client.UpstreamError:
+                return None
+            token = _acc.token_of(data)
+            if not token:
+                return None
+            caps = _catalog_capabilities(token, _acc.realm_of(account),
+                                         int(account.id or 0))
+            return caps or None
+    except Exception as exc:  # noqa: BLE001 - 能力探测失败绝不打断请求
+        logger.debug("小浣熊模型能力拉取失败：%s", type(exc).__name__)
+        return None
+
+
+def _converge_level(level: str, caps: dict) -> str:
+    """把下游要的档位收敛到该模型**真实支持**的档位。
+
+    ## 为什么必须收敛（2026-12-26 实测）
+
+    给 `sn-sensenova-6-9-flash`（只有 level_1/3/5）传 `level_2`，上游回
+    200 而不是 400 —— 它按最接近的档位静默跑了。用户在下游选「低思考」，
+    实际拿到的强度是未知的，`reasoning_tokens` 也对不上预期。
+
+    收敛规则：
+      * 档位在模型集合里 → 原样；
+      * `off` → 模型 `can_disable` 为真才给，否则**返回空串**（不改写，
+        让上游用它自己的 `default_level`，那才是它真正会跑的值）；
+      * 其余 → 在模型集合里找**数值最近**的档位（低→高就近取，避免
+        用户选「低」却拿到「Max」）；
+      * 模型集合为空（能力未知）→ 原样返回，不做猜测。
+    """
+    if not level:
+        return ""
+    levels = caps.get("levels") or frozenset()
+    if not levels:
+        return level
+    if level in levels:
+        return level
+    if level == "off":
+        return "off" if caps.get("can_disable") else ""
+    # level_N -> 数值距离最近的可用档位
+    try:
+        want = int(level.rsplit("_", 1)[-1])
+    except (ValueError, IndexError):
+        return level
+    best: tuple[int, str] | None = None
+    for candidate in levels:
+        try:
+            num = int(candidate.rsplit("_", 1)[-1])
+        except (ValueError, IndexError):
+            continue
+        delta = abs(num - want)
+        if best is None or delta < best[0]:
+            best = (delta, candidate)
+    return best[1] if best else level
+
+
+# ---------------------------------------------------------------------------
 # 选号与调用
 # ---------------------------------------------------------------------------
 def _attempt(db, request, key, body: dict, realm: str):
@@ -534,11 +944,13 @@ def _attempt(db, request, key, body: dict, realm: str):
             # 客户端参数错（400/422）与账号无关：换号必然同样失败，
             # 立即停止，避免把健康号逐个排掉。
             #
-            # ⚠️ 但 auth/quota/rate 必须继续换号 —— 上游可能用 HTTP 400
-            # 承载业务码 401xx（`_classify(40101, 400)` = auth）。
+            # ⚠️ 但 auth/quota/rate/**banned** 必须继续换号 —— 上游可能用
+            # HTTP 400 承载业务码 401xx（`_classify(40101, 400)` = auth）；
+            # 200109 是 **账号级** 封禁，换号正是唯一有效的处置。
             # 无条件 break 会让「这个号废了」变成「整次请求失败」，
             # 与上面 docstring 写的「auth → 换号重试」直接矛盾。
-            if exc.status in (400, 422) and exc.kind not in ("auth", "quota", "rate"):
+            if exc.status in (400, 422) and exc.kind not in (
+                    "auth", "quota", "rate", "banned"):
                 break
         except Exception as exc:  # noqa: BLE001
             shared.release(account)
@@ -1131,6 +1543,14 @@ async def list_models(request):
                 # 能力元数据（上游 tags / 上下文），同步后进 upstream_metadata，
                 # 模型配置页的标签与 tooltip 都用得上。
                 "tags": m.get("tags") or [],
+                # ## 视觉能力显式标注
+                #
+                # 上游用 `tags` 里的 `vision` 表达这件事，但下游客户端不会去
+                # 解析标签数组。`capabilities.vision` 让客户端一眼能判断
+                # 「这个模型能不能收图」—— 网关也确实按它决定放不放图片。
+                "capabilities": {
+                    "vision": "vision" in [str(t).lower() for t in (m.get("tags") or [])],
+                },
                 "maxInputTokens": m.get("context_window"),
                 "maxOutputTokens": m.get("max_tokens"),
                 "visible": bool(m.get("visible", True))}
