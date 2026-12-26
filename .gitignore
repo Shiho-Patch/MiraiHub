@@ -472,6 +472,7 @@ _tmp/
 wb-runtime-check-*/
 !tests/test_dumate_offline.py
 !tests/test_qwenwork_offline.py
+!tests/test_wps_lingxi_catalog.py
 
 # 已安装的平台插件（zip 装进来的，升级仓库时不该被覆盖/提交）
 /plugins/

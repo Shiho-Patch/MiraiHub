@@ -297,6 +297,55 @@ def fetch_profile(cookie: str) -> dict:
 
 def fetch_plans(cookie: str, base: str = "") -> list[dict]:
     """拉模型目录（plans + models）。失败返回空列表，由调用方回落快照。"""
+    target = base or endpoints.base_of()
+    try:
+        data = request_json(target + endpoints.PLANS_PATH,
+                            headers=endpoints.account_headers(cookie, target),
+                            what="plans")
+    except UpstreamError as exc:
+        logger.debug("灵犀模型目录拉取失败：%s", exc.message)
+        return []
+    payload = data.get("data") if isinstance(data.get("data"), dict) else {}
+    out: list[dict] = []
+    for item in (payload.get("plans") or []):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        efforts = item.get("reasoning_efforts")
+        out.append({
+            "id": key,
+            "name": str(item.get("name") or key),
+            "description": str(item.get("desc") or ""),
+            "context_window": item.get("max_context_tokens") or 1048576,
+            "max_tokens": item.get("max_new_tokens") or 65536,
+            "multiplier": "模式",
+            "reasoning": True,
+            "efforts": [str(x) for x in efforts] if isinstance(efforts, list) else [],
+            "vision": bool(item.get("support_multimodal")),
+        })
+    for item in (payload.get("models") or []):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        efforts = item.get("reasoning_efforts")
+        out.append({
+            "id": key,
+            "name": str(item.get("name") or key),
+            "description": str(item.get("desc") or item.get("intro") or ""),
+            "context_window": item.get("max_context_tokens") or 1048576,
+            "max_tokens": item.get("max_new_tokens") or 65536,
+            "multiplier": str(item.get("multiplier") or ""),
+            "reasoning": bool(efforts),
+            "efforts": [str(x) for x in efforts] if isinstance(efforts, list) else [],
+            "vision": bool(item.get("support_multimodal")),
+        })
+    return out
+
+
 def list_sessions(cookie: str, *, base: str = '', limit: int = 50,
                   session_types: str = 'cowork_client') -> list[dict]:
     """列出账号的历史会话（`GET /api/public/v1/session_list`）。
