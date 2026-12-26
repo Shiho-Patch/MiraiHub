@@ -67,7 +67,10 @@ def client():
     state.reset()
     state.mark_ready()
     # 不进 with：不触发 startup（建库 / SSL 预热），本组用例不碰数据库。
-    return TestClient(server.app, raise_server_exceptions=False)
+    # 默认 client=('testclient', 50000) 不是回环地址；本地运行时的控制台分支
+    # 现在只放行真实回环请求，所以这里显式模拟 127.0.0.1。
+    return TestClient(server.app, raise_server_exceptions=False,
+                      client=("127.0.0.1", 50000))
 
 
 @pytest.fixture()

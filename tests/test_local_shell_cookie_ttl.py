@@ -42,14 +42,20 @@ DESKTOP_DAYS = 30
 PASSWORD_HOURS = 4
 
 
-def _request(headers: dict) -> Request:
-    """最小 Starlette Request：够 login_session / _attach_auth_cookies 用。"""
+def _request(headers: dict, client=("127.0.0.1", 50000)) -> Request:
+    """最小 Starlette Request：够 login_session / _attach_auth_cookies 用。
+
+    桌面/安卓壳的真实免登请求来自 127.0.0.1；回环限制回归见下组用例。
+    """
     scope = {
         "type": "http",
         "method": "GET",
         "path": "/api/login/session",
         "query_string": b"",
         "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "scheme": "http",
+        "server": ("127.0.0.1", 8790),
+        "client": client,
     }
     return Request(scope)
 
@@ -179,6 +185,24 @@ class LocalShellCookieTtlTests(unittest.TestCase):
 
         with self.assertRaises(HTTPException):
             verify_admin_token(self._shell_token())
+
+    def test_shell_token_only_accepted_from_loopback(self):
+        """本机壳令牌仅限真实回环请求；局域网直连或经本机反代转发的远端都拒。"""
+        self._local_runtime(True)
+        self._settings()
+        from admin.config import settings
+        from admin.security import verify_admin_token
+
+        with patch.object(settings, "TRUSTED_PROXY_IPS", "127.0.0.1,::1"):
+            token = self._shell_token()
+            self.assertIs(verify_admin_token(token, request=_request({}))["local_shell"], True)
+            for headers, client in (
+                ({}, ("192.168.1.50", 50000)),
+                ({"X-Real-IP": "203.0.113.9"}, ("127.0.0.1", 50000)),
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    verify_admin_token(token, request=_request(headers, client=client))
+                self.assertEqual(ctx.exception.status_code, 401)
 
     def test_cookie_ttl_helper_is_pure(self):
         """纯函数：不落库、不改 env —— 连续调用结果稳定。"""

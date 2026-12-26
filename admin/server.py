@@ -2188,9 +2188,12 @@ def _is_https(request: Request) -> bool:
 
 
 def _console_allowed(request: Request) -> bool:
-    """是否向该请求下发完整控制台：本地运行时，或带有效会话 Cookie。"""
+    """是否向该请求下发完整控制台：本机回环的本地运行时，或带有效会话 Cookie。"""
     if _local_runtime():
-        return True
+        from admin.client_ip import is_loopback_request
+
+        if is_loopback_request(request):
+            return True
     from admin.security import verify_admin_token
     try:
         verify_admin_token(request.cookies.get(_ADMIN_COOKIE), request=request,
@@ -2235,12 +2238,15 @@ def admin_index(request: Request):
     # （用户看到的「一直闪 + 一直提示未登录」）。URL 换票不依赖任何 JS 回调。
     boot = request.query_params.get("token") or ""
     if boot:
+        from admin.client_ip import is_loopback_request
+
         try:
             import jwt as _jwt
             payload = _jwt.decode(boot, settings.JWT_SECRET, algorithms=["HS256"])
         except Exception:  # noqa: BLE001 - 令牌坏了就当没带
             payload = None
-        if isinstance(payload, dict) and payload.get("local_shell") is True:
+        if (isinstance(payload, dict) and payload.get("local_shell") is True
+                and _local_runtime() and is_loopback_request(request)):
             device_id, new_device = _ensure_device_id(request)
             resp = RedirectResponse(url="/admin?desktop=1", status_code=303)
             _attach_auth_cookies(resp, request, boot, device_id, new_device)

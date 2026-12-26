@@ -28,14 +28,6 @@ def pytest_configure(config):
     for name, value in values.items():
         patch.setenv(name, value)
 
-    def unavailable(*args, **kwargs):
-        raise AssertionError('refresh tests must use synthetic network responses')
-
-    for name in ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'gethostbyaddr'):
-        patch.setattr(socket, name, unavailable)
-    for name in ('connect', 'connect_ex', 'bind', 'sendto'):
-        patch.setattr(socket.socket, name, unavailable)
-
     from admin.platform import loader
 
     patch.setattr(loader, 'BUILTIN', (
@@ -44,3 +36,22 @@ def pytest_configure(config):
         'admin.platform.xingchi',
     ))
     loader.load_platforms()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    """禁掉这个目录里的真实网络，但不劫持整个 pytest 会话。
+
+    原来这些补丁在 pytest_configure 里做，会一直留到会话结束：后面的
+    TestClient 需要 socketpair，Windows 上 socketpair 会 bind 一个回环端口，
+    于是被这里的 bind 断言打穿，表现为「单跑全绿、全量跑 500」。
+    把补丁收进目录级 autouse fixture，只影响 xingchi_refresh 自己的用例。
+    """
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError('refresh tests must use synthetic network responses')
+
+    for name in ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'gethostbyaddr'):
+        monkeypatch.setattr(socket, name, unavailable)
+    for name in ('connect', 'connect_ex', 'bind', 'sendto'):
+        monkeypatch.setattr(socket.socket, name, unavailable)

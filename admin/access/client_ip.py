@@ -39,6 +39,32 @@ def request_ip(request) -> str:
     return str(peer)
 
 
+def is_loopback_request(request) -> bool:
+    """Only genuine local requests: direct peer and effective client are loopback.
+
+    The desktop process listens on 0.0.0.0 and marks the whole process as a
+    client runtime.  Local-shell auth and console serving must therefore check
+    the request, not just the process: a trusted reverse proxy forwarding a
+    remote client via X-Real-IP/XFF is not local even when its socket peer is
+    127.0.0.1.
+    """
+    if request is None:
+        return False
+    client = getattr(request, "client", None)
+    direct = getattr(client, "host", "") if client is not None else ""
+    try:
+        peer = ipaddress.ip_address(normalize_ip(direct))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if not peer.is_loopback:
+        return False
+    try:
+        effective = ipaddress.ip_address(normalize_ip(request_ip(request)))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return effective.is_loopback
+
+
 def is_trusted_proxy(ip: str) -> bool:
     """该地址是否在可信代理列表里（IP 或 CIDR，与 request_ip 同一份配置）。
 

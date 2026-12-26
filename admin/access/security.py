@@ -132,7 +132,13 @@ def verify_admin_token(token: str | None, request: Request | None = None,
 
     # 本地壳（桌面 / 安卓 WebView）：由本机桥接签发的 `local_shell` 令牌，
     # 不落会话表。生产环境 env_guard.local_runtime() 恒 False，这条分支不可达。
+    # 桌面进程监听 0.0.0.0 供局域网使用：还必须确认这次请求确实来自本机回环，
+    # 否则远程 IP:port 访客也能靠进程级运行时开关免登。
     if payload.get("local_shell") is True and env_guard.local_runtime():
+        from admin.client_ip import is_loopback_request
+
+        if not is_loopback_request(request):
+            raise HTTPException(status_code=401, detail="本机免登仅限本机访问")
         return payload
 
     if "exp" not in payload:

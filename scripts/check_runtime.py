@@ -62,7 +62,7 @@ def main():
 
         try:
             with patch.object(rollup, 'start_backfill_thread', side_effect=check_backfill_schema), \
-                    TestClient(app) as client:
+                    TestClient(app, client=('127.0.0.1', 50000)) as client:
                 assert backfill_schema_ready == [True], 'rollup must start after both tables are created'
                 assert client.get('/api/app/version').status_code == 200
                 assert client.get('/admin').status_code == 200
