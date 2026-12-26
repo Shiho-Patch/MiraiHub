@@ -647,6 +647,16 @@ app.add_middleware(LifecycleMiddleware)
 
 app.add_middleware(IPBlockMiddleware)
 
+# 出口 Retry-After 截断（admin/networking/retry_cap.py）。
+#
+# **位置**：靠外，但不越到 AbuseGuard 之外 —— 它要覆盖 IP 封禁、排空、准入
+# 队列写出的 429/503，那些才是真正带长 Retry-After 的地方。
+#
+# **默认不挂**：`RETRY_AFTER_CAP=0` 时直接 return，等于没有这一层（零开销、
+# 零行为变化）。启用后只改回给客户端的头，不动任何内部冷却逻辑。
+from admin.networking.retry_cap import install as _install_retry_cap
+_install_retry_cap(app)
+
 # 异常行为守卫必须注册在**最后**（= 最外层）。
 #
 # 原因：`add_middleware` 是前插，越晚注册越靠外。守卫要在所有业务逻辑之前

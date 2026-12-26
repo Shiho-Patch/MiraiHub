@@ -246,6 +246,57 @@ class Settings:
     # 配合上项：跳过 harness 压缩，只做零宽脱敏（保留 system 原文，误拦风险略高）
     ANTHROPIC_NO_COMPACT = os.getenv("ADMIN_ANTHROPIC_NO_COMPACT", "0") == "1"
 
+    # ---------- 出口 Retry-After 截断（admin/networking/retry_cap.py） ----------
+    #: 回给客户端的 ``Retry-After`` 上限（秒）。0 = 不截断（默认，保持旧行为）。
+    #:
+    #: 为什么需要：额度耗尽时网关内部会把账号冷却到「上游 reset_at」，
+    #: 那个时刻可能是几小时后。号池是健康的（下一个账号就能接），但客户端
+    #: 看到几小时的 Retry-After 会直接挂起 —— OpenCode 钳到 900s 后连问三次，
+    #: 一次 429 就坐等 45 分钟；Claude Code / Codex 的 SDK 则整轮休眠。
+    #:
+    #: **默认 0 = 不改变线上行为**：这一层只改回给客户端的头，一旦有平台依赖
+    #: 长 Retry-After 做退避，截断会让它更频繁地打回来。要启用就设 60
+    #: （建议 30~120），随时可设回 0 回退。
+    RETRY_AFTER_CAP = int(os.getenv("ADMIN_RETRY_AFTER_CAP", "0") or 0)
+
+    #: 原地重试次数上限；-1 = 不覆盖，各平台内置的 ``MAX_ATTEMPTS`` 说了算。
+    #:
+    #: 「原地」= 同一个账号再问一遍。换号次数由号池预算单独管，不受它影响。
+    #: 与 ``RETRY_AFTER_CAP`` 不同，这项**默认不设**：现有 17 个平台的尝试次数
+    #: 是各自调过的（Trae 4、Loomy 8），一刀切会改变线上行为。
+    #: 为什么用 -1 而不是留空：0 是合法值（= 完全不原地重试），
+    #: 与「没配」必须区分得开。
+    RETRY_COUNT = int(os.getenv("ADMIN_RETRY_COUNT", "-1") or -1)
+
+    #: 值得原地重试的状态码，如 ``"429,500-599"``。空 = 各平台内置判断说了算。
+    RETRY_CODES = os.getenv("ADMIN_RETRY_CODES", "").strip()
+
+    #: 原样交给客户端的状态码：不原地重试，**也不换号**。
+    #:
+    #: 默认空 = 不干预，沿用各平台既有判断。**不要**默认填 401/402/403：
+    #: MiraiHub 现在的做法是「401/403 换号，换到健康号为止」，默认填上等于
+    #: 悄悄改掉产线行为。要收紧就显式配。
+    RETRY_PASS_CODES = os.getenv("ADMIN_RETRY_PASS_CODES", "").strip()
+
+    # ---------- 可逆占位符脱敏（admin/networking/masking.py） ----------
+    #: 总开关。**默认关**：这是有状态的功能（要维护值表），
+    #: 开着它意味着请求体被改写，必须由人显式确认要。
+    MASK_ENABLED = os.getenv("ADMIN_MASK_ENABLED", "0") == "1"
+
+    #: 启用的分类，逗号分隔；空 = 默认全集（API_KEY/PRIVATE_KEY/JWT/EMAIL/
+    #: ID_CARD/BANK_CARD/PHONE）。写错分类名不会报错——它只是不生效。
+    MASK_KINDS = os.getenv("ADMIN_MASK_KINDS", "").strip()
+
+    #: 自定义敏感词：整词精确替换（不区分大小写）。
+    MASK_WORDS = os.getenv("ADMIN_MASK_WORDS", "").strip()
+
+    #: 白名单：这些值永远不遮。适合「测试用假 key」这类不想被换掉的字面量。
+    MASK_ALLOW = os.getenv("ADMIN_MASK_ALLOW", "").strip()
+
+    #: 遮罩出错时的策略：``block``（默认，拦下请求）或 ``pass``（原样发出）。
+    #: 默认 block 的理由见 masking.py 模块 docstring 第 3 条。
+    MASK_ON_FAIL = os.getenv("ADMIN_MASK_ON_FAIL", "block").strip().lower()
+
     # 计费：后端未回传 credits 时，按 total_tokens * 系数 / 1000 估算（系数单位为「每千 token 积分」）
     COST_PER_TOKEN = float(os.getenv("ADMIN_COST_PER_TOKEN", "0.01"))
 

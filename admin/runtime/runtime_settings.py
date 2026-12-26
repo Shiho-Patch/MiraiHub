@@ -51,6 +51,8 @@ G_KEEP = "保活与封号复核"
 G_LOG = "记录与上游标识"
 G_LIFE = "定时任务与关停"
 G_MARVIS = "Marvis QIMEI 与本地纯签"
+G_RETRY = "重试与 Retry-After"
+G_MASK = "脱敏（可逆占位符）"
 ENV_FIELDS = {
     "QIMEI_PYTHON_GENERATOR_CONFIG": "",
     "QIMEI_PYTHON_GENERATOR_ENABLED": "1",
@@ -179,6 +181,34 @@ CATALOG: list[Field] = [
     Field("DRAIN_PROGRESS", "排空进度日志间隔（秒）", G_LIFE, "float",
           "排空期间每隔多久打一行「还剩几个请求」；0 = 不打印",
           0, 300, 1),
+    # ---- 重试与 Retry-After（admin/networking/retry_rules.py + retry_cap.py）----
+    Field("RETRY_AFTER_CAP", "回给客户端的 Retry-After 上限（秒）", G_RETRY, "int",
+          "额度耗尽时上游会说「等几小时」，客户端会照单全收直接挂起。"
+          "网关内部本就换号了，客户端不需要知道那么久。0 = 不截断（旧行为）",
+          0, 3600, 5),
+    Field("RETRY_COUNT", "原地重试次数（-1 = 各平台内置）", G_RETRY, "int",
+          "「原地」= 同一个账号再问一遍；换号次数由号池预算单独管。"
+          "-1 表示沿用各平台自己的 MAX_ATTEMPTS，不改线上行为",
+          -1, 10, 1),
+    Field("RETRY_CODES", "值得原地重试的状态码", G_RETRY, "str",
+          "如 429,500-599。留空 = 各平台内置判断；填了就只重试列出的码"
+          "（不在列表里的仍可换号，换号是另一回事）"),
+    Field("RETRY_PASS_CODES", "直接交给客户端的状态码", G_RETRY, "str",
+          "这些失败不原地重试也不换号：再问一遍、换个号都改不了「请求本身被拒」"),
+    # ---- 脱敏（可逆占位符，admin/networking/masking.py）----
+    Field("MASK_ENABLED", "启用可逆占位符遮罩", G_MASK, "bool",
+          "把请求里的真实密钥/邮箱/证件号换成 {{KIND_xxx}} 占位符发给上游，"
+          "响应回来再还原。**默认关**：开启后请求体会被改写"),
+    Field("MASK_KINDS", "遮罩分类", G_MASK, "str",
+          "逗号分隔；留空 = 全部（API_KEY, PRIVATE_KEY, JWT, EMAIL, "
+          "ID_CARD, BANK_CARD, PHONE）。填了未知分类只是不生效，不报错"),
+    Field("MASK_WORDS", "自定义敏感词", G_MASK, "str",
+          "整词精确替换（不区分大小写），逗号或换行分隔"),
+    Field("MASK_ALLOW", "永不遮罩的白名单", G_MASK, "str",
+          "这些字面量原样保留。适合测试用的假 key —— 遮了反而看不出问题"),
+    Field("MASK_ON_FAIL", "遮罩失败策略", G_MASK, "str",
+          "block = 拦下请求并回 503（默认，防止值泄漏）；"
+          "pass = 原样发出（尽力而为）"),
 ]
 
 BY_ATTR = {f.attr: f for f in CATALOG}
@@ -217,6 +247,15 @@ def _coerce(field: Field, raw: str):
             raise ValueError("请选择 local / mint / remote / dll")
         if field.attr == "MARVIS_QIMEI_APP_KEY" and (not text.isascii() or not 1 <= len(text) <= 32):
             raise ValueError("app_key 应为 1 到 32 位 ASCII 字符")
+        if field.attr in ("RETRY_CODES", "RETRY_PASS_CODES"):
+            # 保存时就拒掉写错的状态码，而不是等到第一次失败才发现配置没生效。
+            from admin.networking.retry_rules import parse_codes
+            try:
+                parse_codes(text)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
+        if field.attr == "MASK_ON_FAIL" and text not in ("block", "pass"):
+            raise ValueError("请选择 block / pass")
         return text
     if field.minimum is not None and value < field.minimum:
         raise ValueError(f"不能小于 {field.minimum:g}")

@@ -231,6 +231,13 @@ tests/*
 !tests/test_issue196_jar_relogin_visibility.py
 # issue #200：星驰浏览器登录入口在无头 VPS / 容器里的能力校验
 !tests/test_issue200_xingchi_login_capability.py
+# 可逆占位符脱敏 + 重试规则（移植自 magpie）。
+# 这三个文件锁的是「值泄漏给上游」「占位符跨流分片漏还原」「重试规则被写反」
+# 这三类静默故障 —— 都是出错后很难从日志看出来、只能靠用例守住的东西。
+!tests/test_masking.py
+!tests/test_masking_lightweight.py
+!tests/test_retry_rules_and_cap.py
+!tests/test_masking_and_retry_wiring.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 

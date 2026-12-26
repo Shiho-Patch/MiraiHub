@@ -133,6 +133,136 @@ except Exception:  # pragma: no cover - 降级分支
     _DESENSITIZE_AVAILABLE = False
     desensitize_body = None
 
+# 可逆占位符脱敏（admin/networking/masking.py）。与上面的 desensitize **不是**
+# 一回事：desensitize 插零宽躲审核（不可逆），这里把真实值换成占位符、
+# 响应回来再还原（可逆）。默认关闭，由 MASK_ENABLED 控制。
+try:
+    from admin.networking import masking as _masking
+    _MASKING_AVAILABLE = True
+except Exception:  # pragma: no cover - 降级分支
+    _MASKING_AVAILABLE = False
+    _masking = None
+
+# 用户重试规则（哪些状态码值得再问、哪些直接放行）。纯函数，默认不干预。
+try:
+    from admin.networking import retry_rules as _retry_rules
+except Exception:  # pragma: no cover - 降级分支
+    _retry_rules = None
+
+
+class MaskError(RuntimeError):
+    """遮罩失败且策略为 block：请求不该被发往上游。
+
+    继承 ``RuntimeError`` 而**不是** ``HTTPException``：这个模块要在
+    ``_blocking_call`` / 线程池里被调用，那里的异常语义是「让调用方处理」，
+    而不是「直接产出 HTTP 响应」。路由层统一拦它并给 503。
+    """
+
+
+def _mask_error_response(exc: MaskError, anthropic: bool = False) -> JSONResponse:
+    """遮罩失败 → 503 + 明确 code。
+
+    **不能用 400**：400 会被 SDK 当成「请求本身有问题，重试没用」而不重试，
+    但这个失败是我们自己的临时故障，客户端稍后重试是合理的。
+    也不能静默放过 —— 那正是这个功能要防的事（值泄漏给上游）。
+    """
+    error = {
+        "message": "请求脱敏失败，已按安全策略拦截（可调 MASK_ON_FAIL=pass 改为尽力发送）",
+        "type": "server_error",
+        "code": "masking_failed",
+        "detail": str(exc)[:200],
+    }
+    payload = {"error": error}
+    if anthropic:
+        payload["type"] = "error"
+    return JSONResponse(status_code=503, content=payload,
+                        headers={"Retry-After": "5", "X-Should-Retry": "false"})
+
+
+def _mask_body(chat_body: dict) -> dict:
+    """请求侧遮罩。**必须在任何改写正文的步骤之后、发上游之前**。
+
+    位置很讲究：要在 ``_normalize_harness_body`` / ``_desensitize_chat_body``
+    之后 —— 那些步骤会替换文本，先遮罩的话新换上的文本就漏遮了；
+    又要在真正 ``client.stream(...)`` 之前 —— 否则遮了个寂寞。
+
+    失败策略遵循 ``MASK_ON_FAIL``：``block``（默认）抛 ``MaskError``，
+    ``pass`` 原样返回（尽力而为）。
+
+    调用方**必须**接住 ``MaskError``：三个 /v1 端点都在 ``_mask_body`` 调用点
+    外面套了 ``try`` 并转成 ``_mask_error_response``。漏接的后果是 FastAPI 把
+    它当未处理异常报 500 —— 状态码不对，客户端会误以为是网关 bug 而不是
+    一次可重试的临时拒绝。
+    """
+    if not (_MASKING_AVAILABLE and _masking is not None):
+        return chat_body
+    cfg = _masking.current_config()
+    if not cfg["enabled"]:
+        return chat_body
+    try:
+        out = _masking.mask_body(
+            chat_body, _masking.current_source(), cfg["kinds"],
+            cfg["extra_words"], cfg["allow"])
+        _logger.info("占位符遮罩生效（值表 %d 条）", len(_masking.current_source()))
+        return out
+    except Exception as exc:  # noqa: BLE001
+        if cfg["on_fail"] == "pass":
+            _logger.warning("占位符遮罩失败，按原样发送（MASK_ON_FAIL=pass）：%s", exc)
+            return chat_body
+        # block：把请求拦下。原样发出的后果正是这个功能本来要防的事。
+        _logger.error("占位符遮罩失败，请求已拦下（MASK_ON_FAIL=block）：%s", exc)
+        raise MaskError(str(exc)) from exc
+
+
+def _mask_body_or_error(chat_body: dict, anthropic: bool = False):
+    """``_mask_body`` 的安全包装：成功回 ``(body, None)``，拦截回 ``(None, 响应)``。
+
+    三个端点都写成 ``body, err = _mask_body_or_error(body); if err: return err``。
+    比在每个端点里 try/except 更短，也避免三处漏一处。
+    """
+    try:
+        return _mask_body(chat_body), None
+    except MaskError as exc:
+        return None, _mask_error_response(exc, anthropic)
+
+
+async def _restoring(source):
+    """把上游产出的文本里的占位符换回原值。
+
+    这是响应侧的**唯一**入口：所有出网关的字节都从这里过，避免「流式还原了、
+    非流式没还原」这种半途而废（那会让客户端拿到写着 ``{{API_KEY_x}}`` 的
+    工具参数，模型下一轮再把它当真值传回来）。
+
+    ``Restorer`` 会扣住可能是占位符前缀的尾部，所以**必须**在流结束时调用
+    ``flush()`` —— 否则最后不到一个占位符长度的正文永远发不出去。
+    用 ``finally`` 保证即使生成器被提前关闭（客户端断开）也会吐净。
+    """
+    if not (_MASKING_AVAILABLE and _masking is not None):
+        async for chunk in source:
+            yield chunk
+        return
+    if not _masking.current_config()["enabled"]:
+        async for chunk in source:
+            yield chunk
+        return
+    restorer = _masking.Restorer(_masking.current_source())
+    try:
+        async for chunk in source:
+            if not chunk:
+                continue
+            if isinstance(chunk, bytes):
+                # 上游可能给 bytes；先解码再还原，最后原样回 bytes 会改变分片
+                # 语义（一个汉字被拆在两块里），所以统一按文本处理。
+                out = restorer.feed(chunk.decode("utf-8", "replace"))
+            else:
+                out = restorer.feed(chunk)
+            if out:
+                yield out
+    finally:
+        tail = restorer.flush()
+        if tail:
+            yield tail
+
 
 def _normalize_harness_body(chat_body: dict) -> dict:
     """第三方 harness（DeepSeek Harness / pi-ai / Codex）请求体兼容。
@@ -3204,6 +3334,11 @@ async def chat_completions(
     # 与 /v1/messages 同一套 harness 脱敏：OpenAI 反代不过这道过滤，
     # system/tools 里的合规声明词会被上游内容审核整条拒掉（11128）。
     body = _desensitize_chat_body(body)
+    # 可逆占位符遮罩：必须在脱敏/归一之后（它们会改写正文），发上游之前。
+    # 默认关闭；MASK_ON_FAIL=block 时遮罩失败会拦下请求并回 503。
+    body, mask_err = _mask_body_or_error(body)
+    if mask_err is not None:
+        return mask_err
 
     async def _stream(aggregate: bool = False):
         """带账号轮换 + 在途租约 + 退避 + 错误状态机 + 表格日志的流式代理。
@@ -3235,6 +3370,10 @@ async def chat_completions(
             rotate_idx = 0  # 轮转序号（退避按它指数增长）
             tried_accounts = 0   # 供「全部失败」提示说明尝试规模
             tried_models_n = 0
+            # 用户重试规则（默认空 = 不干预，行为与改动前一致）。
+            # 循环外读一次：一轮请求内规则不该变，也省掉几十次属性查找。
+            # 模块缺失（老部署 / 单测桩）时退化为空规则 = passes/left_out 永远 False。
+            rules = _retry_rules.current() if _retry_rules is not None else None
 
             async with upstream_http.client(request, _stream_timeout(), backend.HTTP_LIMITS, retry_budget=retry_budget) as client:
                 for m in order:
@@ -3290,10 +3429,22 @@ async def chat_completions(
                                     sess_i.close()
                                     POOL.release(held_uid)
                                     held_uid = ""
+                                    # 用户规则的优先级**高于**内置分类：
+                                    # · passes  → 原样交给客户端，不换号（如「请求本身被拒」）
+                                    # · left_out → 不原地重试，但仍可换号
+                                    # 没配（默认）时 rules 两者都不命中，行为与改动前完全一致。
+                                    if rules is not None and rules.passes(r.status_code):
+                                        if not delivered:
+                                            _st, _payload = _client_error_payload(
+                                                kind, text, r.status_code)
+                                            rejected = json.dumps(_payload, ensure_ascii=False)
+                                            yield rejected if aggregate else f"data: {rejected}\n\n"
+                                        return
                                     # 可重试：余额不足 / session 死亡 / 限流 / 模型级限流 /
                                     # 账号故障 / 上游 5xx / 404 / WAF / 上游内部错误
                                     # 都换号或换模型，绝不把中断感传递给客户端。
-                                    if kind in _RETRYABLE_KINDS:
+                                    if kind in _RETRYABLE_KINDS and not (
+                                            rules is not None and rules.left_out(r.status_code)):
                                         last_err_kind = kind
                                         last_err_msg = text
                                         last_err_status = r.status_code
@@ -3689,14 +3840,17 @@ async def chat_completions(
 
 
     if client_wants_stream:
-        return await _stream_response(_stream())
+        # _restoring 包在 _stream 之外（而不是里面）：_stream 内部要拿上游原文
+        # 做「200 包着的错误」判定，还原会破坏那个判定。放在这里出网关的字节
+        # 已经确认是正文了。
+        return await _stream_response(_restoring(_stream()))
 
     # 非流式：复用同一套号池状态机，但把上游 SSE 聚合成单个 chat.completion。
     # 上游只支持流式，所以「非流式」在本网关里意味着「内部聚合」而非
     # 「向上游要非流式」—— 这也正是 admin 侧长期把 SSE 原样吐给
     # stream:false 调用方的原因，属于必须修的协议违约。
     agg_out = ""
-    async for chunk in _stream(aggregate=True):
+    async for chunk in _restoring(_stream(aggregate=True)):
         agg_out = chunk
     if not agg_out:
         _st, _payload = _client_error_payload(
@@ -3802,6 +3956,10 @@ async def responses_proxy(
     _normalize_harness_body(chat_body)
     # 与 /v1/messages 同一套 harness 脱敏（OpenAI Responses 也要过这道过滤）。
     chat_body = _desensitize_chat_body(chat_body)
+    # 可逆占位符遮罩（响应侧在 _stream 出口还原）
+    chat_body, mask_err = _mask_body_or_error(chat_body)
+    if mask_err is not None:
+        return mask_err
 
     if not client_wants_stream:
         # 非流式：内部重试，成功后聚合为单一 Response 对象
@@ -4197,7 +4355,7 @@ async def responses_proxy(
                 sess_i.close()
             await _blocking_call(db2.close)
 
-    return await _stream_response(_stream())
+    return await _stream_response(_restoring(_stream()))
 
 
 @router.post("/v1/messages")
@@ -4264,6 +4422,10 @@ async def anthropic_messages(
     # 零宽空格脱敏：模型读到的仍是原词，后端的关键词匹配失效。少了这一步，
     # Claude Code 的真实请求基本发不出去（简单 hello 测试却会通过，很容易误判）。
     chat_body = _desensitize_chat_body(chat_body)
+    # 可逆占位符遮罩（响应侧在 _stream 出口还原）
+    chat_body, mask_err = _mask_body_or_error(chat_body, anthropic=True)
+    if mask_err is not None:
+        return mask_err
 
     requested = await _blocking_call(_map_anthropic_model, db, payload.get("model", "auto"), key)
     allowed = await _blocking_call(_key_allowed_models, db, key)
@@ -4710,7 +4872,7 @@ async def anthropic_messages(
                 sess_i.close()
             await _blocking_call(db2.close)
 
-    return await _stream_response(_stream(), anthropic=True)
+    return await _stream_response(_restoring(_stream()), anthropic=True)
 
 
 @router.post("/v1/messages/count_tokens")
