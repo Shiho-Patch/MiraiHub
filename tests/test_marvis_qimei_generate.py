@@ -306,12 +306,29 @@ def test_config_requires_every_explicit_field(field, tmp_path):
         _loaded(tmp_path, config)
 
 
+def test_header_names_accept_every_rfc7230_token_character(tmp_path):
+    """`_` 是 RFC 7230 token 的合法字符，带下划线的生成器头名不得被判非法。
+
+    回归用例（#214）：`_HEADER_NAME` 的字符类曾被打漏一个 `_`（58 -> 57 字符），
+    任何含下划线的指纹头在升级后都会被 `_reject("... invalid name")` 拦下。
+    当时没有任何用例覆盖这条分支，所以测试全绿但行为已经坏了。
+    """
+    config = _config()
+    config["headers"] = {"Content-Type": "application/json",
+                         "ual_access_requestid": "regression",
+                         "x_seed": "0" * 8}
+    loaded = _loaded(tmp_path, config)
+    assert loaded["headers"]["ual_access_requestid"] == "regression"
+    assert loaded["headers"]["x_seed"] == "0" * 8
+
+
 @pytest.mark.parametrize("field,value", [
     ("schema", True), ("schema", 2), ("app_key", ""), ("app_key", "x" * 33),
     ("app_key", "sensitive\x00"), ("app_key", "\xff"), ("app_version", ""),
     ("app_version", "\n"), ("endpoint", "http://example.invalid"),
     ("endpoint", "https://user:password@example.invalid"), ("endpoint", "https://example.invalid/#"),
     ("headers", {"X": "sensitive\r\n"}), ("headers", {"Accept-Encoding": "gzip"}),
+    ("headers", {"X:Y": "regression"}), ("headers", {"X(Name)": "regression"}),
     ("inner_version", True), ("inner_version", -1), ("inner_version", 1 << 32),
     ("inner_key_hex", "00" * 15), ("inner_key_hex", "gg" * 16),
     ("rsa_public_key_pem", "sensitive-invalid-key"),

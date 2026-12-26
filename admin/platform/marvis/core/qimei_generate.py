@@ -58,7 +58,7 @@ _CONFIG_KEYS = frozenset(("schema", "app_key", "app_version", "endpoint", "heade
 _HEADER_SLOTS = frozenset(("7", "10", "11", "12"))
 _DEVICE_SLOTS = frozenset(range(1, 58)) - {20, 31, 32, 42, 52}
 _SIGNING_KEYS = frozenset(("version", "seed8_hex", "tail4_hex", "enabled"))
-_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^`|~0-9A-Za-z]+")
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _QIMEI = re.compile(r"[0-9a-fA-F]{24}3000[0-9a-fA-F]{8}")
 
 
