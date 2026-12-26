@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import importlib.util
 import io
 import importlib
@@ -159,9 +160,17 @@ def test_chat_503_replaces_qimei_and_resigns_once(rotation, monkeypatch, repeat_
     assert all(error.closed for error in errors)
     generate.assert_called_once()
     exts, headers = [], []
+    # `main-auto` 在发送前会被固定到显式上游后端（PR #207）。这里按实际
+    # 生效的常量推导期望值，而不是把 `"main-auto"` 硬编码 —— 断言要守的是
+    # 「除 model 改写外，重发请求的 body 与原 body 逐字一致」。
+    expected_wire_model = (
+        client.MAIN_AUTO_UPSTREAM_MODEL
+        if client.MAIN_AUTO_UPSTREAM_MODEL and body["model"] == "main-auto"
+        else "main-auto")
+    expected_body = dict(body, model=expected_wire_model)
     for index, (request, bound_proxy) in enumerate(sent):
         assert bound_proxy == ("" if network_fallback and index == 2 else proxy)
-        assert json.loads(request.data) == body
+        assert json.loads(request.data) == expected_body
         header = {key.lower(): value for key, value in request.header_items()}
         ext = json.loads(header["ual-access-marvisext"])
         expected = Q1 if index == 0 else Q2
@@ -176,6 +185,92 @@ def test_chat_503_replaces_qimei_and_resigns_once(rotation, monkeypatch, repeat_
         assert headers[0]["marvis-response-id"] != headers[1]["marvis-response-id"]
         assert headers[0]["marvis-conversation-id"] == headers[1]["marvis-conversation-id"]
     assert rotation.uskey.qimei_for(A) == (Q1 if fail_generation else Q2)
+
+
+def test_main_auto_is_pinned_to_explicit_upstream_backend(rotation, monkeypatch):
+    """`main-auto` 必须在出站前被固定到显式后端（PR #207）。
+
+    ## 为什么要单独锁这条
+
+    上游的 `main-auto` 是自动路由：普通对话会被派到
+    `qwen-finetune-Dpo-router-1112`，而 MiraiHub 把 `main-auto` 作为
+    DeepSeek V4.1 Flash 暴露给客户端 —— 落到 Qwen 属于模型错配。
+
+    `test_chat_503_replaces_qimei_and_resigns_once` 里的 body 断言会跟着
+    这条规则走，所以必须有一条**独立**用例把改写本身钉住：否则有人把
+    改写删掉时，那边也会跟着「一致」，两边一起绿。
+    """
+    rotation.write()
+    prefix = rotation.qa.__package__
+    client = importlib.import_module(prefix + ".client")
+    monkeypatch.setattr(client, "_egress_proxy", lambda *_: "")
+    monkeypatch.setattr(client, "conversation_id_for", lambda *_: "stable-conversation")
+    monkeypatch.setattr(client, "note_sentinel", lambda *_, **__: None)
+    monkeypatch.setattr(rotation.qa, "generate_real_qimei", mock.Mock(return_value=Q1))
+    sent = []
+
+    def send(request, **kwargs):
+        sent.append(request)
+        return mock.Mock(headers={"content-type": "text/event-stream"})
+
+    opener = mock.Mock()
+    opener.open.side_effect = send
+    monkeypatch.setattr(client, "_opener", lambda: opener)
+    credential = {"openid": A, "guid": "synthetic-guid", "access_token": "synthetic"}
+    body = {"model": "main-auto", "stream": True, "messages": []}
+    client.open_chat_stream(credential, "cn", body, account_id=17)
+
+    assert len(sent) == 1
+    wire_model = json.loads(sent[0].data)["model"]
+    # 未配置覆盖时，`main-auto` 被钉到 DeepSeek 后端
+    assert wire_model == "deepseek-v4.1-flash-router"
+    # 调用方的 body 不被就地修改（选号 / 记账 / 回显仍用原值）
+    assert body["model"] == "main-auto"
+    # 出站 body 的 model 必须跟签名头里那一份对得上：模型名进了 uskey 的
+    # bus_info，上游用 nonce 复核这个指纹 —— 两边不一致会直接回 4100404。
+    header = {k.lower(): v for k, v in sent[0].header_items()}
+    ext = json.loads(header["ual-access-marvisext"])
+    uskey_mod = importlib.import_module(prefix + ".uskey")
+    info = uskey_mod.bus_info(
+        agent_tag=header["marvis-agenttag"],
+        conversation_id=header["marvis-conversation-id"],
+        response_id=header["marvis-response-id"], scene=header["marvis-scene"],
+        model=wire_model, nonce=ext["nonce"],
+        openid=header["ual-access-openid"])
+    local_mod = importlib.import_module(prefix + ".uskey_local")
+    tlv = local_mod.decode_uskey(ext["uskey"])["tlv"]
+    assert tlv[local_mod.OFF_MD5:local_mod.OFF_MD5 + 16] == \
+        hashlib.md5(info.encode()).digest()
+
+
+def test_main_auto_pin_respects_environment_override(rotation, monkeypatch):
+    """覆盖变量要能改目标后端；设成空串则恢复上游自动路由。"""
+    rotation.write()
+    prefix = rotation.qa.__package__
+    client = importlib.import_module(prefix + ".client")
+
+    for override, expected in (("another-backend", "another-backend"),
+                               ("", "main-auto")):
+        monkeypatch.setattr(client, "MAIN_AUTO_UPSTREAM_MODEL", override)
+        monkeypatch.setattr(client, "_egress_proxy", lambda *_: "")
+        monkeypatch.setattr(client, "conversation_id_for", lambda *_: "c")
+        monkeypatch.setattr(client, "note_sentinel", lambda *_, **__: None)
+        monkeypatch.setattr(rotation.qa, "generate_real_qimei",
+                            mock.Mock(return_value=Q1))
+        sent = []
+
+        def send(request, **kwargs):
+            sent.append(request)
+            return mock.Mock(headers={"content-type": "text/event-stream"})
+
+        opener = mock.Mock()
+        opener.open.side_effect = send
+        monkeypatch.setattr(client, "_opener", lambda: opener)
+        credential = {"openid": A, "guid": "g", "access_token": "t"}
+        client.open_chat_stream(credential, "cn",
+                                {"model": "main-auto", "stream": True,
+                                 "messages": []}, account_id=17)
+        assert json.loads(sent[0].data)["model"] == expected
 
 
 def test_single_rotation_preserves_shared_owner_and_old_metadata_and_reloads_lookup(rotation, monkeypatch):
