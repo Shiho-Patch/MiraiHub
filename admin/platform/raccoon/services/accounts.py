@@ -41,6 +41,7 @@ import base64
 import hashlib
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -551,12 +552,26 @@ def import_record(db: Session, record: dict) -> tuple[Account, bool]:
     return existing, created
 
 
-def _prefetch_probes(accounts: list[Account], *, workers: int = 16) -> dict[int, dict]:
+def _prefetch_probes(accounts: list[Account], *, workers: int = 8) -> dict[int, dict]:
     """并发预取探活的**纯网络段**（目录 + 积分），不碰数据库 Session。
 
     为什么：`import_many` 逐条串行 `sync_quota`，每号要等两次上游往返
     （目录 + 积分），几百个号就是几分钟 —— 与 workbuddy 批量导入同款病根。
-    网络段并发化（默认 16 路）后，判定与落库仍串行走 sync_quota 同款语义。
+    网络段并发化后，判定与落库仍串行走 `sync_quota` 同款语义。
+
+    ## 并发数为什么从 16 降到 8，并加了「撞到限流就整体减速」
+
+    2026-12-26 实测：一个账号上连打几十次目录/对话，上游会在几十次之后
+    开始回 **HTTP 429**（`rate`），而且**同 IP 所有请求一起受影响**
+    —— 不是「这一个号被限」，是整个出口被限。批量导入 500 条 × 2 次往返
+    在 16 路并发下不到十秒就能打满，结果是**导入本身成功、但紧接着的
+    真实对话全部 429**，用户看到的是「导入完就不能用了」。
+
+    所以这里有两条节奏约束：
+
+      1. 并发降到 8（两个往返 × 8 路 ≈ 每秒 1~2 次，远低于实测阈值）；
+      2. 任一请求撞到 `kind == "rate"`，就把后续请求**串行化并加固定间隔**
+         （`_THROTTLE_INTERVAL`）—— 宁可导入慢一点，也不要把号池打进限流。
 
     返回（按 account.id）：
       {"kind": "ok", "models": N, "quota": {...}}        # 目录有货 + 积分到手
@@ -568,8 +583,16 @@ def _prefetch_probes(accounts: list[Account], *, workers: int = 16) -> dict[int,
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    #: 撞到限流后的请求间隔（秒）。实测 429 的恢复窗口是几十秒级，
+    #: 但这里只需要「别再往上加码」，所以取一个保守的小间隔足够。
+    throttle_interval = 1.0
+    throttle = threading.Event()
+
     def _one(account: Account):
         aid = int(account.id or 0)
+        if throttle.is_set():
+            # 已经撞到限流：串行化 + 固定间隔，避免把限流窗口越拉越长。
+            time.sleep(throttle_interval)
         try:
             data = credentials_of(account)
             token = token_of(data)
@@ -578,6 +601,9 @@ def _prefetch_probes(accounts: list[Account], *, workers: int = 16) -> dict[int,
             realm = realm_of(account)
             models_count = len(client.fetch_models(token, realm, aid))
         except client.UpstreamError as exc:
+            if exc.kind == "rate":
+                throttle.set()
+                return aid, {"kind": "throttled", "error": exc.to_dict()}
             if exc.kind == "auth":
                 # 不能凭这个就禁用：token 可能只是过期了，串行兜底会先刷新。
                 return aid, {"kind": "refresh"}
@@ -591,6 +617,9 @@ def _prefetch_probes(accounts: list[Account], *, workers: int = 16) -> dict[int,
             return aid, {"kind": "ok", "models": models_count, "quota": quota}
         except client.UpstreamError as exc:
             # 凭证已确认有效，这里只是额度读不到：保留上次快照（partial 语义）。
+            if exc.kind == "rate":
+                throttle.set()
+                return aid, {"kind": "throttled", "error": exc.to_dict()}
             return aid, {"kind": "partial", "models": models_count,
                          "error": exc.to_dict()}
         except Exception:
@@ -696,6 +725,13 @@ def import_many(db: Session, records: list[dict]) -> dict:
             if len(notes) < 3:
                 notes.append("账号 %s：凭证有效（目录可读），积分接口暂不可用；余额沿用上次快照"
                              % account.id)
+        elif kind == "throttled":
+            # 上游限流（HTTP 429）：**不是**账号问题，绝不能据此禁用或标记失效。
+            # 只记一条提示，账号保持原状 —— 后台补刷会重新探到真实余额。
+            account.last_sync_at = datetime.utcnow()
+            db.commit()
+            if len(notes) < 3:
+                notes.append("账号 %s：上游限流中（429），余额稍后由后台补刷" % account.id)
         elif kind == "empty":
             # 目录「200 但空」不能当作凭证有效，也不禁用（判据不可用）。
             logger.info("小浣熊账号 %s 目录为空，凭证有效性无法判定", account.id)
@@ -707,6 +743,19 @@ def import_many(db: Session, records: list[dict]) -> dict:
 
     result = {"added": added, "skipped": updated, "errors": errors,
               "notes": notes}
+    # 预热模型能力缓存（视觉 / 思考档位集合）：导入完必然有可用账号，
+    # 这是最省事、且**不影响请求主路径**的时机 —— 请求侧的
+    # `prepare_body` 只读缓存，绝不自己发起目录拉取。
+    try:
+        from admin.platform.raccoon import gateway as _gateway
+
+        caps = _gateway.warm_capabilities(force=True)
+        if caps:
+            notes.append("模型能力已缓存：%d 个（视觉 %d 个）"
+                         % (len(caps), sum(1 for c in caps.values()
+                                           if c.get("vision"))))
+    except Exception as exc:  # noqa: BLE001 - 预热失败不影响导入结果
+        logger.debug("小浣熊模型能力预热失败：%s", type(exc).__name__)
     try:
         result["model_sync"] = sync_catalog(db)
     except Exception as exc:  # noqa: BLE001 - 目录同步失败不影响入库事实

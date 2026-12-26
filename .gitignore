@@ -446,6 +446,13 @@ meoo/
 !tests/test_experience_optimization.py
 !tests/test_ui_hot_update.py
 !scripts/build_ui_update.py
+# 小浣熊协议保真回归（2026-12-26）：上游实测原生支持 tool_calls / role=tool /
+# image_url / developer，旧实现把它们降级成纯文本，导致 agent 多轮任务里模型
+# 拿不到 tool_call_id、重复调同一个工具。三条用例分别锁「保真透传」、
+# 「200109 账号级风控分类」与「批量导入不要把出口打进上游限流」。
+!tests/test_raccoon_message_fidelity.py
+!tests/test_raccoon_account_ban.py
+!tests/test_raccoon_import_throttle.py
 
 # 本机排障与验证产物（含测试库、截图、临时脚本，绝不入库）
 .mysql-*

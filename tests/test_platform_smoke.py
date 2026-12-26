@@ -514,15 +514,27 @@ def test_raccoon_messages_stream_tools():
         events = parse_sse_events(text)
         assert_anthropic_tool_stream(events, tool_id="c9", tool_name="read",
                                      tool_args=TOOL_ARGS)
-        # 请求方向：桥转换 + raccoon 自己的 normalize_messages（tool → 带
-        # 标记的 user 文本，assistant.tool_calls → JSON 块）之后到达上游
+        # 请求方向：桥转换 + raccoon 自己的 normalize_messages 之后到达上游。
+        #
+        # ⚠️ 2026-12-26 改：旧实现把 `tool` 降级成带标记的 user 文本、
+        # 把 `assistant.tool_calls` 捏成 JSON 代码块。真机暗号法实测证明
+        # 上游**原生支持** role=tool 与 tool_calls（暗号 42 能被读出），
+        # 降级的唯一效果是让模型失去 `tool_call_id` 这个关联键 ——
+        # agent 多轮任务里会重复调同一个工具。现在要求**保真透传**。
         up = CAPTURED["raccoon"]["body"]
         assert up["tools"][0]["function"]["name"] == "read", "tools 定义没到上游"
         blob = json.dumps(up["messages"], ensure_ascii=False)
-        assert "[tool result for t1]" in blob, "tool_result 标识丢失"
+        # 工具结果必须以原生 tool 角色到达，且带 tool_call_id
+        tool_msgs = [m for m in up["messages"] if m.get("role") == "tool"]
+        assert tool_msgs, "tool 结果不是以 role=tool 到达上游（被降级成 user 文本了）"
+        assert any(m.get("tool_call_id") for m in tool_msgs), \
+            "tool_call_id 丢失（模型无法把结果对回具体调用）"
         assert "file content" in blob, "工具结果内容丢失"
-        assert "[工具执行出错]" in blob, "is_error 语义丢失"
-        assert "[上一轮你调用过的工具]" in blob, "assistant 工具调用历史被丢弃"
+        # assistant 的 tool_calls 必须是结构化字段，而不是 markdown 代码块
+        asst = [m for m in up["messages"]
+                if m.get("role") == "assistant" and m.get("tool_calls")]
+        assert asst, "assistant.tool_calls 被丢弃（捏成文本了）"
+        assert asst[0]["tool_calls"][0]["id"], "tool_calls[].id 丢失"
         assert "read" in blob and "path" in blob, "上轮调用名/参数丢失"
         assert up["stream_options"]["include_usage"] is True, "没强制要 usage"
 
@@ -542,14 +554,16 @@ def test_raccoon_responses_nonstream_tools():
         out = json.loads(resp.body)
         assert_nonstream_function_call(out, call_id="call_r1")
         # 请求方向：instructions → system；function_call_output 经
-        # responses_to_openai 转 role=tool、再经 raccoon normalize 带
-        # 标记透传（raccoon 只认 system/user/assistant）
+        # responses_to_openai 转 role=tool，再经 raccoon normalize **保真透传**
+        # （2026-12-26 改：上游实测原生认 role=tool，不再降级成 user 文本）
         up = CAPTURED["raccoon"]["body"]
         assert up["messages"][0]["role"] == "system", "instructions 没转 system"
         assert up["messages"][0]["content"] == "sys"
         blob = json.dumps(up["messages"], ensure_ascii=False)
-        assert "[tool result for call_1]" in blob, \
-            "function_call_output 结果没到上游"
+        tool_msgs = [m for m in up["messages"] if m.get("role") == "tool"]
+        assert tool_msgs, "function_call_output 不是以 role=tool 到达上游"
+        assert any(m.get("tool_call_id") for m in tool_msgs), \
+            "tool_call_id 丢失（结果无法对回具体调用）"
         assert "data" in blob, "工具结果内容丢失"
         assert "read" in blob, "输入 function_call（assistant 历史）丢失"
         assert up["tools"][0]["function"]["name"] == "read", "tools 没到上游"

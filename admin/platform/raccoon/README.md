@@ -96,6 +96,56 @@ GET /api/raccoon/export?mode=plain    # 移除 access/refresh token，只给清�
 50 条样本 100% 相同，说明是「同票自续」。续期只能推迟 `exp`，
 被吊销的会话救不回来 —— 必须回官方客户端重新登录。返回里已写清楚。
 
+**⑤ 上游原生支持 tool_calls / role=tool / developer / 图片（2026-12-26 修正）。**
+
+旧注释有两条判断是**错的**，用「暗号法」在真机上逐项验证过
+（把要验证的能力做成唯一能决定答案的条件，特性被丢弃就必然答错）：
+
+| 旧断言 | 实测 | 证据 |
+|---|---|---|
+| 上游只认 system/user/assistant | `developer` 生效 | 暗号 ZQ7 答对 |
+| tool 必须降级成 user 文本 | 原生 `role=tool` 生效 | 暗号 42 答对 |
+| 图片必须丢弃（只有 chat 模型） | `image_url` 生效 | 左红右蓝答对，prompt_tokens 222 |
+
+降级的代价是实打实的：模型拿不到 `tool_call_id`，只能靠文本猜是哪次
+调用的结果 —— agent 多轮任务里会重复调同一个工具。现在**保真透传**，
+图片按模型 `tags` 里的 `vision` 决定放不放（11/13 个模型有该 tag）。
+
+**⑥ 模型的能力档位并不整齐，必须按模型收敛（2026-12-26）。**
+
+`/model_catalog` 里各模型的 `params.raccoon_thinking.display_levels` 不同：
+
+```
+sn-sensenova-6-9-flash       level_1, level_3, level_5
+sn-sensenova-6-8-flash-lite  level_1, level_2, level_4, level_5
+sn-minimax-m4                全五档
+```
+
+给模型传它没列的档位（如给 sensenova-6-9 传 `level_2`）上游**不报错**，
+会静默按最接近的档位跑 —— 用户选「低思考」实际拿到未知强度，计费也对不上。
+所以按模型真实集合收敛（向上就近取；`off` 只在 `can_disable` 为真时保留）。
+
+**⑦ 200109 是「账号被临时限制」，不是普通限流（2026-12-26）。**
+
+连续几十次对话后，同一账号所有 chat 请求变成：
+
+```json
+HTTP 429 {"error":{"code":200109,
+          "message":"检测到异常调用行为，当前账号已被临时限制使用 [200109]",
+          "type":"rate_limit_error"}}
+```
+
+而**同一时刻**目录与积分接口仍是 200 —— 凭证有效、只有对话侧按账号被封。
+旧分类把它当 `rate`，冷却 600 秒后选号又把它选进来、再撞一次，反复转世。
+现在独立成 `banned`，冷却 6 小时，且错误文案明确说是账号级问题、换号可解。
+
+**⑧ 批量导入会打进上游限流（2026-12-26）。**
+
+`import` 允许多达 500 条，每条探活要打 2 次上游（目录 + 积分）。原实现
+16 路并发、毫无间隔，不到十秒就能打出上千次请求，把出口 IP 打进 429 ——
+**导入成功但紧接着真实对话全部失败**。现在并发降到 8，且任一请求撞到
+限流就整体串行化减速；限流结果标 `throttled`（不判失效、不禁用）。
+
 ## 已验证
 
 12 项端到端全部通过（源码版，干净库）：
@@ -105,6 +155,18 @@ raccoon 已注册 / 导入 50 条 / 模型目录同步 9 个 / 账号池 50 条 
 创建 Key / /v1/models 9 个 / 对话真实打通 / 流式 SSE / Anthropic /v1/messages
 分段健康检查（token/jwt/models/points）
 ```
+
+2026-12-26 优化后新增回归覆盖（`tests/test_raccoon_*.py`，77 项全绿）：
+
+```
+test_raccoon_message_fidelity.py   tool_calls/role=tool/图片/档位收敛/请求路径零 IO
+test_raccoon_account_ban.py        200109 分类与 6h 冷却
+test_raccoon_import_throttle.py    导入并发降档与限流减速
+test_platform_smoke.py             /v1/messages、/v1/responses、chat 流式冒烟
+```
+
+真机端到端也验证过（不是 mock）：带图答对左右颜色、工具调用读出暗号 42、
+流式 `include_usage` 能拿到 usage 帧。
 
 ## 目录
 
