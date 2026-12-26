@@ -1,14 +1,14 @@
 <script setup lang="ts">
 /**
- * 账号池 · 编辑抽屉（名称 / 并发上限；后端 PATCH 只接受这两项与 status）。
+ * 账号池 · 编辑抽屉（名称 / 并发上限；FreeCode 额外可填账号级邀请码）。
  */
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { NInput, NInputNumber } from 'naive-ui'
 import { FormDrawer, FormField } from '@/components'
 import { useToast } from '@/composables'
 import { failureText } from '@/utils/error'
 import { useI18n } from '@/i18n'
-import { patchAccount, type AccountRow } from '@/api/accounts'
+import { patchAccount, putAccountInvite, type AccountRow } from '@/api/accounts'
 
 const props = defineProps<{
   show: boolean
@@ -23,7 +23,13 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const toast = useToast()
 
-const form = reactive({ name: '', maxInFlight: null as number | null, tags: '' })
+const form = reactive({
+  name: '',
+  maxInFlight: null as number | null,
+  tags: '',
+  inviteCode: '',
+  inviteUrl: '',
+})
 const error = ref('')
 const saving = ref(false)
 
@@ -34,10 +40,20 @@ watch(
     form.name = props.row.name
     form.maxInFlight = props.row.raw.max_in_flight ?? null
     form.tags = (props.row.tags || []).join(', ')
+    form.inviteCode = props.row.raw.invite_override_code || ''
+    form.inviteUrl = props.row.raw.invite_override_url || ''
     error.value = ''
   },
   { immediate: true },
 )
+
+/** 平台级邀请码是兜底值：输入框留空时展示它，避免管理员以为码丢了。 */
+const inviteHint = computed(() => {
+  const code = String(props.row?.raw.invite_platform_code || '')
+  return code
+    ? t('page.accounts.editInviteHint', { code })
+    : t('page.accounts.editInviteHintEmpty')
+})
 
 async function save(): Promise<void> {
   const target = props.row
@@ -59,6 +75,12 @@ async function save(): Promise<void> {
         .map((tag) => tag.trim())
         .filter(Boolean),
     })
+    if (target.raw.invite_editable) {
+      await putAccountInvite(target.platform, target.id, {
+        invite_code: form.inviteCode.trim(),
+        invite_url: form.inviteUrl.trim(),
+      })
+    }
     toast.success(t('page.accounts.saved', { name }))
     emit('update:show', false)
     emit('saved')
@@ -107,6 +129,24 @@ async function save(): Promise<void> {
         clearable
       />
     </FormField>
+    <template v-if="row?.raw.invite_editable">
+      <FormField :label="t('page.accounts.editInvite')" :hint="inviteHint">
+        <n-input
+          v-model:value="form.inviteCode"
+          :placeholder="t('page.accounts.editInvitePlaceholder')"
+          maxlength="64"
+          clearable
+        />
+      </FormField>
+      <FormField :label="t('page.accounts.editInviteUrl')" :hint="t('page.accounts.editInviteUrlHint')">
+        <n-input
+          v-model:value="form.inviteUrl"
+          :placeholder="t('page.accounts.editInviteUrlPlaceholder')"
+          maxlength="512"
+          clearable
+        />
+      </FormField>
+    </template>
     <p class="acc-edit__note">{{ t('page.accounts.editNote') }}</p>
   </FormDrawer>
 </template>

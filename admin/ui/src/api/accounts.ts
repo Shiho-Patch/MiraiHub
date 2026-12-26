@@ -64,6 +64,12 @@ export interface AccountCreditPackage {
   display_name?: string
   remaining?: number
   total?: number
+  /** 以下键是平台明细回包（FreeCode 等）实际用的形状。 */
+  name?: string
+  remain?: number
+  used?: number
+  unit?: string
+  deduction_end?: string
   expire_at?: number | null
   expire_label?: string
   expire_date?: string
@@ -126,6 +132,24 @@ export interface AccountItem {
   device_source?: string
   device_bound_at?: string | null
   device_rotated_at?: string | null
+  /** 平台自定义附加信息（FreeCode 的邀请码/链接）。 */
+  invite_code?: string
+  invite_url?: string
+  /** 账号级邀请码覆盖（有值优先于平台设置）。 */
+  invite_editable?: boolean
+  invite_source?: 'account' | 'platform' | string
+  invite_override_code?: string
+  invite_override_url?: string
+  invite_platform_code?: string
+  invite_platform_url?: string
+  /** 额度百分比（FreeCode 的每日 allowance；0.001 精度）。 */
+  quota_percent?: number | null
+  quota_used_percent?: number | null
+  quota_resets_at?: string
+  /** 套餐与账号邮箱（FreeCode bootstrap；没有就不展示）。 */
+  plan?: string
+  email?: string
+  plan_expires_at?: string
 }
 
 export interface AccountSummary {
@@ -208,6 +232,7 @@ export interface CreditDetailsPayload {
     total?: number
     remain?: number
     used?: number
+    unit?: string
     deduction_end?: string
   }>
   credits?: Record<string, unknown>
@@ -275,6 +300,21 @@ export function patchAccount(
 
 export function deleteAccount(id: number): Promise<{ id: number; ok: boolean }> {
   return http('DELETE', '/api/accounts/' + id)
+}
+
+/** 平台自定义的账号级邀请码；传空串清除覆盖，回落到平台设置。 */
+export function putAccountInvite(
+  platform: string,
+  id: number,
+  body: { invite_code: string; invite_url: string },
+): Promise<{
+  ok: boolean
+  account_id: number
+  invite_code: string
+  invite_url: string
+  source: string
+}> {
+  return http('PUT', '/api/' + platform + '/accounts/' + id + '/invite', { body })
 }
 
 export function bulkAccounts(
@@ -599,6 +639,24 @@ export interface AccountRow extends Record<string, unknown> {
   /** 设备身份（没有就是空串；不是所有平台都有）。 */
   deviceId: string
   deviceSource: string
+  /** 账号所属平台的邀请码 / 邀请链接（FreeCode 这类；没有就是空串）。 */
+  inviteCode: string
+  inviteUrl: string
+  /** 账号级邀请码覆盖：可编辑、来源、以及回落的平台值。 */
+  inviteEditable: boolean
+  inviteSource: string
+  inviteOverrideCode: string
+  inviteOverrideUrl: string
+  invitePlatformCode: string
+  invitePlatformUrl: string
+  /** 额度百分比（null = 这个平台不是百分比额度）。 */
+  quotaPercent: number | null
+  quotaUsedPercent: number | null
+  quotaResetsAt: string
+  /** 套餐（free / premium…）与账号邮箱；没有就是空串。 */
+  plan: string
+  email: string
+  planExpiresAt: string
   inflight: number | null
   inflightLimit: number | null
   /** 单账号支持的平台任务（能力声明驱动，页面不写 if(id==)）。 */
@@ -638,8 +696,14 @@ export function toAccountRows(
     const totalKnown = rawTotal > remain
     const total = totalKnown ? rawTotal : 0
     const pct = totalKnown ? clampPct((remain / total) * 100) : 0
-    const expireAt = item.credits_soonest_expire_at ?? null
+    const expiringAt = item.credits_soonest_expire_at ?? null
     const used = usage?.get(item.id)
+    const rawQuota = item.quota_percent
+    const quotaPercent = rawQuota === null || rawQuota === undefined ? null : clampPct(Number(rawQuota))
+    const rawQuotaUsed = item.quota_used_percent
+    const quotaUsedPercent =
+      rawQuotaUsed === null || rawQuotaUsed === undefined ? null : clampPct(Number(rawQuotaUsed))
+    const quotaResetsAt = String(item.quota_resets_at || '')
     const tokenText =
       item.token_supported && item.token_state
         ? tr('page.accounts.colToken') +
@@ -665,17 +729,30 @@ export function toAccountRows(
       balanceTotal: total,
       /** 总量是否可信（上游没有额度上限的平台为 false：只显示剩余）。 */
       balanceTotalKnown: totalKnown,
-      balancePct: pct,
+      balancePct: quotaPercent !== null ? quotaPercent : pct,
       // 只有「余额紧张」才着色；健康余额与已禁用账号都用中性灰（第 1 轮审查 P1-2：Meter 不用品牌色装饰）。
       balanceTone:
-        status.key === 'disabled' ? 'neutral' : pct < 5 ? 'danger' : pct < 20 ? 'warn' : 'neutral',
-      balanceTitle: totalKnown
-        ? fmtInt(remain) + ' / ' + fmtInt(total)
-        : tr('page.accounts.balanceNoTotal', { remain: fmtInt(remain) }),
+        status.key === 'disabled'
+          ? 'neutral'
+          : (quotaPercent ?? pct) < 5
+            ? 'danger'
+            : (quotaPercent ?? pct) < 20
+              ? 'warn'
+              : 'neutral',
+      balanceTitle:
+        quotaPercent !== null
+          ? '剩余 ' +
+            quotaPercent.toFixed(3) +
+            '%' +
+            (quotaUsedPercent !== null ? ' · 已用 ' + quotaUsedPercent.toFixed(3) + '%' : '') +
+            (quotaResetsAt ? ' · 重置 ' + quotaResetsAt.replace('T', ' ').slice(0, 16) : '')
+          : totalKnown
+            ? fmtInt(remain) + ' / ' + fmtInt(total)
+            : tr('page.accounts.balanceNoTotal', { remain: fmtInt(remain) }),
       tags: Array.isArray(item.tags) ? item.tags.map((tag) => String(tag || '')).filter(Boolean) : [],
-      expireAt,
-      expireText: expireAt ? fmtExpiry(expireAt) : '—',
-      expireTone: expiryTone(expireAt),
+      expireAt: expiringAt,
+      expireText: expiringAt ? fmtExpiry(expiringAt) : '—',
+      expireTone: expiryTone(expiringAt),
       lastUsedText: item.last_used_at ? fmtRelative(item.last_used_at) : '—',
       lastUsedTitle: item.last_used_at || '',
       todayCredits: Number(used?.credits) || 0,
@@ -687,6 +764,20 @@ export function toAccountRows(
       boundKeyName: String(item.bound_key_name || ''),
       deviceId: String(item.device_id || ''),
       deviceSource: String(item.device_source || ''),
+      inviteCode: String(item.invite_code || ''),
+      inviteUrl: String(item.invite_url || ''),
+      inviteEditable: Boolean(item.invite_editable),
+      inviteSource: String(item.invite_source || ''),
+      inviteOverrideCode: String(item.invite_override_code || ''),
+      inviteOverrideUrl: String(item.invite_override_url || ''),
+      invitePlatformCode: String(item.invite_platform_code || ''),
+      invitePlatformUrl: String(item.invite_platform_url || ''),
+      quotaPercent,
+      quotaUsedPercent,
+      quotaResetsAt,
+      plan: String(item.plan || ''),
+      email: String(item.email || ''),
+      planExpiresAt: String(item.plan_expires_at || ''),
       inflight: inflightCount(item.inflight),
       inflightLimit: inflightCount(item.inflight_limit),
       features: accountFeatures(item.platform),

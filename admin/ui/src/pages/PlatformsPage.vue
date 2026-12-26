@@ -33,6 +33,7 @@ import {
 } from '@/components'
 import PlatformCardItem from './platforms/PlatformCardItem.vue'
 import PlatformTransferDrawer from './platforms/PlatformTransferDrawer.vue'
+import PlatformInviteDialog from './platforms/PlatformInviteDialog.vue'
 import { usePlatformBenchColumns } from './platforms/benchColumns'
 import { usePlatformImport } from './platforms/usePlatformImport'
 import { useConfirm, useRevisit, useTableQuery, useToast } from '@/composables'
@@ -484,6 +485,10 @@ async function runExport(mode: 'backup' | 'plain', platform = ''): Promise<void>
  * 卡片 ⋯ 菜单
  * ------------------------------------------------------------------ */
 
+/** 平台级邀请码弹窗：菜单里点「邀请码」直接开，不跳账号池。 */
+const inviteOpen = ref(false)
+const inviteTarget = ref<PlatformCard | null>(null)
+
 function menuOptions(card: PlatformCard): DropdownOption[] {
   const options: DropdownOption[] = [
     {
@@ -513,7 +518,7 @@ function menuOptions(card: PlatformCard): DropdownOption[] {
     for (const action of extra) {
       options.push({
         label:
-          action.name === 'import' || action.name === 'import-file'
+          action.name === 'import' || action.name === 'import-file' || action.name === 'invite'
             ? action.label
             : t('page.platforms.menu.accountsSuffix', { label: action.label }),
         key: 'action:' + action.name,
@@ -561,6 +566,12 @@ function onMenuSelect(card: PlatformCard, key: string | number): void {
     const action = name.slice(7)
     if (action === 'import' || action === 'import-file') {
       openImport(card.storage)
+      return
+    }
+    // 邀请码是平台级设置，就地开弹窗（账号池里没有它的落点）。
+    if (action === 'invite') {
+      inviteTarget.value = card
+      inviteOpen.value = true
       return
     }
     // 可启动的添加动作交给账号池，仍由目标页面核对当前能力声明。
@@ -886,6 +897,13 @@ watch(
       :exporting="exporting"
       :scope-options="exportScopeOptions"
       @submit="runExport(exportMode, exportScope)"
+    />
+
+    <PlatformInviteDialog
+      v-model:show="inviteOpen"
+      :platform="inviteTarget?.storage || ''"
+      :label="inviteTarget?.label || ''"
+      @saved="refresh"
     />
 
     <JobProgress :jobs="jobItems" :title="t('page.platforms.job.title')" @hide="hideJob" />

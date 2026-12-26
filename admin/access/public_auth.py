@@ -255,7 +255,8 @@ def _load_adapters() -> dict[str, _Adapter]:
 
 #: 公开入口支持（且免客户端）的平台顺序 = 展示顺序。
 _ADAPTER_NAMES = ("workbuddy", "loomy", "krowork", "qoder",
-                  "raccoon", "minimax", "marvis", "codar", "bohrium")
+                  "raccoon", "minimax", "marvis", "codar", "freecode",
+                  "bohrium")
 
 
 #: 适配器**懒加载**（第一次真的要用公开入口时才 import 各平台的 public_auth）。
@@ -286,10 +287,13 @@ def _adapters() -> dict[str, _Adapter]:
 WORKBUDDY_SPEC = {"id": "workbuddy", "label": "WorkBuddy", "modes": ["sms"],
                   "order": 10, "legacy": True}
 
-#: 每平台默认开放（管理页可单独关掉某一个）
+#: 每平台默认开放（管理页可单独关掉某一个）。
+#: FreeCode 首次上线先保持关闭：设备码授权链路验证通过后，由管理员在
+#: 「公开入口」配置里打开，避免新平台默认对外。
 DEFAULT_PLATFORM_FLAGS = {"workbuddy": True, "loomy": True, "krowork": True,
                           "qoder": True, "raccoon": True, "minimax": True,
-                          "marvis": True, "codar": True, "bohrium": True}
+                          "marvis": True, "codar": True, "freecode": False,
+                          "bohrium": True}
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +423,12 @@ def _adapter_of(platform: str) -> _Adapter:
     return ad
 
 
+def _platform_allowed(db: Session, platform: str) -> bool:
+    """公开页开关：关掉的平台不出现在清单里，也不接受新的授权请求。"""
+    flags = (_load_config(db).get("platforms") or {})
+    return bool(flags.get(platform, True))
+
+
 # ---------------------------------------------------------------------------
 # 响应整形 / 入库收尾
 # ---------------------------------------------------------------------------
@@ -521,6 +531,8 @@ def open_begin(platform: str, body: BeginIn, request: Request,
     if not _rate_hit("begin", ip):
         raise _fail_plain(429)
     ad = _adapter_of(platform)
+    if not _platform_allowed(db, platform):
+        raise _fail_plain(404)
     if ad.begin is None:
         raise _fail_plain(404)
     mode = str(body.mode or "qr")
@@ -628,6 +640,8 @@ def open_sms_send(platform: str, body: SmsSendIn, request: Request,
     if not _rate_hit("sms", ip):
         raise _fail_plain(429)
     ad = _adapter_of(platform)
+    if not _platform_allowed(db, platform):
+        raise _fail_plain(404)
     if ad.sms_send is None:
         raise _fail_plain(404)
     mobile = str(body.mobile or "").strip()

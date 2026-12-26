@@ -82,6 +82,10 @@ onBeforeUnmount(() => {
 const kvItems = computed<KvItem[]>(() => {
   const row = props.row
   if (!row) return []
+  // 上游 bootstrap 的 expiresAt 可能是已过去的试用/会话期限；过去的日期不展示，
+  // 否则详情里会出现「free · 到期 2026-12-25」这种像坏了一样的文案。
+  const planExpiry =
+    row.planExpiresAt && Date.parse(row.planExpiresAt) > Date.now() ? row.planExpiresAt : ''
   return [
     { label: t('page.accounts.kvId'), value: String(row.id), mono: true },
     { label: t('page.accounts.kvName'), value: row.name },
@@ -98,16 +102,32 @@ const kvItems = computed<KvItem[]>(() => {
       value: row.raw.created_at ? fmtFullTime(row.raw.created_at) : FMT_EMPTY,
     },
     { label: t('page.accounts.kvPlatform'), value: row.platform || FMT_EMPTY },
+    // 套餐/邮箱只有平台真的给了才展示（FreeCode bootstrap），别给其它平台刷空行。
+    ...(row.plan
+      ? [{
+          label: t('page.accounts.kvPlan'),
+          value:
+            row.plan +
+            (planExpiry ? ' · ' + t('page.accounts.kvPlanExpire', { time: fmtFullTime(planExpiry) }) : ''),
+        }]
+      : []),
+    ...(row.email ? [{ label: t('page.accounts.kvEmail'), value: row.email }] : []),
     { label: t('page.accounts.kvDomain'), value: row.domain || FMT_EMPTY },
     { label: t('page.accounts.kvStatus'), value: [row.statusLabel, row.statusTitle].filter(Boolean).join(' · ') },
     // 标签：企业版 / 个人版这类分类信息在详情里必须一眼可见。
     { label: t('page.accounts.kvTags'), value: (row.tags || []).join('、') || FMT_EMPTY },
     {
       label: t('page.accounts.kvBalance'),
-      // 总量不可信时只给剩余：写成「1,988 / 1,988」会被当成「一点没消耗」。
-      value: row.balanceTotalKnown
-        ? fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal)
-        : fmtInt(row.balanceRemain),
+      // 百分比额度（FreeCode）给 3 位小数；总量不可信时只给剩余，
+      // 写成「1,988 / 1,988」会被当成「一点没消耗」。
+      value:
+        row.quotaPercent !== null
+          ? row.quotaPercent.toFixed(3) +
+            '%' +
+            (row.quotaUsedPercent !== null ? ' · 已用 ' + row.quotaUsedPercent.toFixed(3) + '%' : '')
+          : row.balanceTotalKnown
+            ? fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal)
+            : fmtInt(row.balanceRemain),
     },
     { label: t('page.accounts.kvExpire'), value: row.expireText },
     {
@@ -135,6 +155,15 @@ const kvItems = computed<KvItem[]>(() => {
       copy: Boolean(row.deviceId),
     },
     {
+      label: t('page.accounts.kvInvite'),
+      value: row.inviteCode || FMT_EMPTY,
+      mono: Boolean(row.inviteCode),
+    },
+    {
+      label: t('page.accounts.kvInviteUrl'),
+      value: row.inviteUrl || FMT_EMPTY,
+    },
+    {
       label: t('page.accounts.kvMaxInFlight'),
       value:
         row.raw.max_in_flight === null || row.raw.max_in_flight === undefined
@@ -150,6 +179,9 @@ interface PackageView {
   remain: number
   total: number
   pct: number
+  used: number
+  /** 计量单位：'%' 表示百分比额度（要显示三位小数），其余按个数取整。 */
+  unit: string
   expire: string
 }
 
@@ -164,9 +196,16 @@ const packages = computed<PackageView[]>(() => {
       remain,
       total,
       pct: total > 0 ? Math.min(100, (remain / total) * 100) : 0,
+      used: Number(item.used) || 0,
+      unit: String(item.unit || ''),
       expire: item.deduction_end || t('page.accounts.detailLongTerm'),
     }
   })
+})
+
+const quotaTitle = computed(() => {
+  const unit = String((details.value as { credits?: { unit_label?: string } } | null)?.credits?.unit_label || '')
+  return unit ? t('page.accounts.detailQuota') : t('page.accounts.detailCredits')
 })
 
 const cooldowns = computed(() => props.row?.raw.model_limits || [])
@@ -191,7 +230,7 @@ const isActive = computed(() => props.row?.status === 'active')
 
       <section class="acc-detail__section">
         <div class="acc-detail__head">
-          <h3 class="acc-detail__title">{{ t('page.accounts.detailCredits') }}</h3>
+          <h3 class="acc-detail__title">{{ quotaTitle }}</h3>
           <Btn variant="quiet" size="sm" :icon="RefreshCw" :loading="loading" @click="loadDetails(true)">
             {{ t('page.accounts.detailRecollect') }}
           </Btn>
@@ -204,8 +243,15 @@ const isActive = computed(() => props.row?.status === 'active')
         <ul v-else class="acc-detail__list">
           <li v-for="pkg in packages" :key="pkg.key" class="acc-detail__pkg">
             <TitleTip :content="pkg.name"><span class="acc-detail__name">{{ pkg.name }}</span></TitleTip>
-            <Meter :value="pkg.pct" :height="4" tone="neutral" />
-            <span class="tnum acc-detail__num">{{ fmtCredit(pkg.remain) }} / {{ fmtCredit(pkg.total) }}</span>
+            <Meter :value="pkg.pct" :height="4" tone="brand" />
+            <template v-if="pkg.unit === '%'">
+              <span class="tnum acc-detail__num">{{ pkg.remain.toFixed(3) }}%</span>
+              <span class="tnum acc-detail__muted">{{ t('page.accounts.detailQuotaUsed', { pct: pkg.used.toFixed(3) }) }}</span>
+            </template>
+            <template v-else>
+              <span class="tnum acc-detail__num">{{ fmtCredit(pkg.remain) }} / {{ fmtCredit(pkg.total) }}</span>
+              <span class="tnum acc-detail__muted">{{ t('page.accounts.detailQuotaPct', { pct: Math.round(pkg.pct) }) }}</span>
+            </template>
             <span class="acc-detail__muted">{{ pkg.expire }}</span>
           </li>
         </ul>
@@ -288,7 +334,7 @@ const isActive = computed(() => props.row?.status === 'active')
 }
 
 .acc-detail__pkg {
-  grid-template-columns: minmax(0, 1.4fr) 80px minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.2fr) 110px minmax(0, 1fr) minmax(0, 0.9fr) auto;
 }
 
 .acc-detail__cool {

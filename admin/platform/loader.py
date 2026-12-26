@@ -38,6 +38,8 @@ BUILTIN = (
     #   qwenwork 千问办公——设备流授权 + COSY 签名，与 Qoder 同一套签名栈
     "admin.platform.dumate",
     "admin.platform.qwenwork",
+    # 2026-12-25：freecode.sh 桌面客户端（DPoP + 机器身份，上游只有 Anthropic 协议）
+    "admin.platform.freecode",
 )
 
 _loaded: list[str] = []

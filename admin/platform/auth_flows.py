@@ -334,6 +334,18 @@ FLOWS: dict[str, dict[str, Any]] = {
             "body": {},
         },
     },
+    # FreeCode（2026-12-25 接入）：设备码授权，不弹浏览器。
+    #   上游给 user_code + verification_uri，用户在**自己的**浏览器里点授权；
+    #   服务端轮询换票并直接建号（refresh_token + DPoP 私钥 + 机器身份）。
+    #   poll 只认 GET —— 前端 `pollBrowserAuth` 发的是 GET，POST 那条是给脚本用的。
+    "freecode": {
+        "kind": "browser",
+        "begin": {"path": "/api/freecode/device-login/start"},
+        "poll": {"path": "/api/freecode/device-login/status",
+                 "query": {"device_code": "session.device_code"}},
+        "cancel": {"path": "/api/freecode/device-login/cancel",
+                   "body": {"device_code": "session.device_code"}},
+    },
 }
 
 

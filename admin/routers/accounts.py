@@ -1167,6 +1167,40 @@ def _xingchi_password_field(acc: Account) -> dict:
         return {}
 
 
+def _account_extras(db, rows) -> dict:
+    """平台自定义的账号行字段（可选钩子 `gateway.account_extras`）。
+
+    只有平台自己知道该往每行上挂什么（FreeCode 挂的是邀请码）。缺方法就跳过，
+    任何异常都只记日志 —— 账号池列表不能因为某个平台的附加信息挂掉。
+    """
+    from admin.platform import registry
+
+    grouped: dict[str, list] = {}
+    for acc in rows:
+        storage = (getattr(acc, "platform", "") or "").strip().lower()
+        if not storage or storage == registry.DEFAULT_PLATFORM:
+            continue
+        grouped.setdefault(storage, []).append(acc)
+    out: dict = {}
+    for storage, group in grouped.items():
+        spec = registry.spec_for_storage(storage)
+        gateway = (registry.load_platform_gateway(spec, group[0].domain or "")
+                   if spec is not None else None)
+        hook = getattr(gateway, "account_extras", None) if gateway is not None else None
+        if not callable(hook):
+            continue
+        try:
+            data = hook(db, group) or {}
+        except Exception:  # noqa: BLE001 - 附加信息不许影响列表
+            _logger.warning("平台 %s 的账号附加信息读取失败", storage, exc_info=True)
+            continue
+        for key, value in data.items():
+            try:
+                out[int(key)] = value
+            except (TypeError, ValueError):
+                continue
+    return out
+
 @router.get("")
 def list_accounts(request: Request = None,
                   _: bool = Depends(require_admin),
@@ -1225,6 +1259,7 @@ def list_accounts(request: Request = None,
     from admin.post_login import states
     automation = states(db, [a.id for a in rows])
     resources = states(db, [a.id for a in rows], prefix='account_resources:')
+    extras = _account_extras(db, rows)
     items = [
         {
             "id": a.id,
@@ -1259,6 +1294,7 @@ def list_accounts(request: Request = None,
             # 这个号现在顶的是哪台设备（各平台标识不同，见 admin/device_identity.py）。
             # 上游按设备归因，所以这一项是账号池里最该直接可见的排障信息之一。
             **device_identity.get(a.id, device_identity_empty),
+            **(extras.get(a.id) or {}),
         }
         for a in rows
     ]
@@ -3063,6 +3099,63 @@ def refresh_account(acc_id: int, with_expiry: bool = True,
     }
 
 
+def _platform_credit_details(db, acc) -> dict:
+    """非默认平台的「积分明细」：交给平台自己的实现。
+
+    默认平台走 `backend.AccountSession`（WorkBuddy 协议）。拿它去读
+    FreeCode / Trae 这类账号时必然抛「账号凭证缺少 auth」，前端就显示
+    「加载积分明细失败」—— 2026-12-25 用户正是在 FreeCode 详情抽屉里
+    看到这句。平台没实现逐包明细时给**空明细 + 统一列数字**的合规回执，
+    让抽屉能打开，而不是 502。
+    """
+    from admin import credits as credit_rules
+    from admin.platform import registry as _registry
+
+    storage = (acc.platform or "").strip().lower()
+    spec = _registry.spec_of_account(acc) or _registry.spec_for_storage(storage)
+    gateway = (_registry.load_platform_gateway(spec, getattr(acc, "domain", "") or "")
+               if spec is not None else None)
+    ops = (gateway.account_ops() if (gateway is not None
+                                     and hasattr(gateway, "account_ops")) else None)
+    if ops is not None and hasattr(ops, "credit_details"):
+        try:
+            payload = ops.credit_details(db, acc.id) or {}
+            if isinstance(payload, dict) and payload:
+                return payload
+        except HTTPException:
+            raise
+        except Exception as error:  # noqa: BLE001 - 平台实现炸了也不能 500
+            logger.warning("平台积分明细失败 plat=%s acc=%s: %s", storage, acc.id,
+                           error, exc_info=True)
+    updated_at = (int(acc.credits_synced_at.replace(tzinfo=timezone.utc).timestamp() * 1000)
+                  if acc.credits_synced_at else None)
+    return {
+        "id": acc.id,
+        "account": acc.name,
+        "source": "platform",
+        "error": None,
+        "collection": None,
+        "packages": [],
+        "credits": {
+            "ok": True,
+            "account_id": acc.id,
+            "account_name": acc.name,
+            "updated_at": updated_at,
+            "total_capacity": int(acc.balance_total or 0),
+            "total_remaining": int(acc.balance_remain or 0),
+            "expiring_soon_remaining": 0,
+            "expired_remaining": 0,
+            "soonest_expire_at": None,
+            "soonest_days_left": None,
+            "expiring_soon": 0,
+            "expired": 0,
+            "expiring_soon_days": credit_rules.EXPIRING_SOON_DAYS,
+            "resources": [],
+            "all_resources": [],
+        },
+    }
+
+
 @router.get("/{acc_id}/credit-details")
 def credit_details(acc_id: int, refresh: bool = False,
                    _: bool = Depends(require_admin), db: Session = Depends(get_db)):
@@ -3080,6 +3173,14 @@ def credit_details(acc_id: int, refresh: bool = False,
     acc = db.query(Account).filter(Account.id == acc_id).first()
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
+
+    # 非默认平台：绝不拿 WorkBuddy 的 AccountSession 去读别人的凭证。
+    from admin.platform import registry as _registry
+
+    storage = (acc.platform or "").strip().lower()
+    default_storage = str(_registry.DEFAULT_PLATFORM or "").strip().lower()
+    if storage and storage != default_storage:
+        return _platform_credit_details(db, acc)
 
     from admin import credits as credit_rules
 

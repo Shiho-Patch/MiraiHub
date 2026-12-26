@@ -137,12 +137,16 @@ function renderStatus(row: TableRow): VNodeChild {
 
 function renderBalance(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  // 百分比额度（FreeCode）：直接显示 3 位小数，别 fmtInt 成整数 —— 0.056% 的
+  // 用量fmt 完恒等于 100%，用户会以为没扣额度。
+  const isPercent = item.quotaPercent !== null
   const text = [
-    h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, fmtInt(item.balanceRemain)),
+    h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' },
+      isPercent ? item.quotaPercent!.toFixed(3) + '%' : fmtInt(item.balanceRemain)),
   ]
   // 总量不可信（上游只给当前余额）时**不画分母**：显示成「1,988 / 1,988」会让人
   // 以为一点没消耗，实际是分母根本不存在。同理不画进度条（恒满没有信息量）。
-  if (item.balanceTotalKnown) {
+  if (!isPercent && item.balanceTotalKnown) {
     text.push(h('span', { class: 'acc-balance__total' }, ' / ' + fmtInt(item.balanceTotal)))
   }
   return h(TitleTip, { content: String((item.balanceTitle) ?? '') }, { default: () => h('div', { class: 'acc-balance' }, [
@@ -309,6 +313,17 @@ function actionList(item: AccountRow): RowAction[] {
   return actions
 }
 
+function renderInvite(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  if (!item.inviteCode && !item.inviteUrl) return FMT_EMPTY
+  // 只展示码（链接进 title 提示），不放复制按钮：这一列要的是「一眼看到」，
+  // 复制动作在平台设置弹窗里做。
+  return h(
+    TitleTip,
+    { content: item.inviteUrl || item.inviteCode },
+    { default: () => h('span', { class: 'mono' }, item.inviteCode || item.inviteUrl) },
+  )
+}
 function renderActions(row: TableRow): VNodeChild {
   const item = row as AccountRow
   return h(RowActions, {
@@ -362,6 +377,15 @@ const columns = computed<TableColumn[]>(() => {
       render: renderExpire,
     },
   ]
+  if (props.rows.some((row) => row.inviteCode || row.inviteUrl)) {
+    list.push({
+      key: 'invite',
+      title: t('page.accounts.colInvite'),
+      mobile: 'meta',
+      width: 168,
+      render: renderInvite,
+    })
+  }
   if (props.showReward) {
     list.push({ key: 'reward', title: t('page.accounts.colReward'), mobile: 'meta', width: 260, render: renderReward })
   }
@@ -798,6 +822,31 @@ defineExpose({ clearSelection })
   color: var(--fg-muted);
   font-size: var(--fs-small);
   line-height: 18px;
+}
+
+.acc-invite {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.acc-invite__link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mh-text-muted, #8a8f98);
+  font-size: 12px;
+}
+
+.acc-invite__copy {
+  border: 0;
+  background: transparent;
+  color: var(--mh-brand, #5b8def);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+  flex: none;
 }
 
 </style>
