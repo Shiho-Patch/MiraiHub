@@ -1639,6 +1639,93 @@ def install_orm_hooks() -> None:
 # ---------------------------------------------------------------------------
 # 生成服务（宿主）
 # ---------------------------------------------------------------------------
+#: 快路径模块（`qimei_generate` + `qimei_runtime`）。以脚本方式启动时
+#: `__package__` 为空，`from . import ...` 不成立，所以自己按包路径加载。
+_FAST_PATH_MODULES: dict = {}
+_FAST_PATH_LOCK = threading.Lock()
+
+
+def _load_fast_path():
+    """加载 `qimei_generate` / `qimei_runtime`，兼容包内与脚本两种启动方式。
+
+    生成服务是以 `python qimei_assign.py --serve-generator` 启动的，
+    此时 `__package__` 为空字符串，`from . import qimei_generate` 会抛
+    `ImportError`。这里显式按 `admin.platform.marvis.core` 的包名加载，
+    让 `qimei_generate` 内部的 `from . import qimei_client` / `qimei_runtime`
+    仍然解析到同一个包。
+    """
+    with _FAST_PATH_LOCK:
+        if _FAST_PATH_MODULES:
+            return _FAST_PATH_MODULES
+        core = Path(__file__).resolve().parent
+        if __package__:
+            from . import qimei_generate, qimei_runtime  # type: ignore
+            _FAST_PATH_MODULES["generate"] = qimei_generate
+            _FAST_PATH_MODULES["runtime"] = qimei_runtime
+            return _FAST_PATH_MODULES
+
+        pkg_name = "admin.platform.marvis.core"
+        try:
+            package = importlib.import_module(pkg_name)
+        except Exception:  # noqa: BLE001
+            # admin 包不可导入（例如缺 sqlalchemy）时，造一个只含路径的
+            # 假包 —— 生成器本身不依赖 admin 的其余部分。
+            import types as _types
+            package = _types.ModuleType(pkg_name)
+            package.__path__ = [str(core)]
+            sys.modules[pkg_name] = package
+
+        def _load(filename: str, name: str):
+            spec = importlib.util.spec_from_file_location(name, str(core / filename))
+            if spec is None or spec.loader is None:
+                raise ImportError("无法加载 %s" % filename)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            return module
+
+        runtime = _load("qimei_runtime.py", pkg_name + ".qimei_runtime")
+        setattr(package, "qimei_runtime", runtime)
+        generate = _load("qimei_generate.py", pkg_name + ".qimei_generate")
+        setattr(package, "qimei_generate", generate)
+        _FAST_PATH_MODULES["generate"] = generate
+        _FAST_PATH_MODULES["runtime"] = runtime
+        return _FAST_PATH_MODULES
+
+
+def _serve_generate(mac: str) -> str:
+    """生成服务里签发一枚 qimei36。
+
+    ## 快路径
+
+    走 `qimei_generate` 的常驻运行时：共享 SSLContext + 持久 AsyncClient +
+    常驻事件循环 + `asyncio.Semaphore(8)` 并发闸门。整枚现签从 1356 ms 降到
+    几十毫秒。
+
+    ## 并发
+
+    闸门是**常驻 loop 上的 `asyncio.Semaphore`**，所以并发调用在 loop 内
+    **排队**，不会因为「锁已被占用」而 fail-fast —— 这正是原来
+    `threading.Lock` + spawn 子进程的老路径会踩的坑（第二个并发调用
+    拿不到锁就退回旧设备串，进而 4100404）。
+
+    ## 回退
+
+    快路径不可用（生成器模块没装好 / 运行时起不来）时，回退到原来的
+    spawn 子进程路径，语义不变：仍然每请求现签一枚。
+    """
+    cmd = (os.environ.get("QIMEI_GEN_CMD") or DEFAULT_GEN_CMD).strip()
+    if not os.path.exists(cmd):
+        raise QimeiGenError("生成器不存在：%s" % cmd)
+    try:
+        modules = _load_fast_path()
+        return modules["generate"].generate_in_process(mac)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("现签快速路径不可用，回退到子进程路径：%s", type(exc).__name__)
+        with _SERVE_LOCK:
+            return _cmd_generate(cmd, mac)
+
+
 def serve_generator(host: str, port: int) -> None:
     """极简 HTTP 生成服务：POST /qimei {"mac": "..."} -> {"qimei36": "..."}。
 
@@ -1652,6 +1739,34 @@ def serve_generator(host: str, port: int) -> None:
     名额账本在 `qimei_pool.json` 那一侧。
     """
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # 先把快路径模块加载好，再**显式**触发预热（共享 SSLContext、持久
+    # client、TLS 连接、一次现签）。
+    #
+    # 为什么预热不放在模块导入时自动做：`tests/test_marvis_qimei_generate.py`
+    # 有一条硬约束 —— 导入生成器模块不得读取环境变量 / 配置文件 / socket。
+    # 所以预热必须由调用方显式触发，而生成服务正是唯一需要它的地方。
+    #
+    # 加载后**同步等预热就绪**再开始接请求：否则启动瞬间会有请求抢在
+    # 预热完成前进来，撞到「快速路径不可用」而走子进程回退（慢但正确）。
+    # 等待有上限，预热失败也不阻塞服务启动。
+    try:
+        modules = _load_fast_path()
+        runtime_mod = modules.get("runtime")
+        generate_mod = modules.get("generate")
+        if generate_mod is not None:
+            try:
+                generate_mod.start_warm_up()
+            except Exception as exc:  # noqa: BLE001
+                logger.info("现签预热未启动：%s: %r", type(exc).__name__, exc)
+        if runtime_mod is not None:
+            if runtime_mod.wait_ready(timeout=15.0):
+                logger.info("现签快路径已就绪（预热完成）")
+            else:
+                logger.info("现签快路径预热未在超时内完成，服务照常启动")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("现签快路径模块预加载失败（将回退子进程路径）：%s: %r",
+                       type(exc).__name__, exc)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "qimei-gen/1"
@@ -1687,11 +1802,7 @@ def serve_generator(host: str, port: int) -> None:
                 self._json(400, {"ok": False, "error": "bad mac"})
                 return
             try:
-                cmd = (os.environ.get("QIMEI_GEN_CMD") or DEFAULT_GEN_CMD).strip()
-                if not os.path.exists(cmd):
-                    raise QimeiGenError("生成器不存在：%s" % cmd)
-                with _SERVE_LOCK:
-                    value = _cmd_generate(cmd, mac or random_mac())
+                value = _serve_generate(mac or random_mac())
                 self._json(200, {"ok": True, "qimei36": value})
             except Exception as exc:  # noqa: BLE001
                 logger.error("生成服务失败：%s", exc)

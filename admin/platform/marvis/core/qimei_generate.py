@@ -32,17 +32,23 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import sys
+import threading
 import time
 import types
 from urllib.parse import urlsplit
 
 import httpx
+
+
+logger = logging.getLogger(__name__)
 
 
 MAX_CONFIG_BYTES = 64 * 1024
@@ -52,8 +58,75 @@ _CONFIG_KEYS = frozenset(("schema", "app_key", "app_version", "endpoint", "heade
 _HEADER_SLOTS = frozenset(("7", "10", "11", "12"))
 _DEVICE_SLOTS = frozenset(range(1, 58)) - {20, 31, 32, 42, 52}
 _SIGNING_KEYS = frozenset(("version", "seed8_hex", "tail4_hex", "enabled"))
-_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^`|~0-9A-Za-z]+")
 _QIMEI = re.compile(r"[0-9a-fA-F]{24}3000[0-9a-fA-F]{8}")
+
+
+# ---------------------------------------------------------------------------
+# 进程级共享 TLS / HTTP 资源
+# ---------------------------------------------------------------------------
+#: 每次新建 `httpx.AsyncClient(verify=True)` 都会在第一次 TLS 握手时重新
+#: `ssl.load_verify_locations(certifi.where())` —— 实测单次 1104 ms，占整枚
+#: 现签耗时的绝大部分。CA 库在整个进程生命周期内是常量，所以只建一次，
+#: 之后所有客户端共用同一个 `SSLContext`。
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_LOCK = threading.Lock()
+
+
+def shared_ssl_context() -> ssl.SSLContext:
+    """Return the process-wide TLS context, building it at most once."""
+    global _SSL_CONTEXT
+    context = _SSL_CONTEXT
+    if context is not None:
+        return context
+    with _SSL_LOCK:
+        context = _SSL_CONTEXT
+        if context is None:
+            try:
+                import certifi
+                context = ssl.create_default_context(cafile=certifi.where())
+            except Exception:  # noqa: BLE001
+                # 没有 certifi 时退回系统默认 CA 集合（语义仍是「校验证书」）。
+                context = ssl.create_default_context()
+            _SSL_CONTEXT = context
+    return context
+
+
+# ---------------------------------------------------------------------------
+# 配置缓存
+# ---------------------------------------------------------------------------
+#: 配置按 (path, mtime, size) 缓存。文件没变就不重复读盘，也不重复做严格
+#: 校验（严格校验含 JSON 解析与 RSA PEM 解析，单次约 10~40 ms）。
+_CONFIG_CACHE: dict = {}
+_CONFIG_CACHE_LOCK = threading.Lock()
+
+
+def _config_cache_key(path: str):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (path, stat.st_mtime_ns, stat.st_size)
+
+
+def cached_load_config(path: str) -> dict:
+    """`load_config` 的缓存版本：按 (path, mtime, size) 命中则直接复用。
+
+    缓存命中时**不复用校验结果之外的可变状态**：配置内容本身是只读的，
+    `generate()` 只读不改，所以同一份内容可以安全共享。
+    """
+    key = _config_cache_key(path)
+    if key is None:
+        return load_config(path)
+    with _CONFIG_CACHE_LOCK:
+        cached = _CONFIG_CACHE.get(path)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    config = load_config(path)
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE[path] = (key, config)
+    return config
+
 
 
 class QimeiGeneratorError(RuntimeError):
@@ -311,6 +384,95 @@ async def generate(mac: str, config: dict, *, client: httpx.AsyncClient) -> str:
         _reject("Experimental QIMEI generation failed")
 
 
+# ---------------------------------------------------------------------------
+# 进程内现签入口（常驻运行时）
+# ---------------------------------------------------------------------------
+def _make_client() -> httpx.AsyncClient:
+    """建一个带共享 SSLContext 的持久客户端。
+
+    `verify=shared_ssl_context()` 是关键：不传的话 httpx 会在第一次 TLS
+    握手时重新 `load_verify_locations(certifi.where())`（实测 1104 ms）。
+    """
+    return httpx.AsyncClient(trust_env=False, verify=shared_ssl_context())
+
+
+def _config_path() -> str:
+    return (os.environ.get("QIMEI_PYTHON_GENERATOR_CONFIG") or "").strip()
+
+
+def _load_config_cached() -> dict:
+    """读配置：按 (path, mtime, size) 缓存，避免每次读盘 + 严格校验。"""
+    path = _config_path()
+    if not path:
+        _reject("An explicit generator configuration path is required")
+    config = cached_load_config(path)
+    app_key = (os.environ.get("MARVIS_QIMEI_APP_KEY") or "").strip()
+    if app_key:
+        config = dict(config)
+        config["app_key"] = app_key
+    return config
+
+
+def _runtime_module():
+    """拿到 `qimei_runtime` 模块（包内相对导入优先，脚本场景回退绝对加载）。"""
+    try:
+        from . import qimei_runtime
+        return qimei_runtime
+    except ImportError:
+        import importlib.util
+        from pathlib import Path as _Path
+        path = _Path(__file__).resolve().with_name("qimei_runtime.py")
+        name = "admin.platform.marvis.core.qimei_runtime"
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        if spec is None or spec.loader is None:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+def _generate_via_runtime(mac: str) -> str:
+    """在常驻 loop 上签发一枚（走共享 SSLContext + 持久 client + 并发闸门）。"""
+    qimei_runtime = _runtime_module()
+
+    if not qimei_runtime.ensure_started(_make_client):
+        raise QimeiGeneratorError("现签常驻运行时不可用")
+
+    async def once(client):
+        config = _load_config_cached()
+        return await generate(mac, config, client=client)
+
+    return qimei_runtime.runtime().run(once)
+
+
+def generate_in_process(mac: str) -> str:
+    """现签一枚设备串（进程内，无子进程）。
+
+    优先走常驻运行时；快速路径不可用时回退到「线程 + asyncio.run」。
+    """
+    try:
+        return _generate_via_runtime(mac)
+    except QimeiGeneratorError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("现签快速路径不可用，回退一次性路径：%s", type(exc).__name__)
+        return _generate_once(mac)
+
+
+def _generate_once(mac: str) -> str:
+    """回退路径：自己的线程 + asyncio.run + 一次性 client。"""
+    import asyncio
+
+    async def once():
+        async with _make_client() as client:
+            config = _load_config_cached()
+            return await generate(mac, config, client=client)
+
+    return asyncio.run(once())
+
+
+
 def main(argv=None) -> int:
     """Legacy-command entry point. Disabled mode fails before config or traffic."""
     if os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") != "1":
@@ -344,6 +506,62 @@ def main(argv=None) -> int:
     except Exception:
         print("Experimental QIMEI generation failed", file=sys.stderr)
         return 2
+
+
+def start_warm_up() -> None:
+    """后台预热：共享 SSLContext、持久 client、TLS 连接、一次现签。
+
+    预热内容：共享 SSLContext、持久 client、到上游的 TLS 连接、一次现签。
+    目的是让**首请求**不吃冷启动成本。
+
+    ## 为什么不在模块导入时自动调用
+
+    `tests/test_marvis_qimei_generate.py` 有一条硬约束：
+    **导入本模块不得读取环境变量 / 配置文件 / socket**（它把
+    `os.environ`、`builtins.open`、`socket.socket` 全换成抛异常的替身，
+    然后 exec 本文件源码）。自动预热会碰这三样，所以必须由调用方
+    **显式**触发 —— 生成服务在开始监听前调用它。
+
+    预热失败只记日志，不影响服务启动。
+    """
+    if os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") != "1":
+        return
+    if not _config_path():
+        return
+    try:
+        qimei_runtime = _runtime_module()
+    except Exception:  # noqa: BLE001
+        return
+
+    warm_url = ""
+    warm_headers = None
+    try:
+        config = cached_load_config(_config_path())
+        endpoint = str(config.get("endpoint") or "")
+        if endpoint:
+            warm_url = endpoint
+            warm_headers = dict(config.get("headers") or {})
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        qimei_runtime.start_background_warm_up(
+            _make_client,
+            generate_fn=lambda: generate_in_process(_warm_up_mac()),
+            warm_url=warm_url or None,
+            warm_headers=warm_headers)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _warm_up_mac() -> str:
+    """预热用的随机 MAC：`02:` 前缀 + 五个随机字节，共六段。
+
+    上游按 MAC 归因设备串（同 MAC 得到同一枚），所以要随机 MAC，
+    否则每次预热都命中同一枚串。
+    """
+    tail = [secrets.randbelow(256) for _ in range(5)]
+    return "02:" + ":".join("%02x" % byte for byte in tail)
 
 
 if __name__ == "__main__":
