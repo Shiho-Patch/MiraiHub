@@ -41,6 +41,41 @@ _AUTH_CODES = {401, 403, 40101, 40102, 40103, 100002}
 _QUOTA_CODES = {402, 40201, 40202, 40203}
 _RATE_CODES = {429, 42901, 42902}
 _MODEL_CODES = {404, 40401, 4023}
+#: `200109` —— **账号被临时限制使用**（风控封禁），不是普通限流。
+#:
+#: ## 实测（2026-12-26）
+#:
+#:     探测脚本连续打了几十次对话之后，同一个账号的所有 chat 请求变成：
+#:
+#:     HTTP 429
+#:     {"error":{"code":200109,
+#:               "message":"检测到异常调用行为，当前账号已被临时限制使用 [200109]",
+#:               "type":"rate_limit_error"}}
+#:
+#: 而**同一时刻** `GET /model_catalog` 与 `GET /points/v1/balance` 仍是 200。
+#: 也就是说：凭证有效、积分正常，只有「对话」这一侧被按账号封了。
+#:
+#: ## 为什么必须与普通 `rate` 分开
+#:
+#: 旧分类把所有 `HTTP 429` 都归 `rate`，于是：
+#:
+#:   * `gateway._cool_seconds` 给它 [5, 600] 秒冷却 —— 取上游文案里的
+#:     `retry after`，这里没有，于是 600 秒；
+#:   * 但 200109 的实际含义是「**这个账号**被临时限制」，与「这一下请求太快」
+#:     是两件事。600 秒后冷却到期，选号会**立刻把这个号重新选进来**，
+#:     又撞 200109，于是它在池子里反复转世；
+#:   * 更糟的是 `_cool_seconds` 的上界只有 600 秒，而上游这类风控的
+#:     恢复窗口通常是**小时级**，所以「自动恢复」根本不成立。
+#:
+#: 归成 `banned` 之后，上层可以按「账号级失败」处理（延长冷却 / 标记
+#: 为不可选），而普通 `rate`（真的只是太快）仍走短冷却。
+_BAN_CODES = {200109}
+
+#: 文案判据（业务码缺失时兜底）。
+#:
+#: 只认**同时出现**「账号 + 限制」语义的组合 —— 单独一个「限制」会把
+#: 「频率限制」误判成封禁，那反而更糟（见 `_RATE_TEXT_HINTS`）。
+_BAN_TEXT_HINTS = ("异常调用行为",)
 #: `200901 iam_confirm_required` —— **扫码授权拿到的会话还没被确认**。
 #:
 #: 实测（2026-11-04）：同一个 JWT 打 `/model_catalog`、`/points/balance`、
@@ -302,6 +337,23 @@ def _classify(code: int | None, status: int, message: str = "",
     # 纯函数（测试与排障都这么用），不能假设调用方一定走 _code_string_of()。
     if isinstance(code_str, str):
         code_str = code_str.strip().lower()
+
+    blob = str(raw or message or "")
+    text = blob.lower()
+
+    # ⚠️ 封禁判据必须排在**所有状态码判断之前**。
+    #
+    # 200109 的 HTTP 状态是 429，而下面有 `status == 429 -> "rate"` 的
+    # 兜底 —— 只要那一条先命中就直接 return，文案兜底永远走不到。
+    # 这是实际踩过的排序 bug（测试 `test_ban_text_fallback_without_code`
+    # 就是它的回归锁）：业务码缺失、只剩文案时会被错判成普通限流，
+    # 于是账号只冷却 600 秒就被重新选中、反复转世。
+    if code in _BAN_CODES:
+        return "banned"
+    if (any(hint in blob for hint in _BAN_TEXT_HINTS)
+            or ("账号" in blob and "临时限制" in blob)):
+        return "banned"
+
     if code in _AUTH_CODES or status in (401, 403):
         return "auth"
     if code in _CONFIRM_CODES:
@@ -312,8 +364,6 @@ def _classify(code: int | None, status: int, message: str = "",
         return "rate"
     if code in _MODEL_CODES or status == 404:
         return "model"
-    blob = str(raw or message or "")
-    text = blob.lower()
     # 只认明确的鉴权措辞，不用裸 "token"
     if ("登录已失效" in blob or "未授权" in blob
             or "unauthorized" in text or "invalid token" in text
