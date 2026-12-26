@@ -588,6 +588,12 @@ export interface AccountRow extends Record<string, unknown> {
   lastUsedTitle: string
   todayCredits: number
   todayRequests: number
+  /**
+   * 今日 token 量。按 token 计量、不计积分的平台（Marvis 的
+   * `credit_multiplier = -1.0`）`todayCredits` 恒 0，只能用这个字段
+   * 证明「今天真的调用过」。
+   */
+  todayTokens: number
   note: string
   boundKeyName: string
   /** 设备身份（没有就是空串；不是所有平台都有）。 */
@@ -674,6 +680,7 @@ export function toAccountRows(
       lastUsedTitle: item.last_used_at || '',
       todayCredits: Number(used?.credits) || 0,
       todayRequests: Number(used?.requests) || 0,
+      todayTokens: Number(used?.total_tokens) || 0,
       note: item.bound_key_name
         ? tr('page.accounts.boundKeyNote', { name: item.bound_key_name })
         : '',

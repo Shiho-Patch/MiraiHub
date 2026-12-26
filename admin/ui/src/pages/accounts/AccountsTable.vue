@@ -28,7 +28,7 @@ import {
   type TableRow,
 } from '@/components'
 import { Inbox, Pencil, Ban, CircleCheck, Info, Trash2, Gift, Copy, Ticket, History, LogIn, ExternalLink } from 'lucide-vue-next'
-import { FMT_EMPTY, beijingParts, fmtCredit, fmtFullTime, fmtInt, toDate } from '@/utils/format'
+import { FMT_EMPTY, beijingParts, fmtCompact, fmtCredit, fmtFullTime, fmtInt, toDate } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import type { AccountRow } from '@/api/accounts'
 import { toRewardCell, type RewardCellView } from '@/api/xingchi'
@@ -161,6 +161,16 @@ function renderBalance(row: TableRow): VNodeChild {
 /** 设备号列：等宽、可复制、超长省略（MAC 只有 17 字符，不会真的省）。 */
 function renderDevice(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  // 每请求现签：请求根本不用台账里那枚，所以别拿旧串冒充当前状态。
+  // 有登记值的，tooltip 里带出来「登记的是哪枚」，列表只显示模式。
+  if (item.deviceSource === 'per_request' || item.deviceSource === 'per_request_assigned') {
+    const assigned = item.deviceSource === 'per_request_assigned' ? item.deviceId : ''
+    return h(
+      TitleTip,
+      { content: assigned ? t('page.accounts.devicePerRequestTip', { device: assigned }) : t('page.accounts.devicePerRequest') },
+      { default: () => h('span', { class: 'acc-faint' }, t('page.accounts.devicePerRequest')) },
+    )
+  }
   if (!item.deviceId) return h('span', { class: 'acc-faint' }, FMT_EMPTY)
   return h(
     TitleTip,
@@ -173,6 +183,18 @@ function renderToday(row: TableRow): VNodeChild {
   const item = row as AccountRow
   const zero = item.todayCredits <= 0 && item.todayRequests <= 0
   if (zero) return h('span', { class: 'acc-faint tnum' }, FMT_EMPTY)
+  // credits 为 0 但有 token：这是「按 token 计量、不计积分」的平台
+  // （Marvis 的 credit_multiplier = -1.0）。显示 0 等于告诉用户「没用过」，
+  // 而实际日志里一堆请求 —— 改成显示真实 token 量。
+  if (item.todayCredits <= 0 && item.todayTokens > 0) {
+    return h(
+      TitleTip,
+      { content: String(t('page.accounts.todayTokensTitle', {
+        tokens: fmtInt(item.todayTokens), count: fmtInt(item.todayRequests),
+      }) ?? '') },
+      { default: () => h('span', { class: 'tnum' }, fmtCompact(item.todayTokens) + ' tok') },
+    )
+  }
   return h(TitleTip, { content: String((t('page.accounts.todayTitle', { count: fmtInt(item.todayRequests) })) ?? '') }, { default: () => h(
     'span',
     { class: 'tnum' },
